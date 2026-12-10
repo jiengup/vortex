@@ -12,64 +12,86 @@ use vortex_session::VortexSession;
 use crate::DynLayout;
 use crate::LayoutBuildContext;
 use crate::LayoutChildType;
-use crate::LayoutChildren;
-use crate::LayoutEncoding;
-use crate::LayoutEncodingId;
-use crate::LayoutEncodingRef;
+use crate::LayoutDeserialization;
+use crate::LayoutId;
+use crate::LayoutPlugin;
+use crate::LayoutPluginRef;
 use crate::LayoutReaderRef;
 use crate::LayoutRef;
+use crate::LayoutSerialization;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
 
 /// Placeholder layout encoding used when deserializing an unknown layout encoding ID.
 #[derive(Clone, Debug)]
 pub(crate) struct ForeignLayoutEncoding {
-    id: LayoutEncodingId,
+    id: LayoutId,
 }
 
 impl ForeignLayoutEncoding {
-    pub(crate) fn new(id: LayoutEncodingId) -> Self {
+    pub(crate) fn new(id: LayoutId) -> Self {
         Self { id }
     }
 }
 
-impl LayoutEncoding for ForeignLayoutEncoding {
+impl LayoutPlugin for ForeignLayoutEncoding {
     fn as_any(&self) -> &dyn Any {
         self
     }
 
-    fn id(&self) -> LayoutEncodingId {
+    fn id(&self) -> LayoutId {
         self.id
     }
 
-    fn build(
+    /// Writes a foreign layout back as the node it was read from.
+    fn serialize(
         &self,
-        dtype: &DType,
-        row_count: u64,
-        metadata: &[u8],
-        segment_ids: Vec<SegmentId>,
-        children: &dyn LayoutChildren,
-        _build_ctx: &LayoutBuildContext<'_>,
+        layout: &dyn DynLayout,
+        _session: &VortexSession,
+    ) -> VortexResult<LayoutSerialization> {
+        let Some(serialization) = foreign_serialization(layout) else {
+            vortex_bail!("foreign layout plugin cannot serialize a layout it did not read");
+        };
+        Ok(serialization)
+    }
+
+    fn deserialize(
+        &self,
+        parts: LayoutDeserialization<'_>,
+        _ctx: &LayoutBuildContext<'_>,
     ) -> VortexResult<LayoutRef> {
-        let child_layouts = (0..children.nchildren())
-            .map(|idx| children.child(idx, dtype))
+        let child_layouts = (0..parts.children.nchildren())
+            .map(|idx| parts.children.child(idx, parts.dtype))
             .collect::<VortexResult<Vec<_>>>()?;
 
         Ok(new_foreign_layout(
             self.id,
-            dtype.clone(),
-            row_count,
-            metadata.to_vec(),
-            segment_ids,
+            parts.dtype.clone(),
+            parts.row_count,
+            parts.metadata.to_vec(),
+            parts.segment_ids,
             child_layouts,
         ))
     }
+
+    fn is_indivisible(&self) -> bool {
+        false
+    }
+}
+
+/// The node that a foreign layout was read from, or `None` if `layout` is not a foreign layout.
+pub(crate) fn foreign_serialization(layout: &dyn DynLayout) -> Option<LayoutSerialization> {
+    let layout = layout.as_any().downcast_ref::<ForeignLayout>()?;
+    Some(LayoutSerialization {
+        serialized_id: layout.encoding.id(),
+        metadata: layout.metadata.clone(),
+    })
 }
 
 /// Placeholder layout used when deserializing an unknown layout encoding ID.
 #[derive(Clone, Debug)]
 pub(crate) struct ForeignLayout {
-    encoding: LayoutEncodingRef,
+    encoding: LayoutPluginRef,
     dtype: DType,
     row_count: u64,
     metadata: Vec<u8>,
@@ -79,15 +101,14 @@ pub(crate) struct ForeignLayout {
 
 impl ForeignLayout {
     pub(crate) fn new(
-        encoding_id: LayoutEncodingId,
+        encoding_id: LayoutId,
         dtype: DType,
         row_count: u64,
         metadata: Vec<u8>,
         segment_ids: Vec<SegmentId>,
         children: Vec<LayoutRef>,
     ) -> Self {
-        let encoding =
-            LayoutEncodingRef::new_arc(Arc::new(ForeignLayoutEncoding::new(encoding_id)));
+        let encoding = LayoutPluginRef::new_arc(Arc::new(ForeignLayoutEncoding::new(encoding_id)));
 
         Self {
             encoding,
@@ -101,7 +122,7 @@ impl ForeignLayout {
 }
 
 pub(crate) fn new_foreign_layout(
-    encoding_id: LayoutEncodingId,
+    encoding_id: LayoutId,
     dtype: DType,
     row_count: u64,
     metadata: Vec<u8>,
@@ -127,7 +148,7 @@ impl DynLayout for ForeignLayout {
         Arc::new(self.clone())
     }
 
-    fn dyn_encoding_id(&self) -> LayoutEncodingId {
+    fn dyn_encoding_id(&self) -> LayoutId {
         self.encoding.id()
     }
 
@@ -156,12 +177,16 @@ impl DynLayout for ForeignLayout {
         (slot < self.children.len()).then(|| LayoutChildType::Auxiliary(format!("[{slot}]").into()))
     }
 
-    fn dyn_metadata(&self) -> Vec<u8> {
-        self.metadata.clone()
-    }
-
     fn dyn_segment_ids(&self) -> Vec<SegmentId> {
         self.segment_ids.clone()
+    }
+
+    /// A foreign layout cannot interpret its metadata, so it shows only the size.
+    fn dyn_metadata_fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.metadata.is_empty() {
+            return Ok(());
+        }
+        write!(f, "{} bytes", self.metadata.len())
     }
 
     fn dyn_new_reader(

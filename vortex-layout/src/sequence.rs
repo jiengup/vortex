@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
@@ -17,10 +18,12 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 use vortex_array::ArrayRef;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::dtype::DType;
 use vortex_array::stream::ArrayStream;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure_eq;
 use vortex_utils::aliases::hash_map::HashMap;
 
 /// A hierarchical sequence identifier that exists within a shared universe.
@@ -98,10 +101,29 @@ impl SequenceId {
     ///
     /// This method consumes `self`, as the parent ID is no longer needed once
     /// we've descended to work with its children.
-    pub fn descend(self) -> SequencePointer {
-        let mut id = self.id.clone();
+    pub fn descend(mut self) -> SequencePointer {
+        // Take the parent's id, so that dropping `self` does not touch the universe. The child
+        // replaces the parent under one lock acquisition, as every writer task contends on it.
+        let parent = mem::take(&mut self.id);
+        let mut id = parent.clone();
         id.push(0);
-        SequencePointer(SequenceId::new(id, Arc::clone(&self.universe)))
+        let key = id.clone();
+
+        let (removed, waker) = {
+            let mut universe = self.universe.lock();
+            universe.active.insert(key);
+            universe.remove(&parent)
+        };
+
+        drop(removed);
+        if let Some(w) = waker {
+            w.wake();
+        }
+
+        SequencePointer(SequenceId {
+            id,
+            universe: Arc::clone(&self.universe),
+        })
     }
 
     /// Waits until all SequenceIds with IDs lexicographically smaller than this one are dropped.
@@ -136,17 +158,26 @@ impl SequenceId {
     /// This is intentionally not pub. [SequencePointer::advance] is the only allowed way to create
     /// [SequenceId] instances
     fn new(id: Vec<usize>, universe: Arc<Mutex<SequenceUniverse>>) -> Self {
-        // NOTE: This is the only place we construct a SequenceId, and
-        // we immediately add it to the universe.
-        let res = Self { id, universe };
-        res.universe.lock().add(&res);
-        res
+        // NOTE: Apart from `descend`, this is the only place we construct a SequenceId, and
+        // we immediately add it to the universe. Clone the key before taking the lock, as every
+        // writer task contends on it.
+        let key = id.clone();
+        universe.lock().active.insert(key);
+        Self { id, universe }
     }
 }
 
 impl Drop for SequenceId {
     fn drop(&mut self) {
-        let waker = self.universe.lock().remove(self);
+        // An empty id was taken by `descend`, which already removed it from the universe.
+        if self.id.is_empty() {
+            return;
+        }
+
+        let (removed, waker) = self.universe.lock().remove(&self.id);
+
+        // Free the removed key outside the lock.
+        drop(removed);
         if let Some(w) = waker {
             w.wake();
         }
@@ -188,7 +219,7 @@ impl SequencePointer {
         let last = last.vortex_expect("must have at least one element");
         *last += 1;
         let next_sibling = SequenceId::new(next_id, Arc::clone(&self.0.universe));
-        std::mem::replace(&mut self.0, next_sibling)
+        mem::replace(&mut self.0, next_sibling)
     }
 
     /// Converts this pointer into its current SequenceId, consuming the pointer.
@@ -208,18 +239,22 @@ struct SequenceUniverse {
 }
 
 impl SequenceUniverse {
-    fn add(&mut self, sequence_id: &SequenceId) {
-        self.active.insert(sequence_id.id.clone());
-    }
+    /// Removes `id` from the active set, returning the removed key and the waker of the new first
+    /// active sequence, if one is waiting.
+    fn remove(&mut self, id: &[usize]) -> (Option<Vec<usize>>, Option<Waker>) {
+        let removed = self.active.take(id);
 
-    fn remove(&mut self, sequence_id: &SequenceId) -> Option<Waker> {
-        self.active.remove(&sequence_id.id);
+        // Most sequences are never collapsed, so usually no waker is registered.
+        if self.wakers.is_empty() {
+            return (removed, None);
+        }
+
         let Some(first) = self.active.first() else {
             // last sequence finished, we must have no pending futures
-            assert!(self.wakers.is_empty(), "all wakers must have been removed");
-            return None;
+            unreachable!("all wakers must have been removed");
         };
-        self.wakers.remove(first)
+        let waker = self.wakers.remove(first);
+        (removed, waker)
     }
 }
 
@@ -252,7 +287,78 @@ impl Drop for WaitSequenceFuture<'_> {
     }
 }
 
-pub trait SequentialStream: Stream<Item = VortexResult<(SequenceId, ArrayRef)>> {
+/// A chunk of a [`SequentialStream`]: its position, its stored rows, and the
+/// [`Definedness`] on those rows.
+///
+/// Container writers store their children unmasked: a struct field holds a value even in rows
+/// where the struct is null, and a list holds elements for its null lists. The definedness tells
+/// writers that record statistics which logical column to aggregate (see
+/// [`DynAccumulator::accumulate_defined`]). It is never written. It has the length of the chunk,
+/// and is all true unless an ancestor nulls out rows.
+///
+/// [`DynAccumulator::accumulate_defined`]: vortex_array::aggregate_fn::DynAccumulator::accumulate_defined
+#[derive(Debug)]
+pub struct SequentialChunk {
+    sequence_id: SequenceId,
+    array: ArrayRef,
+    definedness: Definedness,
+}
+
+impl SequentialChunk {
+    /// A chunk of `array` at `sequence_id`. `definedness` must have one row for each row of
+    /// `array`.
+    pub fn try_new(
+        sequence_id: SequenceId,
+        array: ArrayRef,
+        definedness: Definedness,
+    ) -> VortexResult<Self> {
+        vortex_ensure_eq!(
+            definedness.len(),
+            array.len(),
+            "Definedness has {} rows for a chunk of length {}",
+            definedness.len(),
+            array.len()
+        );
+
+        Ok(Self {
+            sequence_id,
+            array,
+            definedness,
+        })
+    }
+
+    /// A chunk of `array` at `sequence_id`, whose every row is present and defined.
+    pub fn fully_defined(sequence_id: SequenceId, array: ArrayRef) -> Self {
+        let definedness = Definedness::new_true(array.len());
+        Self {
+            sequence_id,
+            array,
+            definedness,
+        }
+    }
+
+    /// The position of the chunk in the stream.
+    pub fn sequence_id(&self) -> &SequenceId {
+        &self.sequence_id
+    }
+
+    /// The stored rows.
+    pub fn array(&self) -> &ArrayRef {
+        &self.array
+    }
+
+    /// The definedness on the rows.
+    pub fn definedness(&self) -> &Definedness {
+        &self.definedness
+    }
+
+    /// The position, the stored rows and the definedness on the rows.
+    pub fn into_parts(self) -> (SequenceId, ArrayRef, Definedness) {
+        (self.sequence_id, self.array, self.definedness)
+    }
+}
+
+pub trait SequentialStream: Stream<Item = VortexResult<SequentialChunk>> {
     fn dtype(&self) -> &DType;
 }
 
@@ -292,7 +398,7 @@ impl<S> SequentialStreamAdapter<S> {
 
 impl<S> SequentialStream for SequentialStreamAdapter<S>
 where
-    S: Stream<Item = VortexResult<(SequenceId, ArrayRef)>>,
+    S: Stream<Item = VortexResult<SequentialChunk>>,
 {
     fn dtype(&self) -> &DType {
         &self.dtype
@@ -301,19 +407,19 @@ where
 
 impl<S> Stream for SequentialStreamAdapter<S>
 where
-    S: Stream<Item = VortexResult<(SequenceId, ArrayRef)>>,
+    S: Stream<Item = VortexResult<SequentialChunk>>,
 {
-    type Item = VortexResult<(SequenceId, ArrayRef)>;
+    type Item = VortexResult<SequentialChunk>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.project();
         let array = futures::ready!(this.inner.poll_next(cx));
-        if let Some(Ok((_, array))) = array.as_ref() {
+        if let Some(Ok(chunk)) = array.as_ref() {
             assert_eq!(
-                array.dtype(),
+                chunk.array().dtype(),
                 this.dtype,
                 "Sequential stream of {} got chunk of {}.",
-                array.dtype(),
+                chunk.array().dtype(),
                 this.dtype
             );
         }
@@ -335,10 +441,36 @@ pub trait SequentialArrayStreamExt: ArrayStream {
         Box::pin(SequentialStreamAdapter::new(
             self.dtype().clone(),
             StreamExt::map(self, move |item| {
-                item.map(|array| (pointer.advance(), array))
+                item.map(|array| SequentialChunk::fully_defined(pointer.advance(), array))
             }),
         ))
     }
 }
 
 impl<S: ArrayStream> SequentialArrayStreamExt for S {}
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::IntoArray;
+    use vortex_array::arrays::ConstantArray;
+    use vortex_error::VortexResult;
+
+    use super::*;
+
+    #[test]
+    fn chunk_rejects_definedness_of_another_length() -> VortexResult<()> {
+        let array = ConstantArray::new(42i32, 3).into_array();
+        let error = SequentialChunk::try_new(
+            SequenceId::root().advance(),
+            array,
+            Definedness::new_true(2),
+        )
+        .expect_err("definedness too short");
+        assert!(
+            error
+                .to_string()
+                .contains("Definedness has 2 rows for a chunk of length 3")
+        );
+        Ok(())
+    }
+}

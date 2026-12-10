@@ -35,7 +35,6 @@ use futures::executor::block_on;
 use vortex::array::ArrayRef as VortexArrayRef;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
-use vortex::array::array_session;
 use vortex::array::arrays::BoolArray;
 use vortex::array::arrays::DecimalArray;
 use vortex::array::arrays::DictArray as VortexDictArray;
@@ -43,12 +42,12 @@ use vortex::array::arrays::FixedSizeListArray;
 use vortex::array::arrays::ListArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::StructArray;
-use vortex::array::arrays::TemporalArray;
 use vortex::array::arrays::VarBinViewArray;
+use vortex::array::arrays::WidenArray;
 use vortex::array::arrays::varbinview::BinaryView;
 use vortex::array::stream::ArrayStreamExt;
 use vortex::array::validity::Validity;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex::buffer::Buffer;
 use vortex::buffer::ByteBuffer;
 use vortex::dtype::DType;
@@ -61,6 +60,7 @@ use vortex::io::runtime::current::CurrentThreadRuntime;
 use vortex::io::session::RuntimeSession;
 use vortex::layout::session::LayoutSession;
 use vortex::session::VortexSession;
+use vortex::temporal::arrays::TemporalArray;
 use vortex_cuda::CudaSession;
 use vortex_cuda::arrow::ArrowDeviceArray;
 use vortex_cuda::arrow::ArrowDeviceArrayStream;
@@ -70,10 +70,12 @@ use vortex_cuda::arrow::DeviceArrayStreamExt;
 const PRIMITIVE_DTYPE_ENV: &str = "VORTEX_CUDF_PRIMITIVE_DTYPE";
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    array_session()
+    let session = VortexSession::empty()
         .with::<LayoutSession>()
         .with::<RuntimeSession>()
-        .with::<CudaSession>()
+        .with::<CudaSession>();
+    vortex::temporal::initialize(&session);
+    session
 });
 
 fn primitive_dtype_case() -> String {
@@ -146,6 +148,7 @@ fn list_array() -> VortexArrayRef {
         PrimitiveArray::from_iter([10i32, 11, 12, 13, 14]).into_array(),
         PrimitiveArray::from_iter([0i32, 2, 2, 5, 5, 5]).into_array(),
         Validity::from_iter([true, false, true, true, false]),
+        &mut VortexSession::empty().create_execution_ctx(),
     )
     .expect("list array")
     .into_array()
@@ -166,6 +169,7 @@ fn fixed_size_list_as_list_array() -> VortexArrayRef {
         PrimitiveArray::from_iter(20i32..30).into_array(),
         PrimitiveArray::from_iter([0i32, 2, 4, 6, 8, 10]).into_array(),
         Validity::from_iter([true, false, true, true, false]),
+        &mut VortexSession::empty().create_execution_ctx(),
     )
     .expect("fixed-size-list as list array")
     .into_array()
@@ -202,7 +206,7 @@ fn multi_buffer_varbinview(dtype: DType) -> VortexArrayRef {
         Arc::from([first, second]),
         dtype,
         Validity::NonNullable,
-        &mut array_session().create_execution_ctx(),
+        &mut VortexSession::empty().create_execution_ctx(),
     )
     .expect("multi-buffer VarBinViewArray")
     .into_array()
@@ -225,20 +229,18 @@ fn dictionary_array() -> VortexArrayRef {
 /// Build the shared cuDF interop test array used by array and stream exports.
 fn cudf_test_array() -> Result<VortexArrayRef, String> {
     let primitive = primitive_array()?;
-    // cuDF supports Arrow decimal device imports through Decimal128. Decimal256 is intentionally
-    // not included here because cuDF has no DECIMAL256 type_id or Arrow interop mapping.
-    let decimal32 = DecimalArray::from_option_iter(
-        [Some(0i8), Some(1), None, Some(3), Some(4)],
-        DecimalDType::new(9, 2),
-    );
-    let decimal64 = DecimalArray::from_option_iter(
-        [Some(0i32), Some(1), None, Some(3), Some(4)],
-        DecimalDType::new(10, 2),
-    );
-    let decimal128 = DecimalArray::from_option_iter(
-        [Some(0i64), Some(1), None, Some(3), Some(4)],
-        DecimalDType::new(19, 2),
-    );
+    // cuDF supports Arrow decimal device imports through Decimal128. Each column exercises
+    // widening from a narrower child on the device.
+    let decimal = |child_precision, precision| {
+        let values = DecimalArray::from_option_iter(
+            [Some(0i8), Some(1), None, Some(3), Some(4)],
+            DecimalDType::new(child_precision, 2),
+        );
+        let dtype = DType::Decimal(DecimalDType::new(precision, 2), Nullability::Nullable);
+        WidenArray::try_new(values.into_array(), dtype)
+            .map(IntoArray::into_array)
+            .map_err(|error| error.to_string())
+    };
     let strings = VarBinViewArray::from_iter_nullable_str([
         Some("one"),
         None,
@@ -278,9 +280,9 @@ fn cudf_test_array() -> Result<VortexArrayRef, String> {
             bool_array(),
             sliced_i32_array(),
             sliced_bool_array(),
-            decimal32.into_array(),
-            decimal64.into_array(),
-            decimal128.into_array(),
+            decimal(2, 9)?,
+            decimal(9, 10)?,
+            decimal(18, 19)?,
             strings.into_array(),
             sliced_utf8_array(),
             multi_buffer_utf8_array(),
@@ -416,13 +418,9 @@ fn validate_array_inner(ffi_schema: &FFI_ArrowSchema, ffi_array: &mut FFI_ArrowA
     let array = make_array(array_data);
     let struct_array = array.as_struct();
 
-    let primitive = SESSION
-        .arrow()
-        .execute_arrow(
-            primitive_array().expect("expected primitive array"),
-            None,
-            &mut SESSION.create_execution_ctx(),
-        )
+    let primitive = primitive_array()
+        .expect("expected primitive array")
+        .execute_arrow(None, &mut SESSION.create_execution_ctx())
         .expect("expected primitive Arrow array");
     let bools = BooleanArray::from(vec![true, false, false, true, true]);
     let sliced_i32 = Int32Array::from(vec![Some(10), None, Some(30), Some(40), None]);
@@ -472,17 +470,11 @@ fn validate_array_inner(ffi_schema: &FFI_ArrowSchema, ffi_array: &mut FFI_ArrowA
         .into_iter()
         .collect::<DictionaryArray<Int16Type>>(),
     );
-    let list = SESSION
-        .arrow()
-        .execute_arrow(list_array(), None, &mut SESSION.create_execution_ctx())
+    let list = list_array()
+        .execute_arrow(None, &mut SESSION.create_execution_ctx())
         .expect("expected list Arrow array");
-    let fixed_size_list = SESSION
-        .arrow()
-        .execute_arrow(
-            fixed_size_list_as_list_array(),
-            None,
-            &mut SESSION.create_execution_ctx(),
-        )
+    let fixed_size_list = fixed_size_list_as_list_array()
+        .execute_arrow(None, &mut SESSION.create_execution_ctx())
         .expect("expected fixed-size-list-as-list Arrow array");
 
     let expected_fields = Fields::from_iter([

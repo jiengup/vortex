@@ -6,7 +6,6 @@ use std::mem::MaybeUninit;
 
 use fastlanes::Delta;
 use fastlanes::FastLanes;
-use fastlanes::Transpose;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
@@ -15,10 +14,12 @@ use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
+use vortex_buffer::simd_level;
 use vortex_error::VortexResult;
 
 use crate::ChunkBoundary;
 use crate::FL_CHUNK_SIZE;
+use crate::delta::array::transpose::TransposeKernel;
 use crate::fill_forward_nulls;
 
 /// Encode nonnullable bases and deltas. The caller retains the source validity.
@@ -31,8 +32,12 @@ pub fn delta_compress(
     let array = array.reinterpret_cast(original_ptype.to_unsigned());
 
     Ok(match_each_unsigned_integer_ptype!(array.ptype(), |T| {
-        let filled =
-            fill_forward_nulls(array.to_buffer::<T>(), &validity, ChunkBoundary::Carry, ctx)?;
+        let filled = fill_forward_nulls(
+            array.to_buffer::<T>(),
+            &validity,
+            ChunkBoundary::Backfill,
+            ctx,
+        )?;
         let (bases, deltas) = compress_primitive::<T, { T::LANES }>(&filled);
         (
             PrimitiveArray::new(bases, Validity::NonNullable).reinterpret_cast(original_ptype),
@@ -43,7 +48,7 @@ pub fn delta_compress(
 
 fn compress_primitive<T, const LANES: usize>(array: &[T]) -> (Buffer<T>, Buffer<T>)
 where
-    T: NativePType + Delta + Transpose,
+    T: NativePType + Delta,
 {
     let padded_len = array.len().next_multiple_of(FL_CHUNK_SIZE);
     let bases_len = (padded_len / FL_CHUNK_SIZE) * LANES;
@@ -58,9 +63,10 @@ where
         deltas.spare_capacity_mut()[..padded_len].as_chunks_mut::<FL_CHUNK_SIZE>();
 
     // Loop over all full 1024-element chunks.
+    let transpose = TransposeKernel::transpose(simd_level());
     let mut transposed: [T; FL_CHUNK_SIZE] = [T::default(); FL_CHUNK_SIZE];
     let mut process_chunk = |input: &[T; FL_CHUNK_SIZE], output: &mut [MaybeUninit<T>; 1024]| {
-        Transpose::transpose(input, &mut transposed);
+        transpose.apply(input, &mut transposed);
         bases.extend_from_slice(&transposed[0..T::LANES]);
 
         unsafe {
@@ -116,7 +122,7 @@ mod tests {
     use crate::delta_compress;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        let session = vortex_array::array_session();
+        let session = VortexSession::empty();
         crate::initialize(&session);
         session
     });
@@ -230,11 +236,7 @@ mod tests {
             0,
             array.len(),
         )?;
-        let packed_delta_prim = packed_delta
-            .as_array()
-            .clone()
-            .execute::<PrimitiveArray>(&mut ctx)?;
-        assert_arrays_eq!(packed_delta_prim, array, &mut ctx);
+        assert_arrays_eq!(packed_delta, array, &mut ctx);
         Ok(())
     }
 

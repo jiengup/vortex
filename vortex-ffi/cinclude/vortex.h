@@ -66,6 +66,19 @@ typedef struct ArrowArrayStream FFI_ArrowArrayStream;
 #define vx_bool_view_nth(X, I)                                                                               \
     ((((X).ptr[((I) + (X).bit_offset) / 8] & (1 << (((I) + (X).bit_offset) % 8))) != 0))
 
+// Core and preview edition names accepted by vx_session_enable_edition.
+#define VX_EDITION_CORE_2025_05_0    "core2025.05.0"
+#define VX_EDITION_CORE_2025_06_0    "core2025.06.0"
+#define VX_EDITION_CORE_2025_10_0    "core2025.10.0"
+#define VX_EDITION_CORE_2026_08_0    "core2026.08.0"
+#define VX_EDITION_CORE_2026_08_1    "core2026.08.1"
+#define VX_EDITION_CORE_2026_08_2    "core2026.08.2"
+#define VX_EDITION_CORE_2026_08_3    "core2026.08.3"
+#define VX_EDITION_DEFAULT_CORE      VX_EDITION_CORE_2026_08_3
+#define VX_EDITION_PREVIEW_2026_08_0 "preview2026.08.0"
+#define VX_EDITION_PREVIEW_2026_11_0 "preview2026.11.0"
+#define VX_EDITION_DEFAULT_PREVIEW   VX_EDITION_PREVIEW_2026_11_0
+
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -211,41 +224,9 @@ typedef enum {
  */
 typedef enum {
     /**
-     * All other errors
+     * An error returned by Vortex
      */
     VX_ERROR_CODE_OTHER = 0,
-    /**
-     * Index out of bounds
-     */
-    VX_ERROR_CODE_OUT_OF_BOUNDS = 1,
-    /**
-     * Compute kernel execute error
-     */
-    VX_ERROR_CODE_COMPUTE = 2,
-    /**
-     * An invalid argument was provided.
-     */
-    VX_ERROR_CODE_INVALID_ARGUMENT = 3,
-    /**
-     * Serialization/deserialization error
-     */
-    VX_ERROR_CODE_SERIALIZATION = 4,
-    /**
-     * Unimplemented function
-     */
-    VX_ERROR_CODE_NOT_IMPLEMENTED = 5,
-    /**
-     * Type mismatch
-     */
-    VX_ERROR_CODE_MISMATCHED_TYPES = 6,
-    /**
-     * Assertion failed
-     */
-    VX_ERROR_CODE_ASSERTION_FAILED = 7,
-    /**
-     * IO error
-     */
-    VX_ERROR_CODE_IO = 8,
     /**
      * Panic inside FFI
      */
@@ -563,6 +544,7 @@ typedef struct {
     /**
      * Used only when "include" is not VX_SELECTION_INCLUDE_ALL.
      * If set, must point to an array of len "idx_len" row_indices.
+     * May be NULL when idx_len is 0.
      */
     const uint64_t *idx;
     /**
@@ -694,7 +676,7 @@ bool vx_array_element_is_invalid(const vx_session *session,
 /**
  * Check how many items in the array are invalid (null).
  */
-size_t vx_array_invalid_count(const vx_array *array, vx_error **error_out);
+size_t vx_array_invalid_count(const vx_session *session, const vx_array *array, vx_error **error_out);
 
 /**
  * Increase reference count on vx_array
@@ -757,6 +739,8 @@ const vx_array *vx_array_new_bool(const vx_bool_view *view, const vx_validity *v
  *
  * `nullable` controls the top-level nullability of the resulting array's dtype. For an Arrow
  * record batch (which has no top-level validity) pass `false`.
+ *
+ * Plain FixedSizeBinary fields are not supported, including inside nested arrays.
  *
  * On error, returns NULL and sets `error_out`.
  *
@@ -962,6 +946,8 @@ const vx_dtype *vx_dtype_new_struct(vx_struct_fields *struct_dtype, bool is_null
 
 /**
  * Create a new decimal data type.
+ *
+ * Returns NULL if `precision` or `scale` is invalid.
  */
 const vx_dtype *vx_dtype_new_decimal(uint8_t precision, int8_t scale, bool is_nullable);
 
@@ -1032,6 +1018,8 @@ int vx_dtype_to_arrow_schema(const vx_session *session,
  * *consumed*: its `release` callback is invoked by this function and the caller must not use or
  * release it afterwards. The returned dtype is a non-nullable struct, mirroring how Arrow record
  * batches map to Vortex arrays.
+ *
+ * Plain FixedSizeBinary fields are not supported, including inside nested fields.
  *
  * On error, returns NULL and sets `err`.
  */
@@ -1124,6 +1112,8 @@ vx_expression *vx_expression_literal(const vx_scalar *scalar, vx_error **err);
  * vx_array_apply if the child expression doesn't have a specified field.
  *
  * Returns a DTYPE_STRUCT array with selected fields.
+ * Returns NULL if `child` is NULL, `names` is NULL with `len > 0`, or any field name is not
+ * valid UTF-8.
  *
  * Example:
  *
@@ -1137,13 +1127,13 @@ vx_expression *vx_expression_select(const vx_view *names, size_t len, const vx_e
 
 /**
  * Create an AND expression for multiple child expressions.
- * If len == 0, returns NULL
+ * Returns NULL if `len == 0` or `expressions` is NULL.
  */
 vx_expression *vx_expression_and(const vx_expression *const *expressions, size_t len);
 
 /**
  * Create an OR disjunction expression for multiple child expressions.
- * If len == 0, returns NULL
+ * Returns NULL if `len == 0` or `expressions` is NULL.
  */
 vx_expression *vx_expression_or(const vx_expression *const *expressions, size_t len);
 
@@ -1620,15 +1610,17 @@ vx_partition *vx_scan_next_partition(vx_scan *scan, vx_error **err);
 int vx_partition_row_count(const vx_partition *partition, vx_estimate *count, vx_error **err);
 
 /**
- * Scan partition to ArrowArrayStream.
- * Consumes partition fully: subsequent calls to vx_partition_scan_arrow or
- * vx_partition_next are undefined behaviour.
- * This call blocks current thread until underlying stream is fully consumed.
+ * Export a partition as an Arrow C Data Interface `ArrowArrayStream`.
  *
- * Caller must not free partition after calling this function.
+ * Consumes `partition` unconditionally: subsequent calls to `vx_partition_scan_arrow` or
+ * `vx_partition_next` are undefined behaviour, and the caller must not free `partition` after
+ * calling this function.
  *
- * On success, sets "stream" and returns 0.
- * On error, sets "err" and returns 1, freeing the partition.
+ * The returned stream iterates lazily and retains its own handle to `session`, so the caller may
+ * free `session` after this function returns.
+ *
+ * On success, writes `stream` and returns 0.
+ * On error, sets `err` and returns 1, freeing `partition`.
  */
 int vx_partition_scan_arrow(const vx_session *session,
                             vx_partition *partition,
@@ -1663,6 +1655,24 @@ vx_session *vx_session_new(void);
  * Clone a vx_session
  */
 vx_session *vx_session_clone(const vx_session *session);
+
+/**
+ * Enable a registered edition by its UTF-8 name. Pass an edition macro with `vx_view_from_cstr`,
+ * for example `VX_EDITION_DEFAULT_PREVIEW` to opt in to this header's preview edition.
+ *
+ * This replaces the enabled edition of the same family on the shared session. Call this
+ * before opening a file sink. Use separate sessions for overlapping writes with different editions.
+ *
+ * Returns 0 on success and 1 on failure. If `error_out` is non-NULL, `*error_out` is cleared on
+ * success and set to an error on failure. Free that error with `vx_error_free`.
+ *
+ * # Safety
+ *
+ * `session` must be NULL or a live session handle created by this library. `name.ptr` must be
+ * readable for `name.len` bytes, or NULL when `name.len` is zero. If non-NULL, `error_out` must be
+ * writable.
+ */
+int vx_session_enable_edition(const vx_session *session, vx_view name, vx_error **error_out);
 
 /**
  * Opens a writable array stream, where sink is used to push values into the stream.

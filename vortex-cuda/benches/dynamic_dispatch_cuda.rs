@@ -11,25 +11,17 @@ use std::f64::consts::PI;
 use std::mem::size_of;
 use std::os::raw::c_void;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use criterion::BenchmarkId;
 use criterion::Criterion;
 use criterion::Throughput;
-use cudarc::driver::CudaFunction;
-use cudarc::driver::CudaSlice;
-use cudarc::driver::DevicePtr;
-use cudarc::driver::DeviceRepr;
-use cudarc::driver::LaunchConfig;
-use cudarc::driver::PushKernelArg;
-use cudarc::driver::sys::CUevent_flags;
 use futures::executor::block_on;
 use mimalloc::MiMalloc;
 use vortex::array::ArrayRef;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
-use vortex::array::array_session;
 use vortex::array::arrays::DictArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::buffer::BufferHandle;
@@ -60,6 +52,7 @@ use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::error::vortex_panic;
+use vortex::session::VortexSession;
 use vortex_cuda::CudaBufferExt;
 use vortex_cuda::CudaDispatchMode;
 use vortex_cuda::CudaExecutionCtx;
@@ -69,10 +62,19 @@ use vortex_cuda::cuda_session;
 use vortex_cuda::dynamic_dispatch::CudaDispatchPlan;
 use vortex_cuda::dynamic_dispatch::DispatchPlan;
 use vortex_cuda::dynamic_dispatch::MaterializedPlan;
+use vortex_cuda::dynamic_dispatch::dispatch_kernel;
+use vortex_cuda_driver::CudaFunction;
+use vortex_cuda_driver::CudaSlice;
+use vortex_cuda_driver::DeviceRepr;
+use vortex_cuda_driver::LaunchConfig;
+use vortex_cuda_driver::PushKernelArg;
+use vortex_cuda_driver::sys::CUevent_flags;
 use vortex_cuda_macros::cuda_available;
 use vortex_cuda_macros::cuda_not_available;
 
 use crate::bench_config::BENCH_SIZES;
+
+static SESSION: LazyLock<VortexSession> = LazyLock::new(cuda_session);
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -81,25 +83,27 @@ static GLOBAL: MiMalloc = MiMalloc;
 fn global_reference(array: &FoRArray) -> Scalar {
     match array.references() {
         FoRReferences::Global(reference) => reference.clone(),
-        FoRReferences::Blocked(_) => vortex_panic!("FoR::encode uses a global reference"),
+        FoRReferences::Blocked(_) => {
+            vortex_panic!("FoR::encode uses a global reference")
+        }
     }
 }
 
 /// Launch the dynamic_dispatch kernel and return GPU-timed duration.
 ///
 /// This deliberately does not use `CudaDispatchPlan::execute` because the
-/// benchmark pre-allocates the output buffer and device plan once, then reuses
-/// them across iterations.
+/// benchmark pre-allocates the output buffer once, then reuses it across
+/// iterations.
 fn run_timed<T: DeviceRepr + NativePType>(
     cuda_ctx: &mut CudaExecutionCtx,
     array_len: usize,
     output_buf: &mut CudaSlice<T>,
-    device_plan: &Arc<CudaSlice<u8>>,
+    plan: &CudaDispatchPlan,
     shared_mem_bytes: u32,
 ) -> VortexResult<Duration> {
-    let cuda_function = cuda_ctx.load_function("dynamic_dispatch", &[T::PTYPE])?;
+    let (cuda_function, num_blocks) =
+        dispatch_kernel(cuda_ctx, T::PTYPE, plan, array_len, shared_mem_bytes)?;
     let array_len_u64 = array_len as u64;
-    let (plan_ptr, record_plan) = device_plan.device_ptr(cuda_ctx.stream());
 
     let stream = cuda_ctx.stream();
     let ctx = stream.context();
@@ -113,21 +117,16 @@ fn run_timed<T: DeviceRepr + NativePType>(
     let mut launch_builder = cuda_ctx.stream().launch_builder(&cuda_function);
     launch_builder.arg(output_buf);
     launch_builder.arg(&array_len_u64);
-    launch_builder.arg(&plan_ptr);
+    launch_builder.arg(plan.kernel_param());
 
-    let num_blocks = array_len.div_ceil(2048) as u32;
     let config = LaunchConfig {
         grid_dim: (num_blocks, 1, 1),
         block_dim: (64, 1, 1),
         shared_mem_bytes,
     };
 
-    unsafe {
-        launch_builder
-            .launch(config)
-            .map_err(|e| vortex_err!("kernel launch failed: {e}"))?;
-    }
-    drop(record_plan);
+    unsafe { launch_builder.launch(config) }
+        .map_err(|e| vortex_err!("kernel launch failed: {e}"))?;
 
     let stream = cuda_ctx.stream();
     let ctx = stream.context();
@@ -148,10 +147,9 @@ fn run_timed<T: DeviceRepr + NativePType>(
 /// `T` is the unsigned integer type matching the output element width
 /// (e.g. `u32` for f32/i32/u32, `u64` for f64/i64/u64).
 struct BenchRunner<T> {
-    _plan: CudaDispatchPlan,
+    plan: CudaDispatchPlan,
     smem_bytes: u32,
     len: usize,
-    device_plan: Arc<CudaSlice<u8>>,
     output_buf: CudaSlice<T>,
     _plan_buffers: Vec<BufferHandle>,
 }
@@ -171,18 +169,10 @@ impl<T: DeviceRepr + NativePType> BenchRunner<T> {
             ..
         } = block_on(plan.materialize(cuda_ctx)).vortex_expect("materialize plan");
 
-        let device_plan = Arc::new(
-            cuda_ctx
-                .stream()
-                .clone_htod(dispatch_plan.as_bytes())
-                .expect("htod plan"),
-        );
-
         Self {
-            _plan: dispatch_plan,
+            plan: dispatch_plan,
             smem_bytes: shared_mem_bytes,
             len,
-            device_plan,
             output_buf: cuda_ctx
                 .device_alloc::<T>(len.next_multiple_of(1024))
                 .expect("alloc output"),
@@ -196,7 +186,7 @@ impl<T: DeviceRepr + NativePType> BenchRunner<T> {
             cuda_ctx,
             self.len,
             &mut self.output_buf,
-            &self.device_plan,
+            &self.plan,
             self.smem_bytes,
         )
         .unwrap()
@@ -221,7 +211,7 @@ fn bench_for_bitpacked(c: &mut Criterion) {
             .map(|i| (i as u64 % (max_val + 1)) as u32)
             .collect();
         let prim = PrimitiveArray::new(Buffer::from(residuals), NonNullable);
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let bp =
             BitPackedData::encode(&prim.into_array(), bit_width, &mut ctx).vortex_expect("bitpack");
         let array = FoR::try_new(bp.into_array(), Scalar::from(reference))
@@ -254,43 +244,54 @@ fn bench_for_bitpacked(c: &mut Criterion) {
 // ---------------------------------------------------------------------------
 // Benchmark: Dict(codes=BitPacked, values=Primitive)
 // ---------------------------------------------------------------------------
+
+/// Every block of the fused kernel decodes the whole dictionary into shared memory, so larger
+/// dictionaries measure the cost of input stages relative to the output.
 fn bench_dict_bp_codes(c: &mut Criterion) {
+    bench_dict_bp_codes_with::<u32>(c, 256, 8, "cuda/dict_256vals_bp8bw_codes/dispatch_u32");
+    bench_dict_bp_codes_with::<u32>(c, 1024, 10, "cuda/dict_1024vals_bp10bw_codes/dispatch_u32");
+    bench_dict_bp_codes_with::<u32>(c, 4096, 12, "cuda/dict_4096vals_bp12bw_codes/dispatch_u32");
+    bench_dict_bp_codes_with::<u64>(c, 4096, 12, "cuda/dict_4096vals_bp12bw_codes/dispatch_u64");
+}
+
+fn bench_dict_bp_codes_with<T: DeviceRepr + NativePType + From<u32>>(
+    c: &mut Criterion,
+    dict_size: usize,
+    dict_bit_width: u8,
+    name: &str,
+) {
     let mut group = c.benchmark_group("cuda");
 
-    let dict_size: usize = 256;
-    let dict_bit_width: u8 = 8;
-    let dict_values: Vec<u32> = (0..dict_size as u32).map(|i| i * 1000 + 42).collect();
+    let dict_values: Vec<T> = (0..dict_size as u32)
+        .map(|i| <T as From<u32>>::from(i * 1000 + 42))
+        .collect();
 
     for (len, len_str) in BENCH_SIZES {
-        group.throughput(Throughput::Bytes((len * size_of::<u32>()) as u64));
+        group.throughput(Throughput::Bytes((len * size_of::<T>()) as u64));
 
         let codes: Vec<u32> = (0..*len).map(|i| (i % dict_size) as u32).collect();
         let codes_prim = PrimitiveArray::new(Buffer::from(codes), NonNullable);
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let codes_bp = BitPackedData::encode(&codes_prim.into_array(), dict_bit_width, &mut ctx)
             .vortex_expect("bitpack codes");
         let values_prim = PrimitiveArray::new(Buffer::from(dict_values.clone()), NonNullable);
         let dict = DictArray::new(codes_bp.into_array(), values_prim.into_array());
         let array = dict.into_array();
 
-        group.bench_with_input(
-            BenchmarkId::new("cuda/dict_256vals_bp8bw_codes/dispatch_u32", len_str),
-            len,
-            |b, &n| {
-                let mut cuda_ctx =
-                    CudaSession::create_execution_ctx(&cuda_session()).vortex_expect("ctx");
+        group.bench_with_input(BenchmarkId::new(name, len_str), len, |b, &n| {
+            let mut cuda_ctx =
+                CudaSession::create_execution_ctx(&cuda_session()).vortex_expect("ctx");
 
-                let mut bench_runner = BenchRunner::<u32>::new(&array, n, &mut cuda_ctx);
+            let mut bench_runner = BenchRunner::<T>::new(&array, n, &mut cuda_ctx);
 
-                b.iter_custom(|iters| {
-                    let mut total_time = Duration::ZERO;
-                    for _ in 0..iters {
-                        total_time += bench_runner.run(&mut cuda_ctx);
-                    }
-                    total_time
-                });
-            },
-        );
+            b.iter_custom(|iters| {
+                let mut total_time = Duration::ZERO;
+                for _ in 0..iters {
+                    total_time += bench_runner.run(&mut cuda_ctx);
+                }
+                total_time
+            });
+        });
     }
 
     group.finish();
@@ -299,10 +300,15 @@ fn bench_dict_bp_codes(c: &mut Criterion) {
 // ---------------------------------------------------------------------------
 // Benchmark: RunEnd(ends=Prim, values=Prim)
 // ---------------------------------------------------------------------------
-fn bench_runend(c: &mut Criterion) {
-    let mut group = c.benchmark_group("cuda");
 
-    let num_runs: usize = 100;
+/// Every block of the fused kernel decodes all run ends and values into shared memory.
+fn bench_runend(c: &mut Criterion) {
+    bench_runend_with(c, 100, "cuda/runend_100runs/dispatch_u32");
+    bench_runend_with(c, 1024, "cuda/runend_1024runs/dispatch_u32");
+}
+
+fn bench_runend_with(c: &mut Criterion, num_runs: usize, name: &str) {
+    let mut group = c.benchmark_group("cuda");
 
     for (len, len_str) in BENCH_SIZES {
         group.throughput(Throughput::Bytes((len * size_of::<u32>()) as u64));
@@ -311,30 +317,26 @@ fn bench_runend(c: &mut Criterion) {
         let ends: Vec<u32> = (1..=num_runs).map(|i| (i * run_len) as u32).collect();
         let values: Vec<u32> = (0..num_runs).map(|i| (i * 7 + 42) as u32).collect();
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let ends_arr = PrimitiveArray::new(Buffer::from(ends), NonNullable).into_array();
         let values_arr = PrimitiveArray::new(Buffer::from(values), NonNullable).into_array();
         let re = RunEnd::new(ends_arr, values_arr, &mut ctx);
         let array = re.into_array();
 
-        group.bench_with_input(
-            BenchmarkId::new("cuda/runend_100runs/dispatch_u32", len_str),
-            len,
-            |b, &n| {
-                let mut cuda_ctx =
-                    CudaSession::create_execution_ctx(&cuda_session()).vortex_expect("ctx");
+        group.bench_with_input(BenchmarkId::new(name, len_str), len, |b, &n| {
+            let mut cuda_ctx =
+                CudaSession::create_execution_ctx(&cuda_session()).vortex_expect("ctx");
 
-                let mut bench_runner = BenchRunner::<u32>::new(&array, n, &mut cuda_ctx);
+            let mut bench_runner = BenchRunner::<u32>::new(&array, n, &mut cuda_ctx);
 
-                b.iter_custom(|iters| {
-                    let mut total_time = Duration::ZERO;
-                    for _ in 0..iters {
-                        total_time += bench_runner.run(&mut cuda_ctx);
-                    }
-                    total_time
-                });
-            },
-        );
+            b.iter_custom(|iters| {
+                let mut total_time = Duration::ZERO;
+                for _ in 0..iters {
+                    total_time += bench_runner.run(&mut cuda_ctx);
+                }
+                total_time
+            });
+        });
     }
 
     group.finish();
@@ -358,7 +360,7 @@ fn bench_dict_bp_codes_alp_for_bp_values_dynanmic_dispatch(c: &mut Criterion) {
             .map(|i| <f32 as ALPFloat>::decode_single(10 + i as i32, exponents))
             .collect();
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
 
         // values: ALP → FoR → BitPacked.
         let float_prim = PrimitiveArray::new(Buffer::from(dict_floats), NonNullable);
@@ -489,9 +491,11 @@ mod standalone {
             assert!(matches!(values_bp.bit_widths(), BitWidthsView::Global(6)));
             assert!(matches!(codes_bp.bit_widths(), BitWidthsView::Global(6)));
 
-            let values_packed = block_on(cuda_ctx.ensure_on_device(values_bp.packed().clone()))
+            let values_packed = cuda_ctx
+                .ensure_on_device(values_bp.packed().clone())
                 .vortex_expect("values packed");
-            let codes_packed = block_on(cuda_ctx.ensure_on_device(codes_bp.packed().clone()))
+            let codes_packed = cuda_ctx
+                .ensure_on_device(codes_bp.packed().clone())
                 .vortex_expect("codes packed");
 
             let values_len = values_bp.len();
@@ -576,11 +580,13 @@ mod standalone {
             {
                 let mut launch = cuda_ctx.stream().launch_builder(&self.alp_fn);
                 let values_len = self.values_len as u64;
+                let slice_shift = 0u32;
                 launch.arg(&self.values_for_buf);
                 launch.arg(&mut self.values_alp_buf);
                 launch.arg(&self.alp_f);
                 launch.arg(&self.alp_e);
                 launch.arg(&values_len);
+                launch.arg(&slice_shift);
                 launch.arg(&patches);
                 unsafe {
                     launch
@@ -614,9 +620,11 @@ mod standalone {
             {
                 let mut launch = cuda_ctx.stream().launch_builder(&self.dict_fn);
                 let codes_len = self.codes_len as u64;
+                let values_len = self.values_len as u64;
                 launch.arg(&self.codes_buf);
                 launch.arg(&codes_len);
                 launch.arg(&self.values_alp_buf);
+                launch.arg(&values_len);
                 launch.arg(&mut self.output_buf);
                 unsafe {
                     launch
@@ -665,7 +673,7 @@ fn bench_dict_bp_codes_alp_for_bp_values_composed_standalone(c: &mut Criterion) 
             .map(|i| <f32 as ALPFloat>::decode_single(10 + (i as i32 % 64), exponents))
             .collect();
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let float_prim = PrimitiveArray::new(Buffer::from(dict_floats), NonNullable);
         let alp =
             alp_encode(float_prim.as_view(), Some(exponents), &mut ctx).vortex_expect("alp_encode");
@@ -675,7 +683,7 @@ fn bench_dict_bp_codes_alp_for_bp_values_composed_standalone(c: &mut Criterion) 
             .clone()
             .execute::<PrimitiveArray>(&mut ctx)
             .vortex_expect("to primitive");
-        let for_arr = FoRData::encode(alp_encoded.clone(), &mut ctx).vortex_expect("for encode");
+        let for_arr = FoRData::encode(alp_encoded, &mut ctx).vortex_expect("for encode");
         let bp = BitPackedData::encode(for_arr.encoded(), values_bit_width, &mut ctx)
             .vortex_expect("bitpack values");
         let values_bp = bp;
@@ -733,7 +741,7 @@ fn bench_dict_bp_codes_alp_for_bp_values_composed_standalone(c: &mut Criterion) 
 // Benchmark: ALP(FoR(BitPacked)) — f64
 // ---------------------------------------------------------------------------
 fn bench_alp_for_bitpacked_f64(c: &mut Criterion) {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let mut group = c.benchmark_group("cuda");
 
     let exponents = Exponents { e: 2, f: 0 };
@@ -819,7 +827,7 @@ fn bench_dict_bp_codes_bp_for_values(c: &mut Criterion) {
     // Dict values: residuals 0..63 bitpacked, FoR adds 1_000_000
     let dict_residuals: Vec<u32> = (0..dict_size as u32).collect();
     let dict_prim = PrimitiveArray::new(Buffer::from(dict_residuals), NonNullable);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let dict_bp = BitPackedData::encode(&dict_prim.into_array(), dict_bit_width, &mut ctx)
         .vortex_expect("bitpack dict");
     let dict_for =
@@ -866,7 +874,7 @@ fn bench_dict_bp_codes_bp_for_values(c: &mut Criterion) {
 // Benchmark: ALP(FoR(BitPacked)) for f32
 // ---------------------------------------------------------------------------
 fn bench_alp_for_bitpacked(c: &mut Criterion) {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let mut group = c.benchmark_group("cuda");
 
     let exponents = Exponents { e: 2, f: 0 };
@@ -945,7 +953,7 @@ fn bench_dict_bp_u8_codes_u32_values(c: &mut Criterion) {
 
         let codes: Vec<u8> = (0..*len).map(|i| (i % dict_size) as u8).collect();
         let codes_prim = PrimitiveArray::new(Buffer::from(codes), NonNullable);
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let codes_bp = BitPackedData::encode(&codes_prim.into_array(), bit_width, &mut ctx)
             .vortex_expect("bitpack u8 codes");
         let values_prim = PrimitiveArray::new(Buffer::from(dict_values.clone()), NonNullable);
@@ -988,7 +996,7 @@ fn bench_dict_bp_u16_codes_u32_values(c: &mut Criterion) {
 
         let codes: Vec<u16> = (0..*len).map(|i| (i % dict_size) as u16).collect();
         let codes_prim = PrimitiveArray::new(Buffer::from(codes), NonNullable);
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let codes_bp = BitPackedData::encode(&codes_prim.into_array(), bit_width, &mut ctx)
             .vortex_expect("bitpack u16 codes");
         let values_prim = PrimitiveArray::new(Buffer::from(dict_values.clone()), NonNullable);
@@ -1031,7 +1039,7 @@ fn bench_dict_bp_u32_codes_u32_values(c: &mut Criterion) {
 
         let codes: Vec<u32> = (0..*len).map(|i| (i % dict_size) as u32).collect();
         let codes_prim = PrimitiveArray::new(Buffer::from(codes), NonNullable);
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let codes_bp = BitPackedData::encode(&codes_prim.into_array(), bit_width, &mut ctx)
             .vortex_expect("bitpack u32 codes");
         let values_prim = PrimitiveArray::new(Buffer::from(dict_values.clone()), NonNullable);
@@ -1082,7 +1090,11 @@ criterion::criterion_group! {
 }
 
 #[cuda_available]
-criterion::criterion_main!(benches);
+fn main() {
+    LazyLock::force(&SESSION);
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+}
 
 #[cuda_not_available]
 fn main() {}

@@ -18,17 +18,22 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBin;
+use vortex_array::arrays::VarBinArray;
 use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::varbin::VarBinArraySlotsExt;
-use vortex_array::arrays::varbin::builder::VarBinBuilder;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::IntegerPType;
 use vortex_array::dtype::OffsetBuilderPType;
 use vortex_array::match_each_integer_ptype;
+use vortex_array::stats::Precision;
+use vortex_array::stats::Stat;
+use vortex_array::validity::Validity;
+use vortex_buffer::Alignment;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
+use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -43,8 +48,21 @@ use crate::array::padded_symbol_table;
 /// FSST worst case: every input byte expands to an escape + literal (2x).
 const FSST_PER_BYTE_OVERHEAD: usize = 2;
 
-/// Starting capacity for the per-row `compress_into` scratch buffer; grown monotonically.
-const DEFAULT_BUFFER_LEN: usize = 1024 * 1024;
+/// Number of interleaved cursors for [`Compressor::compress_bulk_into`].
+///
+/// Apple Silicon has the most throughput at 8 cursors; more cursors spill the lane state out of
+/// registers. x86-64 has fewer registers, so it keeps the upstream default.
+#[cfg(target_arch = "x86_64")]
+const BULK_LANES: usize = Compressor::DEFAULT_BULK_LANES;
+#[cfg(not(target_arch = "x86_64"))]
+const BULK_LANES: usize = 8;
+
+/// Input bytes per [`Compressor::compress_bulk_into`] call. Small enough that the batch output
+/// stays in cache before it is copied out, and large enough to amortize the per-call setup.
+const BULK_BATCH_BYTES: usize = 256 * 1024;
+
+/// Upper bound on the rows per batch, so that runs of empty or null rows also flush.
+const BULK_BATCH_MAX_ROWS: usize = 16 * 1024;
 
 /// Compress a string array using FSST.
 ///
@@ -54,10 +72,21 @@ pub fn fsst_compress(
     compressor: &Compressor,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<FSSTArray> {
+    fsst_compress_with_offset_threshold(array, compressor, i32::MAX as usize, ctx)
+}
+
+/// Compress a string array using FSST, choosing `i32` codes offsets when the worst-case
+/// compressed byte count fits within `i32_offset_threshold` and `i64` offsets otherwise.
+pub(crate) fn fsst_compress_with_offset_threshold(
+    array: &ArrayRef,
+    compressor: &Compressor,
+    i32_offset_threshold: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<FSSTArray> {
     if let Some(view) = array.as_opt::<VarBinView>() {
-        compress_varbinview(view, compressor, ctx)
+        compress_varbinview(view, compressor, i32_offset_threshold, ctx)
     } else if let Some(varbin) = array.as_opt::<VarBin>() {
-        compress_varbin_array(varbin, compressor, ctx)
+        compress_varbin_array(varbin, compressor, i32_offset_threshold, ctx)
     } else {
         vortex_bail!(
             "fsst_compress requires VarBinView or VarBin encoding, got {}",
@@ -85,6 +114,7 @@ pub fn fsst_train_compressor(array: &ArrayRef, ctx: &mut ExecutionCtx) -> Vortex
 fn compress_varbinview(
     strings: ArrayView<VarBinView>,
     compressor: &Compressor,
+    max_i32_output_bytes: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<FSSTArray> {
     let mask = strings.validity()?.execute_mask(strings.len(), ctx)?;
@@ -101,7 +131,7 @@ fn compress_varbinview(
             .sum(),
     };
 
-    if fsst_output_fits_in_i32_offsets(total_input_bytes) {
+    if fsst_output_fits_in_i32_offsets(total_input_bytes, max_i32_output_bytes) {
         compress_views::<i32>(strings, &mask, compressor, ctx)
     } else {
         compress_views::<i64>(strings, &mask, compressor, ctx)
@@ -111,18 +141,16 @@ fn compress_varbinview(
 fn compress_varbin_array(
     strings: ArrayView<VarBin>,
     compressor: &Compressor,
+    max_i32_output_bytes: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<FSSTArray> {
     let mask = strings.validity()?.execute_mask(strings.len(), ctx)?;
     let offsets = strings.offsets().clone().execute::<PrimitiveArray>(ctx)?;
     let total_input_bytes = match_each_integer_ptype!(offsets.ptype(), |O| {
-        let off = offsets.as_slice::<O>();
-        let first: usize = off[0].as_();
-        let last: usize = off[off.len() - 1].as_();
-        last - first
+        offsets_byte_span(offsets.as_slice::<O>())
     });
 
-    if fsst_output_fits_in_i32_offsets(total_input_bytes) {
+    if fsst_output_fits_in_i32_offsets(total_input_bytes, max_i32_output_bytes) {
         compress_varbin::<i32>(strings, &offsets, &mask, compressor, ctx)
     } else {
         compress_varbin::<i64>(strings, &offsets, &mask, compressor, ctx)
@@ -178,10 +206,17 @@ fn train_varbin_array(
     Ok(Compressor::train(&lines))
 }
 
+/// Returns the number of bytes spanned by `off`, from its first offset to its last.
+fn offsets_byte_span<O: IntegerPType>(off: &[O]) -> usize {
+    let first: usize = off[0].as_();
+    let last: usize = off[off.len() - 1].as_();
+    last - first
+}
+
 #[inline]
-fn fsst_output_fits_in_i32_offsets(total_input_bytes: usize) -> bool {
+fn fsst_output_fits_in_i32_offsets(total_input_bytes: usize, max_i32_output_bytes: usize) -> bool {
     let worst = total_input_bytes.saturating_mul(FSST_PER_BYTE_OVERHEAD);
-    worst <= i32::MAX as usize
+    worst <= max_i32_output_bytes
 }
 
 #[inline]
@@ -202,13 +237,9 @@ fn compress_views<O>(
 ) -> VortexResult<FSSTArray>
 where
     O: OffsetBuilderPType + 'static,
+    u64: AsPrimitive<O>,
 {
-    let mut sink = FsstSink::<O>::with_capacity(
-        DType::Binary(strings.dtype().nullability()),
-        strings.len(),
-        compressor,
-        ctx.allocator(),
-    );
+    let mut sink = FsstSink::<O>::with_capacity(strings.len(), compressor, ctx.allocator());
     let views = strings.views();
     let buffers = strings.data_buffers();
     match mask.bit_buffer() {
@@ -228,7 +259,7 @@ where
             }
         }
     }
-    sink.finish(strings.dtype().clone(), ctx)
+    sink.finish(strings.dtype().clone(), mask, ctx)
 }
 
 fn compress_varbin<O>(
@@ -240,19 +271,15 @@ fn compress_varbin<O>(
 ) -> VortexResult<FSSTArray>
 where
     O: OffsetBuilderPType + 'static,
+    u64: AsPrimitive<O>,
 {
-    let mut sink = FsstSink::<O>::with_capacity(
-        DType::Binary(strings.dtype().nullability()),
-        strings.len(),
-        compressor,
-        ctx.allocator(),
-    );
+    let mut sink = FsstSink::<O>::with_capacity(strings.len(), compressor, ctx.allocator());
     let bytes = strings.bytes().as_slice();
     match_each_integer_ptype!(offsets.ptype(), |I| {
         let off = offsets.as_slice::<I>();
         for_each_varbin_row(off, bytes, mask, |row| sink.emit(row));
     });
-    sink.finish(strings.dtype().clone(), ctx)
+    sink.finish(strings.dtype().clone(), mask, ctx)
 }
 
 /// Call `f` once per row of a `VarBinArray` with the row bytes or `None`.
@@ -282,59 +309,132 @@ where
     }
 }
 
-/// Per-row output state for an FSST compression pass.
-struct FsstSink<'c, O: OffsetBuilderPType + 'static> {
-    buffer: Vec<u8>,
-    builder: VarBinBuilder<O>,
+/// Output state for an FSST compression pass.
+///
+/// Rows are buffered and compressed in batches with [`Compressor::compress_bulk_into`], which
+/// interleaves several independent cursors to hide the symbol-table lookup latency.
+struct FsstSink<'a, 'c, O: OffsetBuilderPType + 'static> {
+    /// Rows of the pending batch. Null rows are empty.
+    rows: Vec<&'a [u8]>,
+    pending_bytes: usize,
+
+    /// Scratch output of one batch, reused across batches.
+    batch_codes: Vec<u8>,
+    batch_ends: Vec<u64>,
+
+    codes: ByteBufferMut,
+    codes_offsets: BufferMut<O>,
     uncompressed_lengths: BufferMut<i32>,
     compressor: &'c Compressor,
 }
 
-impl<'c, O: OffsetBuilderPType + 'static> FsstSink<'c, O> {
+impl<'a, 'c, O> FsstSink<'a, 'c, O>
+where
+    O: OffsetBuilderPType + 'static,
+    u64: AsPrimitive<O>,
+{
     fn with_capacity(
-        dtype: DType,
         len: usize,
         compressor: &'c Compressor,
         allocator: &BufferAllocatorRef,
     ) -> Self {
+        let batch_rows = len.min(BULK_BATCH_MAX_ROWS);
+
+        let mut codes_offsets = BufferMut::with_capacity_in(len + 1, allocator.clone());
+        codes_offsets.push(O::zero());
+
         Self {
-            buffer: Vec::with_capacity(DEFAULT_BUFFER_LEN),
-            builder: VarBinBuilder::<O>::with_capacity_in(dtype, len, allocator),
+            rows: Vec::with_capacity(batch_rows),
+            pending_bytes: 0,
+            batch_codes: Vec::new(),
+            batch_ends: Vec::with_capacity(batch_rows),
+            codes: ByteBufferMut::empty_aligned_in(Alignment::of::<u8>(), allocator.clone()),
+            codes_offsets,
             uncompressed_lengths: BufferMut::with_capacity_in(len, allocator.clone()),
             compressor,
         }
     }
 
     #[inline]
-    fn emit(&mut self, row: Option<&[u8]>) {
-        let Some(s) = row else {
-            self.builder.push_null();
-            self.uncompressed_lengths.push(0);
-            return;
-        };
-
+    fn emit(&mut self, row: Option<&'a [u8]>) {
         // A single row > i32::MAX (2 GiB) is not supported.
+        let s = row.unwrap_or_default();
         self.uncompressed_lengths.push(
             i32::try_from(s.len()).vortex_expect("per-row uncompressed length must fit in i32"),
         );
 
-        // `compress_into` writes into the spare capacity, so the buffer must be emptied first.
-        self.buffer.clear();
-        self.buffer.reserve(FSST_PER_BYTE_OVERHEAD * s.len());
+        self.rows.push(s);
+        self.pending_bytes += s.len();
 
-        // SAFETY: `self.buffer` has capacity for the FSST worst-case output of `s`.
-        let written = unsafe {
-            self.compressor
-                .compress_into(s, self.buffer.spare_capacity_mut())
-        };
-        // SAFETY: `compress_into` initialized the first `written` bytes.
-        unsafe { self.buffer.set_len(written) };
-
-        self.builder.append_value(&self.buffer);
+        if self.pending_bytes >= BULK_BATCH_BYTES || self.rows.len() >= BULK_BATCH_MAX_ROWS {
+            self.flush();
+        }
     }
 
-    fn finish(mut self, dtype: DType, ctx: &mut ExecutionCtx) -> VortexResult<FSSTArray> {
-        let codes = self.builder.finish_into_varbin();
+    /// Compress the pending batch and append it to the output.
+    fn flush(&mut self) {
+        if self.rows.is_empty() {
+            return;
+        }
+
+        self.batch_codes.clear();
+        self.batch_ends.clear();
+        self.compressor.compress_bulk_into::<BULK_LANES>(
+            &self.rows,
+            &mut self.batch_codes,
+            &mut self.batch_ends,
+        );
+
+        // The batch ends are relative to the batch output. Shift them past the codes that
+        // earlier batches wrote.
+        let base = self.codes.len() as u64;
+        self.codes.extend_from_slice(&self.batch_codes);
+        self.codes_offsets
+            .extend(self.batch_ends.iter().map(|&end| (base + end).as_()));
+
+        self.rows.clear();
+        self.pending_bytes = 0;
+    }
+
+    fn finish(
+        mut self,
+        dtype: DType,
+        mask: &Mask,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<FSSTArray> {
+        self.flush();
+
+        let codes_offsets = PrimitiveArray::new(self.codes_offsets.freeze(), Validity::NonNullable);
+        codes_offsets
+            .statistics()
+            .set(Stat::IsSorted, Precision::Exact(true.into()));
+        let validity = Validity::from_mask(mask.clone(), dtype.nullability());
+
+        // The codes buffer grows by doubling, so up to half of its allocation can be spare.
+        // Freezing keeps that allocation, which `nbytes` does not count, so copy the codes into an
+        // exactly sized buffer when the spare capacity is large.
+        let codes_bytes = if self.codes.capacity() - self.codes.len() > self.codes.len() / 4 {
+            ByteBufferMut::copy_from_aligned_in(
+                &self.codes,
+                self.codes.alignment(),
+                ctx.allocator().clone(),
+            )
+            .freeze()
+        } else {
+            self.codes.freeze()
+        };
+
+        // SAFETY: the offsets start at zero, grow monotonically, and end at the length of the
+        // codes. The validity is the validity of the input, which has one entry per row.
+        let codes = unsafe {
+            VarBinArray::new_unchecked(
+                codes_offsets.into_array(),
+                codes_bytes,
+                DType::Binary(dtype.nullability()),
+                validity,
+            )
+        };
+
         // Pad the symbol table here so that the array can hand it straight to a `Decompressor`
         // without copying.
         FSST::try_new_with_symbol_table(
@@ -353,38 +453,87 @@ impl<'c, O: OffsetBuilderPType + 'static> FsstSink<'c, O> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
+    use rstest::rstest;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::array_session;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::varbin::VarBinArraySlotsExt;
     use vortex_array::dtype::PType;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
+    use vortex_session::VortexSession;
 
     use super::fsst_compress;
     use super::fsst_output_fits_in_i32_offsets;
     use super::fsst_train_compressor;
     use crate::array::FSSTArrayExt;
 
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
+
     /// Regression for #7833: the i32-vs-i64 codes-offsets decision must cross at
-    /// `i32::MAX` against the worst-case bound `2 * total + 7 * non_null`.
+    /// `max_i32_output_bytes` against the worst-case bound `2 * total`.
     #[test]
     fn offset_width_boundary() {
         let m = i32::MAX as usize;
-        assert!(fsst_output_fits_in_i32_offsets(m / 2 - 7));
-        assert!(fsst_output_fits_in_i32_offsets(m / 2));
-        assert!(fsst_output_fits_in_i32_offsets(0));
-        assert!(!fsst_output_fits_in_i32_offsets(usize::MAX));
+        assert!(fsst_output_fits_in_i32_offsets(m / 2, m));
+        assert!(!fsst_output_fits_in_i32_offsets(m / 2 + 1, m));
+        assert!(fsst_output_fits_in_i32_offsets(0, m));
+        assert!(!fsst_output_fits_in_i32_offsets(usize::MAX, m));
     }
 
     /// Small inputs fit the i32 bound, so `fsst_compress` must pick i32 offsets.
-    /// The i64 branch is covered by `tests::fsst_compress_offsets_overflow_i32`.
+    /// The i64 branch is covered by `crate::tests::fsst_compress_offset_width_rollover`.
     #[test]
     fn codes_offsets_dtype_small_input_is_i32() -> VortexResult<()> {
         let array = VarBinViewArray::from_iter_str(["hello", "world", "fsst encoded"]);
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let compressor = fsst_train_compressor(array.as_array(), &mut ctx)?;
         let fsst = fsst_compress(array.as_array(), &compressor, &mut ctx)?;
         assert_eq!(fsst.codes().offsets().dtype().as_ptype(), PType::I32);
+        Ok(())
+    }
+
+    /// Regression for #11420: the codes buffer grows by doubling, and must not keep the spare
+    /// capacity of the last doubling once it is frozen.
+    #[rstest]
+    #[case::str_len_80(80)]
+    #[case::str_len_128(128)]
+    #[case::str_len_160(160)]
+    fn codes_buffer_has_little_spare_capacity(#[case] str_len: usize) -> VortexResult<()> {
+        let mut x: u64 = 1;
+        let strings: Vec<String> = (0..8192)
+            .map(|_| {
+                (0..str_len / 16)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        format!("{x:016x}")
+                    })
+                    .collect()
+            })
+            .collect();
+        let array = VarBinViewArray::from_iter_str(strings.iter().map(String::as_str));
+        let mut ctx = SESSION.create_execution_ctx();
+        let compressor = fsst_train_compressor(array.as_array(), &mut ctx)?;
+        let fsst = fsst_compress(array.as_array(), &compressor, &mut ctx)?;
+
+        let codes = fsst.codes_bytes().clone();
+        drop(fsst);
+        let codes = codes
+            .try_into_mut()
+            .map_err(|_| vortex_err!("codes buffer is still shared"))?;
+        let spare = codes.capacity() - codes.len();
+        assert!(
+            spare <= codes.len() / 4,
+            "codes len {} has {spare} bytes of spare capacity",
+            codes.len()
+        );
         Ok(())
     }
 }

@@ -19,8 +19,9 @@ use crate::arrays::VarBinView;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::varbinview::BinaryView;
 use crate::dtype::DType;
+use crate::kernel::SupportsFn;
 use crate::scalar::Scalar;
-use crate::scalar_fn::fns::fill_null::FillNullKernel;
+use crate::scalar_fn::builtin::fill_null::FillNullKernel;
 use crate::validity::Validity;
 
 // Points every null row at one view of the fill value. The data buffers are reused as they are,
@@ -59,9 +60,7 @@ impl FillNullKernel for VarBinView {
         }
 
         let mut views = BufferMut::copy_from_in(array.views(), ctx.allocator().clone());
-        for (start, end) in is_invalid.set_slices() {
-            views[start..end].fill(fill_view);
-        }
+        views.fill_where::<true>(&is_invalid, fill_view);
 
         let nullability = fill_value.dtype().nullability();
         // SAFETY: the views of valid rows are unchanged. Null rows now hold the fill value's view,
@@ -77,16 +76,22 @@ impl FillNullKernel for VarBinView {
         };
         Ok(Some(filled.into_array()))
     }
+
+    fn supports(_supports: SupportsFn<'_>, input: &DType, _fill: &DType) -> bool {
+        input.is_utf8() || input.is_binary()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use rstest::rstest;
     use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
 
     use crate::IntoArray;
     use crate::VortexSessionExecute;
-    use crate::array_session;
     use crate::arrays::VarBinArray;
     use crate::arrays::VarBinViewArray;
     use crate::assert_arrays_eq;
@@ -95,13 +100,15 @@ mod tests {
     use crate::dtype::Nullability;
     use crate::scalar::Scalar;
 
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
     const LONG: &str = "a value that is too long to inline";
 
     #[rstest]
     #[case::inlined_fill("fill", 0)]
     #[case::outlined_fill("a fill value that is too long to inline", 1)]
     fn fill_null_utf8(#[case] fill: &str, #[case] added_buffers: usize) -> VortexResult<()> {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let array =
             VarBinViewArray::from_iter_nullable_str([None, Some("short"), None, Some(LONG), None]);
         let input_buffers = array.data_buffers().len();
@@ -123,7 +130,7 @@ mod tests {
 
     #[test]
     fn fill_null_binary_with_nullable_fill() -> VortexResult<()> {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let array = VarBinViewArray::from_iter_nullable_bin([Some(b"a".as_slice()), None]);
 
         let filled = array
@@ -146,13 +153,12 @@ mod tests {
 
     #[test]
     fn fill_null_varbin_input() -> VortexResult<()> {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let array = VarBinArray::from_nullable_strs(vec![Some("a"), None, Some(LONG)]);
 
         let filled = array
             .into_array()
-            .fill_null(Scalar::utf8("fill", Nullability::NonNullable))?
-            .execute::<VarBinViewArray>(&mut ctx)?;
+            .fill_null(Scalar::utf8("fill", Nullability::NonNullable))?;
 
         assert_arrays_eq!(
             filled,

@@ -15,9 +15,13 @@ use crate::dtype::DType;
 use crate::scalar::Scalar;
 use crate::scalar_fn::ScalarFnId;
 
-impl RowFnExecutionArgs {
+impl RowFnExecutionArgs<'_> {
     pub(super) fn all_null(&self) -> ArrayRef {
-        ConstantArray::new(Scalar::null(self.result_dtype.clone()), self.row_count).into_array()
+        ConstantArray::new(
+            Scalar::null(self.result_dtype.clone()),
+            self.batch.probe.row_count,
+        )
+        .into_array()
     }
 
     /// Label the finished column, validate it, and apply the row function's logical outer
@@ -32,7 +36,7 @@ impl RowFnExecutionArgs {
         // partially valid batch carries the same metadata as a dense one.
         let values = self.plan.relabel_output(values)?;
 
-        validate_output(self.id, &self.result_dtype, expected_len, &values)?;
+        validate_output(self.batch.id, &self.result_dtype, expected_len, &values)?;
 
         cast_output_nullability(&self.result_dtype, values)
     }
@@ -45,7 +49,7 @@ impl RowFnExecutionArgs {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         finalize_kernel_output(
-            self.id,
+            self.batch.id,
             self.plan.storage_dtype(),
             expected_len,
             values,
@@ -57,8 +61,11 @@ impl RowFnExecutionArgs {
 /// Validate the output produced directly by a row function.
 ///
 /// `values` **must** contain `expected_len` rows. Its dtype must match `result_dtype` except for
-/// outer nullability, and every produced row **must** be valid. Batch execution owns strict null
-/// propagation and attaches input-derived validity only after this boundary.
+/// outer nullability, and every produced row **must** be valid. Batch execution attaches
+/// input-derived validity after this check.
+///
+/// A kernel that attaches batch validity under [`RowFnExecutionArgs::execute_dense`]'s contract
+/// skips this all-valid check and goes straight to [`RowFnExecutionArgs::finalize_output`].
 pub(crate) fn finalize_kernel_output(
     id: ScalarFnId,
     result_dtype: &DType,
@@ -68,7 +75,7 @@ pub(crate) fn finalize_kernel_output(
 ) -> VortexResult<ArrayRef> {
     validate_output(id, result_dtype, expected_len, &values)?;
     vortex_ensure!(
-        values.all_valid(ctx)?,
+        !values.dtype().is_nullable() || values.all_valid(ctx)?,
         "the {id} row kernel must produce only valid rows, got at least one null row",
     );
 

@@ -13,7 +13,7 @@
 //! stabilize into stable C ABI for use within foreign language bindings.
 //!
 //! If you are looking to scan Vortex files or layouts, the Vortex implementation of the Scan API
-//! can be found in the `vortex-layout` crate.
+//! is lowered by `vortex-layout` into this crate's plans and executor.
 //!
 //! ## Open Issues
 //!
@@ -22,27 +22,41 @@
 //! * We should add a way for the client to negotiate capabilities with the data source, for
 //!   example which encodings it knows about.
 
+pub mod analysis;
+pub mod arrays;
+pub mod execution;
+pub mod plan;
 pub mod planning;
+pub mod prepare;
 pub mod row_mask;
 pub mod selection;
+pub mod source;
 pub mod strict_sorted_buffer;
 
 use std::any::Any;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::StreamExt;
+use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use selection::Selection;
+use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
-use vortex_array::expr::Expression;
-use vortex_array::expr::root;
-use vortex_array::expr::stats::Precision;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
+use vortex_array::scalar::Scalar;
+use vortex_array::stats::Precision;
 use vortex_array::stats::StatsSet;
+use vortex_array::stream::ArrayStream;
+use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::stream::SendableArrayStream;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_expr::Expression;
+use vortex_expr::root;
 use vortex_session::VortexSession;
 
 /// A sendable stream of partitions.
@@ -121,6 +135,24 @@ pub trait DataSource: 'static + Send + Sync {
 
     /// Returns the statistics for a given field.
     async fn field_statistics(&self, field_path: &FieldPath) -> VortexResult<StatsSet>;
+
+    /// Returns a stored aggregate partial over the unfiltered source field.
+    ///
+    /// The scalar has the aggregate's `partial_dtype`; callers merge partials and finalize
+    /// through the requested aggregate. Identity includes bound options. Missing partials,
+    /// incomplete coverage, and incompatible aggregates return [`Precision::Absent`], as
+    /// does the default implementation. Finalized legacy statistics are not partials.
+    ///
+    /// Lookup must not scan payloads. Precision describes the partial state; consumers must
+    /// respect the aggregate's approximation contract. Later scan filters and limits do not
+    /// change this source-level partial. A stored null partial is distinct from absence.
+    async fn field_statistic(
+        &self,
+        _field_path: &FieldPath,
+        _aggregate_fn: &AggregateFnRef,
+    ) -> VortexResult<Precision<Scalar>> {
+        Ok(Precision::Absent)
+    }
 }
 
 /// A request to scan a data source.
@@ -131,7 +163,7 @@ pub struct ScanRequest {
     /// Filter expression, `None` implies no filter.
     pub filter: Option<Expression>,
     /// The per-partition row range to read. Row range will be applied
-    /// over every partition you scan.
+    /// over every partition you scan. A range that starts after it ends selects no rows.
     pub row_range: Option<Range<u64>>,
     /// The per-partition row selection to read. Row selection will be applied
     /// over every partition you scan.
@@ -150,6 +182,13 @@ pub struct ScanRequest {
     /// order is completion order, so each partition applies the limit locally and the caller must
     /// trim the concatenated result.
     pub limit: Option<u64>,
+    /// The most splits of each partition to decode at once, in all.
+    ///
+    /// `None` keeps the reader's default, which scales with the machine's cores. Each split being
+    /// decoded holds the decoded chunks of every column it overlaps, so a scan that runs alongside
+    /// others, such as one task of several on a machine, can set this to bound its memory. It does
+    /// not bound I/O: segment reads for later splits may still be coalesced ahead of them.
+    pub split_concurrency: Option<NonZeroUsize>,
 }
 
 impl Default for ScanRequest {
@@ -163,6 +202,7 @@ impl Default for ScanRequest {
             ordered: false,
             limit: None,
             partition_range: None,
+            split_concurrency: None,
         }
     }
 }
@@ -180,6 +220,18 @@ pub trait DataSourceScan: 'static + Send {
 
     /// Returns a stream of partitions to be processed.
     fn partitions(self: Box<Self>) -> PartitionStream;
+}
+
+impl dyn DataSourceScan {
+    /// Execute partitions lazily, yielding their arrays in the order the partitions are emitted.
+    pub fn into_array_stream(self: Box<Self>) -> impl ArrayStream + Send {
+        let dtype = self.dtype().clone();
+        let arrays = self
+            .partitions()
+            .map(|partition| partition?.execute())
+            .try_flatten();
+        ArrayStreamAdapter::new(dtype, arrays)
+    }
 }
 
 /// A reference-counted partition.
@@ -214,3 +266,19 @@ pub trait Partition: 'static + Send {
     /// threads.
     fn execute(self: Box<Self>) -> VortexResult<SendableArrayStream>;
 }
+
+/// Register this crate's arrays and scalar functions with the session, so that they execute from
+/// its kernel registry.
+pub fn initialize(session: &VortexSession) {
+    let kernels = session.kernels();
+    kernels.register_execute(arrays::shared::Shared);
+    kernels.register_scalar_fn(row_idx::RowIdx);
+}
+
+/// Expressions referring to the global scan row index.
+pub mod row_idx {
+    pub use crate::plan::builtins::row_idx::expr::*;
+}
+
+#[cfg(test)]
+mod test;

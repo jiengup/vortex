@@ -4,13 +4,14 @@
 //! An experimental structural layout for list-typed columns.
 
 mod expr;
+mod plugin;
 mod reader;
 pub mod writer;
 
 use std::sync::Arc;
 
+pub use plugin::ListLayoutMetadata;
 use reader::ListReader;
-use vortex_array::ProstMetadata;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -25,7 +26,6 @@ use vortex_session::registry::CachedId;
 
 use crate::Layout;
 use crate::LayoutChildType;
-use crate::LayoutDeserializeArgs;
 use crate::LayoutId;
 use crate::LayoutParts;
 use crate::LayoutReaderContext;
@@ -33,13 +33,16 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
+use crate::lowering::slots_from_layout;
+use crate::plan::physical::ListPackPlan;
+use crate::plan::physical::PlanRef;
 use crate::segments::SegmentSource;
 
 /// Child index of the elements layout.
 pub const ELEMENTS_CHILD_INDEX: usize = 0;
 /// Child index of the offsets layout.
 pub const OFFSETS_CHILD_INDEX: usize = 1;
-/// Child index of the optional validity layout.
+/// Child index of the validity layout, present exactly when the list dtype is nullable.
 pub const VALIDITY_CHILD_INDEX: usize = 2;
 /// Number of children for a non-nullable list.
 pub const NUM_CHILDREN_NON_NULLABLE: usize = 2;
@@ -57,53 +60,21 @@ pub struct ListData {
     offsets_ptype: PType,
 }
 
+impl std::fmt::Display for ListData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "offsets: {}", self.offsets_ptype)
+    }
+}
+
 /// A list layout shredded into elements, offsets, and optional validity children.
 pub type ListLayout = Layout<List>;
 
 impl VTable for List {
     type LayoutData = ListData;
-    type Metadata = ProstMetadata<ListLayoutMetadata>;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.list");
         *ID
-    }
-
-    fn metadata(layout: &Layout<Self>) -> Self::Metadata {
-        ProstMetadata(ListLayoutMetadata::new(layout.offsets_ptype))
-    }
-
-    fn deserialize(
-        &self,
-        args: &LayoutDeserializeArgs<'_>,
-        metadata: &ListLayoutMetadata,
-    ) -> VortexResult<Self::LayoutData> {
-        ListLayout::validate_children(args.dtype, args.children.nchildren())?;
-        let elements_dtype = args
-            .dtype
-            .as_list_element_opt()
-            .ok_or_else(|| vortex_err!("ListLayout requires a List dtype, got {}", args.dtype))?;
-        args.children.child(ELEMENTS_CHILD_INDEX, elements_dtype)?;
-        let offsets_dtype = DType::Primitive(metadata.offsets_ptype(), Nullability::NonNullable);
-        let offsets = args.children.child(OFFSETS_CHILD_INDEX, &offsets_dtype)?;
-        vortex_ensure_eq!(
-            offsets.row_count().saturating_sub(1),
-            args.row_count,
-            "List offsets row count does not match parent"
-        );
-        if args.dtype.is_nullable() {
-            let validity = args
-                .children
-                .child(VALIDITY_CHILD_INDEX, &DType::Bool(Nullability::NonNullable))?;
-            vortex_ensure_eq!(
-                validity.row_count(),
-                args.row_count,
-                "List validity row count does not match parent"
-            );
-        }
-        Ok(ListData {
-            offsets_ptype: metadata.offsets_ptype(),
-        })
     }
 
     fn nslots(_layout: &Layout<Self>) -> usize {
@@ -163,6 +134,20 @@ impl VTable for List {
             ctx,
         )?))
     }
+
+    fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
+        // SAFETY: List layout construction validates its element, offsets, and optional validity
+        // child shapes. Its slots are `[elements, offsets, validity]`, which are the ListPack
+        // slots.
+        let plan = unsafe {
+            ListPackPlan::from_slots_unchecked(
+                layout.dtype().clone(),
+                layout.row_count(),
+                slots_from_layout(&layout.to_layout()),
+            )
+        };
+        Ok(plan.into_plan())
+    }
 }
 
 impl Layout<List> {
@@ -218,23 +203,14 @@ impl Layout<List> {
             .vortex_expect("ListLayout dtype must be a List")
     }
 
-    fn validate_children(dtype: &DType, nchildren: usize) -> VortexResult<()> {
-        let expected = NUM_CHILDREN_NON_NULLABLE + usize::from(dtype.is_nullable());
-        vortex_ensure_eq!(nchildren, expected);
-        Ok(())
+    /// The number of children the wire contract defines for a list of `dtype`.
+    fn required_children(dtype: &DType) -> usize {
+        NUM_CHILDREN_NON_NULLABLE + usize::from(dtype.is_nullable())
     }
-}
 
-#[derive(prost::Message)]
-pub struct ListLayoutMetadata {
-    #[prost(enumeration = "PType", tag = "1")]
-    offsets_ptype: i32,
-}
-
-impl ListLayoutMetadata {
-    pub fn new(offsets_ptype: PType) -> Self {
-        let mut metadata = Self::default();
-        metadata.set_offsets_ptype(offsets_ptype);
-        metadata
+    /// The writer emits exactly the children the wire contract defines.
+    fn validate_children(dtype: &DType, nchildren: usize) -> VortexResult<()> {
+        vortex_ensure_eq!(nchildren, Self::required_children(dtype));
+        Ok(())
     }
 }

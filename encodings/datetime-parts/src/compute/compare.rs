@@ -1,21 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Compares encoded timestamp parts with timestamp constants.
+//!
+//! The kernel splits a timestamp constant into days, seconds, and subseconds, then compares the
+//! encoded children without decoding the column. The result retains the timestamp array's validity.
+
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
-use vortex_array::extension::datetime::Timestamp;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::fns::binary::CompareKernel;
-use vortex_array::scalar_fn::fns::operators::CompareOperator;
-use vortex_array::scalar_fn::fns::operators::Operator;
+use vortex_array::scalar_fn::builtin::compare::CompareKernel;
+use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_mask::AllOr;
+use vortex_temporal::datetime::Timestamp;
 
 use crate::array::DateTimeParts;
 use crate::array::DateTimePartsArraySlotsExt;
@@ -28,6 +38,13 @@ impl CompareKernel for DateTimeParts {
         operator: CompareOperator,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        vortex_ensure!(
+            lhs.dtype().eq_ignore_nullability(rhs.dtype()),
+            "Comparison requires equal dtypes ignoring nullability, got {} and {}",
+            lhs.dtype(),
+            rhs.dtype()
+        );
+
         let Some(rhs_const) = rhs.as_constant() else {
             return Ok(None);
         };
@@ -49,6 +66,7 @@ impl CompareKernel for DateTimeParts {
         let Some(options) = ext_dtype.metadata_opt::<Timestamp>() else {
             return Ok(None);
         };
+
         let ts_parts = timestamp::split(timestamp, options.unit)?;
 
         let result = match operator {
@@ -87,30 +105,32 @@ fn compare_eq(
     nullability: Nullability,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let mut comparison = compare_dtp(lhs.days(), ts_parts.days, CompareOperator::Eq, nullability)?;
-    if comparison.statistics().compute_max::<bool>(ctx) == Some(false) {
-        return Ok(comparison);
+    let mut comparison = compare_dtp(lhs.days(), ts_parts.days, CompareOperator::Eq, nullability)?
+        .execute::<BoolArray>(ctx)?;
+    if valid_rows_all(&comparison, false, ctx)? {
+        return Ok(comparison.into_array());
     }
 
     comparison = compare_dtp(
         lhs.seconds(),
-        ts_parts.seconds,
+        i64::from(ts_parts.seconds),
         CompareOperator::Eq,
         nullability,
     )?
-    .binary(comparison, Operator::And)?;
+    .boolean(comparison.into_array(), BooleanOperator::And)?
+    .execute::<BoolArray>(ctx)?;
 
-    if comparison.statistics().compute_max::<bool>(ctx) == Some(false) {
-        return Ok(comparison);
+    if valid_rows_all(&comparison, false, ctx)? {
+        return Ok(comparison.into_array());
     }
 
     compare_dtp(
         lhs.subseconds(),
-        ts_parts.subseconds,
+        i64::from(ts_parts.subseconds),
         CompareOperator::Eq,
         nullability,
     )?
-    .binary(comparison, Operator::And)
+    .boolean(comparison.into_array(), BooleanOperator::And)
 }
 
 fn compare_ne(
@@ -124,30 +144,32 @@ fn compare_ne(
         ts_parts.days,
         CompareOperator::NotEq,
         nullability,
-    )?;
-    if comparison.statistics().compute_min::<bool>(ctx) == Some(true) {
-        return Ok(comparison);
+    )?
+    .execute::<BoolArray>(ctx)?;
+    if valid_rows_all(&comparison, true, ctx)? {
+        return Ok(comparison.into_array());
     }
 
     comparison = compare_dtp(
         lhs.seconds(),
-        ts_parts.seconds,
+        i64::from(ts_parts.seconds),
         CompareOperator::NotEq,
         nullability,
     )?
-    .binary(comparison, Operator::Or)?;
+    .boolean(comparison.into_array(), BooleanOperator::Or)?
+    .execute::<BoolArray>(ctx)?;
 
-    if comparison.statistics().compute_min::<bool>(ctx) == Some(true) {
-        return Ok(comparison);
+    if valid_rows_all(&comparison, true, ctx)? {
+        return Ok(comparison.into_array());
     }
 
     compare_dtp(
         lhs.subseconds(),
-        ts_parts.subseconds,
+        i64::from(ts_parts.subseconds),
         CompareOperator::NotEq,
         nullability,
     )?
-    .binary(comparison, Operator::Or)
+    .boolean(comparison.into_array(), BooleanOperator::Or)
 }
 
 /// Orders timestamps by their parts.
@@ -170,40 +192,88 @@ fn compare_ordered(
         }
     };
 
-    let days_strict = compare_dtp(lhs.days(), ts_parts.days, strict, nullability)?;
-    if days_strict.statistics().compute_min::<bool>(ctx) == Some(true) {
-        return Ok(days_strict);
+    let days_strict =
+        compare_dtp(lhs.days(), ts_parts.days, strict, nullability)?.execute::<BoolArray>(ctx)?;
+    if valid_rows_all(&days_strict, true, ctx)? {
+        return Ok(days_strict.into_array());
     }
-    let days_eq = compare_dtp(lhs.days(), ts_parts.days, CompareOperator::Eq, nullability)?;
-    if days_eq.statistics().compute_max::<bool>(ctx) == Some(false) {
-        return Ok(days_strict);
+    let days_eq = compare_dtp(lhs.days(), ts_parts.days, CompareOperator::Eq, nullability)?
+        .execute::<BoolArray>(ctx)?;
+    if valid_rows_all(&days_eq, false, ctx)? {
+        return Ok(days_strict.into_array());
     }
+    let (days_strict, days_eq) = (days_strict.into_array(), days_eq.into_array());
 
-    let seconds_strict = compare_dtp(lhs.seconds(), ts_parts.seconds, strict, nullability)?;
+    let seconds_strict = compare_dtp(
+        lhs.seconds(),
+        i64::from(ts_parts.seconds),
+        strict,
+        nullability,
+    )?;
     let seconds_eq = compare_dtp(
         lhs.seconds(),
-        ts_parts.seconds,
+        i64::from(ts_parts.seconds),
         CompareOperator::Eq,
         nullability,
     )?;
-    let subseconds = compare_dtp(lhs.subseconds(), ts_parts.subseconds, operator, nullability)?;
+    let subseconds = compare_dtp(
+        lhs.subseconds(),
+        i64::from(ts_parts.subseconds),
+        operator,
+        nullability,
+    )?;
 
-    let within_day =
-        seconds_strict.binary(seconds_eq.binary(subseconds, Operator::And)?, Operator::Or)?;
-    days_strict.binary(days_eq.binary(within_day, Operator::And)?, Operator::Or)
+    let within_day = seconds_strict.boolean(
+        seconds_eq.boolean(subseconds, BooleanOperator::And)?,
+        BooleanOperator::Or,
+    )?;
+    days_strict.boolean(
+        days_eq.boolean(within_day, BooleanOperator::And)?,
+        BooleanOperator::Or,
+    )
+}
+
+/// Whether every valid row of `comparison` is `value`. This is `false` when no row is valid, as the
+/// min and max statistics of such an array are unknown.
+///
+/// The comparison is already evaluated, so a population count answers this, where the min and max
+/// statistics of a lazy comparison would evaluate it again.
+fn valid_rows_all(
+    comparison: &BoolArray,
+    value: bool,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    let bits = comparison.to_bit_buffer();
+    let valid = comparison.validity()?.execute_mask(comparison.len(), ctx)?;
+    let (valid_count, true_count) = match valid.bit_buffer() {
+        AllOr::All => (bits.len(), bits.true_count()),
+        AllOr::None => return Ok(false),
+        AllOr::Some(valid_bits) => (valid.true_count(), (&bits & valid_bits).true_count()),
+    };
+
+    if valid_count == 0 {
+        return Ok(false);
+    }
+
+    Ok(if value {
+        true_count == valid_count
+    } else {
+        true_count == 0
+    })
 }
 
 fn compare_dtp(
     lhs: &ArrayRef,
-    rhs: i32,
+    rhs: i64,
     operator: CompareOperator,
     nullability: Nullability,
 ) -> VortexResult<ArrayRef> {
     // Since nullability is stripped from RHS and carried forward through nullability argument we want to incorporate it into lhs.dtype() that we cast rhs into
     match Scalar::from(rhs).cast(&lhs.dtype().with_nullability(nullability)) {
-        Ok(casted) => lhs.binary(
+        Ok(casted) => lhs.compare(
             ConstantArray::new(casted, lhs.len()).into_array(),
-            Operator::from(operator),
+            operator,
+            CompareMode::TOTAL_ORDER,
         ),
         // The narrowing cast failed, so rhs is either > or < every value in lhs.
         // rhs positive => > all lhs
@@ -245,30 +315,38 @@ fn compare_dtp(
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
+    use std::sync::LazyLock;
+
     use rstest::rstest;
+    use vortex_aggregates::sum::sum;
     use vortex_array::ArrayRef;
     use vortex_array::ExecutionCtx;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::aggregate_fn::fns::sum::sum;
-    use vortex_array::array_session;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::arrays::TemporalArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::IntegerPType;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
-    use vortex_array::extension::datetime::TimestampOptions;
     use vortex_array::scalar::Scalar;
-    use vortex_array::scalar_fn::fns::binary::CompareKernel;
+    use vortex_array::scalar_fn::builtin::compare::CompareKernel;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
+    use vortex_session::VortexSession;
+    use vortex_temporal::arrays::TemporalArray;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
+    use vortex_temporal::datetime::TimestampOptions;
 
     use super::*;
     use crate::DateTimeParts;
     use crate::DateTimePartsArray;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
 
     fn dtp_array_from_timestamp<T: IntegerPType>(
         value: T,
@@ -280,7 +358,7 @@ mod test {
                 TimeUnit::Seconds,
                 Some("UTC".into()),
             ),
-            &mut array_session().create_execution_ctx(),
+            &mut SESSION.create_execution_ctx(),
         )
         .expect("Failed to construct DateTimePartsArray from TemporalArray")
     }
@@ -300,20 +378,28 @@ mod test {
     #[case(Validity::AllValid, Validity::NonNullable)]
     #[case(Validity::AllValid, Validity::AllValid)]
     fn compare_date_time_parts_eq(#[case] lhs_validity: Validity, #[case] rhs_validity: Validity) {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let lhs = dtp_array_from_timestamp(86400i64, lhs_validity); // January 2, 1970, 00:00:00 UTC
         let rhs = dtp_array_from_timestamp(86400i64, rhs_validity.clone()); // January 2, 1970, 00:00:00 UTC
         let comparison = lhs
             .clone()
             .into_array()
-            .binary(rhs.into_array(), Operator::Eq)
+            .compare(
+                rhs.into_array(),
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
+            )
             .unwrap();
         assert_eq!(true_count(&comparison, &mut ctx), 1);
 
         let rhs = dtp_array_from_timestamp(0i64, rhs_validity); // January 1, 1970, 00:00:00 UTC
         let comparison = lhs
             .into_array()
-            .binary(rhs.into_array(), Operator::Eq)
+            .compare(
+                rhs.into_array(),
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
+            )
             .unwrap();
         assert_eq!(true_count(&comparison, &mut ctx), 0);
     }
@@ -324,20 +410,28 @@ mod test {
     #[case(Validity::AllValid, Validity::NonNullable)]
     #[case(Validity::AllValid, Validity::AllValid)]
     fn compare_date_time_parts_ne(#[case] lhs_validity: Validity, #[case] rhs_validity: Validity) {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let lhs = dtp_array_from_timestamp(86400i64, lhs_validity); // January 2, 1970, 00:00:00 UTC
         let rhs = dtp_array_from_timestamp(86401i64, rhs_validity.clone()); // January 2, 1970, 00:00:01 UTC
         let comparison = lhs
             .clone()
             .into_array()
-            .binary(rhs.into_array(), Operator::NotEq)
+            .compare(
+                rhs.into_array(),
+                CompareOperator::NotEq,
+                CompareMode::TOTAL_ORDER,
+            )
             .unwrap();
         assert_eq!(true_count(&comparison, &mut ctx), 1);
 
         let rhs = dtp_array_from_timestamp(86400i64, rhs_validity); // January 2, 1970, 00:00:00 UTC
         let comparison = lhs
             .into_array()
-            .binary(rhs.into_array(), Operator::NotEq)
+            .compare(
+                rhs.into_array(),
+                CompareOperator::NotEq,
+                CompareMode::TOTAL_ORDER,
+            )
             .unwrap();
         assert_eq!(true_count(&comparison, &mut ctx), 0);
     }
@@ -348,13 +442,17 @@ mod test {
     #[case(Validity::AllValid, Validity::NonNullable)]
     #[case(Validity::AllValid, Validity::AllValid)]
     fn compare_date_time_parts_lt(#[case] lhs_validity: Validity, #[case] rhs_validity: Validity) {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let lhs = dtp_array_from_timestamp(0i64, lhs_validity); // January 1, 1970, 01:00:00 UTC
         let rhs = dtp_array_from_timestamp(86400i64, rhs_validity); // January 2, 1970, 00:00:00 UTC
 
         let comparison = lhs
             .into_array()
-            .binary(rhs.into_array(), Operator::Lt)
+            .compare(
+                rhs.into_array(),
+                CompareOperator::Lt,
+                CompareMode::TOTAL_ORDER,
+            )
             .unwrap();
         assert_eq!(true_count(&comparison, &mut ctx), 1);
     }
@@ -365,13 +463,17 @@ mod test {
     #[case(Validity::AllValid, Validity::NonNullable)]
     #[case(Validity::AllValid, Validity::AllValid)]
     fn compare_date_time_parts_gt(#[case] lhs_validity: Validity, #[case] rhs_validity: Validity) {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let lhs = dtp_array_from_timestamp(86400i64, lhs_validity); // January 2, 1970, 02:00:00 UTC
         let rhs = dtp_array_from_timestamp(0i64, rhs_validity); // January 1, 1970, 01:00:00 UTC
 
         let comparison = lhs
             .into_array()
-            .binary(rhs.into_array(), Operator::Gt)
+            .compare(
+                rhs.into_array(),
+                CompareOperator::Gt,
+                CompareMode::TOTAL_ORDER,
+            )
             .unwrap();
         assert_eq!(true_count(&comparison, &mut ctx), 1);
     }
@@ -385,7 +487,7 @@ mod test {
         #[case] lhs_validity: Validity,
         #[case] rhs_validity: Validity,
     ) {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let temporal_array = TemporalArray::new_timestamp(
             PrimitiveArray::new(buffer![0i64], lhs_validity.clone()).into_array(),
             TimeUnit::Seconds,
@@ -406,27 +508,43 @@ mod test {
         let comparison = lhs
             .clone()
             .into_array()
-            .binary(rhs.clone().into_array(), Operator::Eq)
+            .compare(
+                rhs.clone().into_array(),
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
+            )
             .unwrap();
         assert_eq!(true_count(&comparison, &mut ctx), 0);
 
         let comparison = lhs
             .clone()
             .into_array()
-            .binary(rhs.clone().into_array(), Operator::NotEq)
+            .compare(
+                rhs.clone().into_array(),
+                CompareOperator::NotEq,
+                CompareMode::TOTAL_ORDER,
+            )
             .unwrap();
         assert_eq!(true_count(&comparison, &mut ctx), 1);
 
         let comparison = lhs
             .clone()
             .into_array()
-            .binary(rhs.clone().into_array(), Operator::Lt)
+            .compare(
+                rhs.clone().into_array(),
+                CompareOperator::Lt,
+                CompareMode::TOTAL_ORDER,
+            )
             .unwrap();
         assert_eq!(true_count(&comparison, &mut ctx), 1);
 
         let comparison = lhs
             .into_array()
-            .binary(rhs.into_array(), Operator::Lte)
+            .compare(
+                rhs.into_array(),
+                CompareOperator::Lte,
+                CompareMode::TOTAL_ORDER,
+            )
             .unwrap();
         assert_eq!(true_count(&comparison, &mut ctx), 1);
 
@@ -434,11 +552,47 @@ mod test {
         // being larger. Therefore, these cases are not covered by unit tests.
     }
 
+    #[rstest]
+    #[case::eq(CompareOperator::Eq, false)]
+    #[case::not_eq(CompareOperator::NotEq, true)]
+    #[case::lt(CompareOperator::Lt, true)]
+    #[case::lte(CompareOperator::Lte, true)]
+    #[case::gt(CompareOperator::Gt, false)]
+    #[case::gte(CompareOperator::Gte, false)]
+    fn compare_date_time_parts_extreme_days_constant(
+        #[case] operator: CompareOperator,
+        #[case] expected: bool,
+    ) -> VortexResult<()> {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+        let timestamp = Scalar::extension::<Timestamp>(
+            TimestampOptions {
+                unit: TimeUnit::Seconds,
+                tz: Some("UTC".into()),
+            },
+            i64::MAX.into(),
+        );
+        let rhs = ConstantArray::new(timestamp, 1).into_array();
+        let lhs = DateTimeParts::try_new(
+            rhs.dtype().clone(),
+            buffer![0i32].into_array(),
+            buffer![0u32].into_array(),
+            buffer![0i64].into_array(),
+        )?;
+
+        let comparison = DateTimeParts::compare(lhs.as_view(), &rhs, operator, &mut ctx)?
+            .expect("constant timestamps use the DateTimeParts comparison kernel");
+        assert_arrays_eq!(comparison, BoolArray::from_iter([expected]), &mut ctx);
+
+        Ok(())
+    }
+
     #[test]
     fn compare_date_time_parts_eq_out_of_range_seconds_constant() -> VortexResult<()> {
         const QUERY_TIMESTAMP_MS: i64 = 1_786_576_785_621;
 
-        let session = array_session();
+        let session = VortexSession::empty();
         crate::initialize(&session);
         let mut ctx = session.create_execution_ctx();
         let timestamp = Scalar::extension::<Timestamp>(
@@ -456,7 +610,9 @@ mod test {
             buffer![0u16].into_array(),
         )?;
 
-        let comparison = lhs.into_array().binary(rhs, Operator::Eq)?;
+        let comparison =
+            lhs.into_array()
+                .compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
 
         assert_eq!(true_count(&comparison, &mut ctx), 0);
         Ok(())
@@ -469,7 +625,7 @@ mod test {
         // 1969-12-31, which splits to a day of `-1`: below the minimum of an unsigned days array.
         const BEFORE_EPOCH_MS: i64 = -86_400_000;
 
-        let session = array_session();
+        let session = VortexSession::empty();
         crate::initialize(&session);
         let mut ctx = session.create_execution_ctx();
         let timestamp = Scalar::extension::<Timestamp>(
@@ -489,10 +645,10 @@ mod test {
         )?
         .into_array();
 
-        let lt = lhs.binary(rhs.clone(), Operator::Lt)?;
+        let lt = lhs.compare(rhs.clone(), CompareOperator::Lt, CompareMode::TOTAL_ORDER)?;
         assert_eq!(true_count(&lt, &mut ctx), 0);
 
-        let gt = lhs.binary(rhs, Operator::Gt)?;
+        let gt = lhs.compare(rhs, CompareOperator::Gt, CompareMode::TOTAL_ORDER)?;
         assert_eq!(true_count(&gt, &mut ctx), 1);
         Ok(())
     }
@@ -506,7 +662,7 @@ mod test {
         #[case] days_validity: Validity,
         #[case] expected: [Option<bool>; 2],
     ) -> VortexResult<()> {
-        let session = array_session();
+        let session = VortexSession::empty();
         crate::initialize(&session);
         let mut ctx = session.create_execution_ctx();
         // 1969-12-31, a day of `-1`: below the minimum of an unsigned days array.
@@ -526,7 +682,7 @@ mod test {
         )?
         .into_array();
 
-        let gt = lhs.binary(rhs, Operator::Gt)?;
+        let gt = lhs.compare(rhs, CompareOperator::Gt, CompareMode::TOTAL_ORDER)?;
         assert_arrays_eq!(gt, BoolArray::from_iter(expected), &mut ctx);
         Ok(())
     }
@@ -564,7 +720,7 @@ mod test {
         unit: TimeUnit,
         constants: impl IntoIterator<Item = i64>,
     ) -> VortexResult<()> {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let temporal =
             TemporalArray::new_timestamp(timestamps.into_array(), unit, Some("UTC".into()));
         let array = DateTimeParts::try_from_temporal(temporal.clone(), &mut ctx)?;
@@ -578,10 +734,11 @@ mod test {
                     &mut ctx,
                 )?
                 .unwrap_or_else(|| panic!("datetime-parts compare must engage for {operator:?}"));
-                let expected = temporal
-                    .clone()
-                    .into_array()
-                    .binary(rhs.clone(), Operator::from(operator))?;
+                let expected = temporal.clone().into_array().compare(
+                    rhs.clone(),
+                    operator,
+                    CompareMode::TOTAL_ORDER,
+                )?;
                 assert_arrays_eq!(actual, expected, &mut ctx);
             }
         }
@@ -640,9 +797,65 @@ mod test {
         assert_matches_temporal(nullable, unit, constants)
     }
 
+    #[rstest]
+    #[case::seconds(TimeUnit::Seconds)]
+    #[case::milliseconds(TimeUnit::Milliseconds)]
+    #[case::microseconds(TimeUnit::Microseconds)]
+    #[case::nanoseconds(TimeUnit::Nanoseconds)]
+    fn test_storage_extremes_match_temporal(#[case] unit: TimeUnit) -> VortexResult<()> {
+        let values = [
+            i64::MIN,     // Smallest storage value.
+            i64::MIN + 1, // Same day as the minimum.
+            -1,           // Before the epoch.
+            0,            // Unix epoch.
+            1,            // After the epoch.
+            i64::MAX - 1, // Same day as the maximum.
+            i64::MAX,     // Largest storage value.
+        ];
+        assert_matches_temporal(PrimitiveArray::from_iter(values), unit, values)?;
+        let nullable = PrimitiveArray::from_option_iter(
+            values
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| (i != 3).then_some(value)),
+        );
+        assert_matches_temporal(nullable, unit, values)
+    }
+
+    #[rstest]
+    #[case::storage(Scalar::from(1500i64))]
+    #[case::different_unit(Scalar::extension::<Timestamp>(
+        TimestampOptions { unit: TimeUnit::Nanoseconds, tz: None },
+        Scalar::from(1_500_000_000i64),
+    ))]
+    fn test_comparison_rejects_mismatched_constant_dtype(
+        #[case] scalar: Scalar,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let temporal = TemporalArray::new_timestamp(
+            buffer![1600i64, 1400].into_array(),
+            TimeUnit::Milliseconds,
+            None,
+        );
+        let array = DateTimeParts::try_from_temporal(temporal, &mut ctx)?;
+        let rhs = ConstantArray::new(scalar, array.len()).into_array();
+
+        assert!(
+            <DateTimeParts as CompareKernel>::compare(
+                array.as_view(),
+                &rhs,
+                CompareOperator::Lt,
+                &mut ctx,
+            )
+            .is_err()
+        );
+
+        Ok(())
+    }
+
     #[test]
     fn null_rows_stay_null_when_parts_differ() -> VortexResult<()> {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         // Row 1 is null and its stored seconds differ from the constant's.
         let values = PrimitiveArray::new(
             buffer![86_400i64 + 5, 86_400i64 + 7, 86_400i64 + 5],

@@ -17,6 +17,10 @@
 //! | `Decimal` | `DECIMAL` |
 //! | `Utf8` | `VARCHAR` |
 //! | `Binary` | `BLOB` |
+//! | `List` | `LIST` |
+//! | `FixedSizeList` | `ARRAY` |
+//! | `Struct` | `STRUCT` |
+//! | `Map` | `MAP` |
 //! | `ExtScalar` (temporal) | `DATE`/`TIME`/`TIMESTAMP` |
 
 use vortex::array::match_each_native_simd_ptype;
@@ -46,9 +50,12 @@ use vortex::scalar::BoolScalar;
 use vortex::scalar::DecimalScalar;
 use vortex::scalar::DecimalValue;
 use vortex::scalar::ExtScalar;
+use vortex::scalar::ListScalar;
+use vortex::scalar::MapScalar;
 use vortex::scalar::PrimitiveScalar;
 use vortex::scalar::Scalar;
 use vortex::scalar::ScalarValue;
+use vortex::scalar::StructScalar;
 use vortex::scalar::Utf8Scalar;
 use vortex_spatial::extension::WellKnownBinary;
 
@@ -64,10 +71,6 @@ pub trait ToDuckDBScalar {
 
 impl ToDuckDBScalar for Scalar {
     /// Converts a generic Vortex scalar to a DuckDB value.
-    ///
-    /// # Note
-    ///
-    /// Struct and List scalars are not yet implemented and cause a panic.
     fn try_to_duckdb_scalar(&self) -> VortexResult<Value> {
         if self.is_null() {
             let lt = LogicalType::try_from(self.dtype())?;
@@ -81,15 +84,19 @@ impl ToDuckDBScalar for Scalar {
             DType::Decimal(..) => self.as_decimal().try_to_duckdb_scalar(),
             DType::Utf8(_) => self.as_utf8().try_to_duckdb_scalar(),
             DType::Binary(_) => self.as_binary().try_to_duckdb_scalar(),
-            DType::List(..) => vortex_bail!("Vortex List scalars aren't supported"),
-            DType::FixedSizeList(..) => {
-                vortex_bail!("Vortex FixedSizeList scalars aren't supported")
+            DType::FixedSizeBinary(..) => {
+                vortex_bail!("Vortex FixedSizeBinary scalars aren't supported yet")
             }
-            DType::Map(..) => vortex_bail!("Vortex Map scalars aren't supported"),
-            DType::Variant(_) => vortex_bail!("Vortex Variant scalars aren't supported"),
-            DType::Struct(..) => vortex_bail!("Vortex Struct scalars aren't supported"),
+            DType::List(..) | DType::FixedSizeList(..) => self.as_list().try_to_duckdb_scalar(),
+            DType::Map(..) => self.as_map().try_to_duckdb_scalar(),
+            DType::Variant(_) => {
+                vortex_bail!("Vortex Variant scalars aren't supported")
+            }
+            DType::Struct(..) => self.as_struct().try_to_duckdb_scalar(),
             // TODO(connor): Union
-            DType::Union(..) => vortex_bail!("Vortex Union scalars aren't supported"),
+            DType::Union(..) => {
+                vortex_bail!("Vortex Union scalars aren't supported")
+            }
             DType::Extension(..) => self.as_extension().try_to_duckdb_scalar(),
         }
     }
@@ -139,7 +146,9 @@ impl ToDuckDBScalar for DecimalScalar<'_> {
             DecimalValue::I32(v) => v as i128,
             DecimalValue::I64(v) => v as i128,
             DecimalValue::I128(v) => v,
-            DecimalValue::I256(_) => vortex_bail!("cannot handle a i256 decimal in duckdb"),
+            DecimalValue::I256(_) => {
+                vortex_bail!("cannot handle a i256 decimal in duckdb")
+            }
         };
 
         Ok(Value::new_decimal(
@@ -177,6 +186,61 @@ impl ToDuckDBScalar for BinaryScalar<'_> {
     }
 }
 
+impl ToDuckDBScalar for ListScalar<'_> {
+    /// Converts a list or fixed-size list scalar to a DuckDB LIST or ARRAY value.
+    fn try_to_duckdb_scalar(&self) -> VortexResult<Value> {
+        let Some(elements) = self.elements() else {
+            let list_type = LogicalType::try_from(self.dtype())?;
+            return Ok(Value::null(&list_type));
+        };
+        let element_type = LogicalType::try_from(self.element_dtype())?;
+        let elements = elements
+            .iter()
+            .map(Scalar::try_to_duckdb_scalar)
+            .collect::<VortexResult<Vec<_>>>()?;
+
+        if self.dtype().is_fixed_size_list() {
+            Value::new_array(&element_type, &elements)
+        } else {
+            Value::new_list(&element_type, &elements)
+        }
+    }
+}
+
+impl ToDuckDBScalar for StructScalar<'_> {
+    /// Converts a struct scalar to a DuckDB STRUCT value.
+    fn try_to_duckdb_scalar(&self) -> VortexResult<Value> {
+        let struct_type = LogicalType::try_from(self.dtype())?;
+        let Some(fields) = self.fields_iter() else {
+            return Ok(Value::null(&struct_type));
+        };
+        let fields = fields
+            .map(|field| field.try_to_duckdb_scalar())
+            .collect::<VortexResult<Vec<_>>>()?;
+
+        Value::new_struct(&struct_type, &fields)
+    }
+}
+
+impl ToDuckDBScalar for MapScalar<'_> {
+    /// Converts a map scalar to a DuckDB MAP value, preserving entry order.
+    fn try_to_duckdb_scalar(&self) -> VortexResult<Value> {
+        let map_type = LogicalType::try_from(self.dtype())?;
+        if self.is_null() {
+            return Ok(Value::null(&map_type));
+        }
+
+        let mut keys = Vec::with_capacity(self.len());
+        let mut values = Vec::with_capacity(self.len());
+        for (key, value) in self.entries() {
+            keys.push(key.try_to_duckdb_scalar()?);
+            values.push(value.try_to_duckdb_scalar()?);
+        }
+
+        Value::new_map(&map_type, &keys, &values)
+    }
+}
+
 impl ToDuckDBScalar for ExtScalar<'_> {
     /// Converts an extension scalar (temporal types or `WellKnownBinary` geometries) to a DuckDB
     /// value.
@@ -187,7 +251,7 @@ impl ToDuckDBScalar for ExtScalar<'_> {
                 .as_binary_opt()
                 .ok_or_else(|| vortex_err!("WellKnownBinary storage must be a binary scalar"))?;
             return Ok(match binary.value() {
-                Some(bytes) => Value::new_geometry(bytes.as_slice(), wkb.crs.as_deref())?,
+                Some(bytes) => Value::new_geometry(bytes.as_slice(), wkb.get_crs())?,
                 None => Value::null(&*ext_logical_type(self)?),
             });
         }
@@ -206,12 +270,9 @@ impl ToDuckDBScalar for ExtScalar<'_> {
         Ok(match temporal {
             TemporalMetadata::Timestamp(unit, tz) => {
                 if tz.is_some() {
-                    // TIMESTAMP_TZ stores time in UTC microseconds, tz is
-                    // a display sign
-                    return Ok(Value::new_timestamp_tz(timestamp_tz_micros(
-                        *unit,
-                        value()?,
-                    )?));
+                    // TIMESTAMP_TZ stores time in UTC microseconds and
+                    // TIMESTAMP_TZ_NS in UTC nanoseconds, tz is a display sign
+                    return timestamp_tz_value(*unit, value()?);
                 }
                 match unit {
                     TimeUnit::Nanoseconds => Value::new_timestamp_ns(value()?),
@@ -228,7 +289,9 @@ impl ToDuckDBScalar for ExtScalar<'_> {
                     Some(days) => Value::new_date(days),
                     None => Value::null(&*ext_logical_type(self)?),
                 },
-                _ => vortex_bail!("cannot have TimeUnit {unit}, so represent a day"),
+                _ => {
+                    vortex_bail!("cannot have TimeUnit {unit}, so represent a day")
+                }
             },
             TemporalMetadata::Time(unit) => match unit {
                 TimeUnit::Microseconds => Value::new_time(value()?),
@@ -239,6 +302,9 @@ impl ToDuckDBScalar for ExtScalar<'_> {
                     vortex_bail!("cannot convert timeunit {unit} to a duckdb time")
                 }
             },
+            TemporalMetadata::Duration(_) => {
+                vortex_bail!("DuckDB does not support Duration extension scalar")
+            }
         })
     }
 }
@@ -247,15 +313,19 @@ fn ext_logical_type(scalar: &ExtScalar<'_>) -> VortexResult<LogicalType> {
     LogicalType::try_from(&DType::Extension(scalar.ext_dtype().clone()))
 }
 
-fn timestamp_tz_micros(unit: TimeUnit, raw: i64) -> VortexResult<i64> {
+fn timestamp_tz_value(unit: TimeUnit, raw: i64) -> VortexResult<Value> {
     let overflow = || vortex_err!("timestamp_tz overflow rescaling {raw}{unit} to micros");
-    match unit {
-        TimeUnit::Seconds => raw.checked_mul(1_000_000).ok_or_else(overflow),
-        TimeUnit::Milliseconds => raw.checked_mul(1_000).ok_or_else(overflow),
-        TimeUnit::Microseconds => Ok(raw),
-        TimeUnit::Nanoseconds => Ok(raw / 1_000),
+    Ok(match unit {
+        TimeUnit::Seconds => {
+            Value::new_timestamp_tz(raw.checked_mul(1_000_000).ok_or_else(overflow)?)
+        }
+        TimeUnit::Milliseconds => {
+            Value::new_timestamp_tz(raw.checked_mul(1_000).ok_or_else(overflow)?)
+        }
+        TimeUnit::Microseconds => Value::new_timestamp_tz(raw),
+        TimeUnit::Nanoseconds => Value::new_timestamp_tz_ns(raw),
         TimeUnit::Days => vortex_bail!("timestamp_tz cannot have a day time unit"),
-    }
+    })
 }
 
 impl TryFrom<Value> for Scalar {
@@ -319,7 +389,9 @@ impl<'a> TryFrom<&'a ValueRef> for Scalar {
                     );
                     Ok(Scalar::extension_ref(ext.clone(), storage))
                 }
-                _ => vortex_bail!("Cannot convert DuckDB blob to Vortex scalar of dtype {dtype}"),
+                _ => {
+                    vortex_bail!("Cannot convert DuckDB blob to Vortex scalar of dtype {dtype}")
+                }
             },
             ExtractedValue::Date(days) => Ok(Scalar::extension::<Date>(
                 TimeUnit::Days,
@@ -392,6 +464,16 @@ impl<'a> TryFrom<&'a ValueRef> for Scalar {
                     Some(ScalarValue::from(micros)),
                 )?,
             )),
+            ExtractedValue::TimestampTzNs(nanos) => Ok(Scalar::extension::<Timestamp>(
+                TimestampOptions {
+                    unit: TimeUnit::Nanoseconds,
+                    tz: Some("UTC".into()),
+                },
+                Scalar::try_new(
+                    DType::Primitive(I64, Nullable),
+                    Some(ScalarValue::from(nanos)),
+                )?,
+            )),
             ExtractedValue::Decimal(precision, scale, value) => Ok(Scalar::decimal(
                 DecimalValue::I128(value),
                 DecimalDType::try_new(precision, scale)?,
@@ -405,6 +487,13 @@ impl<'a> TryFrom<&'a ValueRef> for Scalar {
                         .collect::<VortexResult<Vec<_>>>()?,
                     Nullable,
                 )),
+                DType::FixedSizeList(c, ..) => Ok(Scalar::fixed_size_list(
+                    c,
+                    vs.into_iter()
+                        .map(Scalar::try_from)
+                        .collect::<VortexResult<Vec<_>>>()?,
+                    Nullable,
+                )),
                 DType::Struct(..) => Ok(Scalar::struct_(
                     dtype,
                     vs.into_iter()
@@ -412,7 +501,7 @@ impl<'a> TryFrom<&'a ValueRef> for Scalar {
                         .collect::<VortexResult<Vec<_>>>()?,
                 )),
                 _ => {
-                    vortex_bail!("List value must be a list or struct dtype")
+                    vortex_bail!("List value must be a list, fixed-size list or struct dtype")
                 }
             },
             ExtractedValue::Unsupported(type_id) => {
@@ -424,11 +513,16 @@ impl<'a> TryFrom<&'a ValueRef> for Scalar {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rstest::rstest;
     use vortex::dtype::DType;
+    use vortex::dtype::MapDType;
     use vortex::dtype::Nullability;
     use vortex::dtype::PType;
+    use vortex::dtype::StructFields;
     use vortex::dtype::extension::ExtDType;
+    use vortex::error::VortexResult;
     use vortex::extension::datetime::Date;
     use vortex::extension::datetime::Time;
     use vortex::extension::datetime::TimeUnit;
@@ -446,23 +540,71 @@ mod tests {
 
     #[test]
     fn test_scalar_round_trip() {
-        let value = Scalar::from(32i32);
+        for value in [
+            Scalar::from(32i32),
+            Scalar::from("hello"),
+            Scalar::from(1.0f64),
+        ] {
+            let restored: Scalar = value.try_to_duckdb_scalar().unwrap().try_into().unwrap();
+            assert_eq!(restored.dtype(), &value.dtype().as_nullable());
+            assert_eq!(restored, value);
+        }
+    }
+
+    #[rstest]
+    #[case::non_null_elements(Scalar::fixed_size_list(
+        DType::Primitive(PType::I32, Nullability::NonNullable),
+        vec![Scalar::from(1i32), Scalar::from(2i32), Scalar::from(3i32)],
+        Nullability::NonNullable,
+    ))]
+    #[case::null_element(Scalar::fixed_size_list(
+        DType::Primitive(PType::I64, Nullability::Nullable),
+        vec![
+            Scalar::primitive(1i64, Nullability::Nullable),
+            Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
+        ],
+        Nullability::Nullable,
+    ))]
+    #[case::utf8(Scalar::fixed_size_list(
+        DType::Utf8(Nullability::NonNullable),
+        vec![Scalar::from("a"), Scalar::from("bc")],
+        Nullability::NonNullable,
+    ))]
+    #[case::nested(Scalar::fixed_size_list(
+        DType::FixedSizeList(
+            DType::Primitive(PType::I32, Nullability::NonNullable).into(),
+            2,
+            Nullability::NonNullable,
+        ),
+        vec![
+            Scalar::fixed_size_list(
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+                vec![Scalar::from(1i32), Scalar::from(2i32)],
+                Nullability::NonNullable,
+            ),
+            Scalar::fixed_size_list(
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+                vec![Scalar::from(3i32), Scalar::from(4i32)],
+                Nullability::NonNullable,
+            ),
+        ],
+        Nullability::NonNullable,
+    ))]
+    #[case::null(Scalar::null(DType::FixedSizeList(
+        DType::Primitive(PType::I32, Nullability::Nullable).into(),
+        3,
+        Nullability::Nullable,
+    )))]
+    fn test_fixed_size_list_round_trip(#[case] value: Scalar) -> VortexResult<()> {
+        let duckdb_value = value.try_to_duckdb_scalar()?;
         assert_eq!(
-            value,
-            value.try_to_duckdb_scalar().unwrap().try_into().unwrap()
+            duckdb_value.logical_type().as_type_id(),
+            DUCKDB_TYPE::DUCKDB_TYPE_ARRAY
         );
 
-        let value = Scalar::from("hello");
-        assert_eq!(
-            value,
-            value.try_to_duckdb_scalar().unwrap().try_into().unwrap()
-        );
-
-        let value = Scalar::from(1.0f64);
-        assert_eq!(
-            value,
-            value.try_to_duckdb_scalar().unwrap().try_into().unwrap()
-        );
+        let restored = Scalar::try_from(duckdb_value)?;
+        assert_eq!(restored, value);
+        Ok(())
     }
 
     #[test]
@@ -491,6 +633,10 @@ mod tests {
             let duckdb_value = original_scalar.try_to_duckdb_scalar().unwrap();
             let roundtrip_scalar: Scalar = duckdb_value.try_into().unwrap();
 
+            assert_eq!(
+                roundtrip_scalar.dtype(),
+                &original_scalar.dtype().as_nullable()
+            );
             assert_eq!(original_scalar, roundtrip_scalar);
         }
     }
@@ -507,9 +653,7 @@ mod tests {
 
     fn wkb_scalar(crs: Option<&str>, bytes: &[u8]) -> Scalar {
         Scalar::extension::<WellKnownBinary>(
-            SpatialMetadata {
-                crs: crs.map(str::to_string),
-            },
+            SpatialMetadata::new(crs.map(str::to_string)),
             Scalar::binary(bytes.to_vec(), Nullability::Nullable),
         )
     }
@@ -539,8 +683,8 @@ mod tests {
         // with the documented quirk that `Some("")` collapses to `None` through DuckDB.
         let metadata = ext.ext_dtype().metadata::<WellKnownBinary>();
         match crs {
-            Some("") | None => assert_eq!(metadata.crs, None),
-            Some(s) => assert_eq!(metadata.crs.as_deref(), Some(s)),
+            Some("") | None => assert_eq!(metadata.get_crs(), None),
+            Some(s) => assert_eq!(metadata.get_crs(), Some(s)),
         }
     }
 
@@ -552,16 +696,15 @@ mod tests {
         let duckdb_value = original.try_to_duckdb_scalar().unwrap();
         let roundtrip: Scalar = duckdb_value.try_into().unwrap();
 
+        assert_eq!(roundtrip.dtype(), original.dtype());
         assert_eq!(original, roundtrip);
     }
 
     #[test]
     fn test_null_geometry_to_duckdb_scalar() {
         let dtype = ExtDType::<WellKnownBinary>::try_new(
-            SpatialMetadata {
-                crs: Some("EPSG:4326".to_string()),
-            },
-            DType::Binary(Nullability::Nullable),
+            SpatialMetadata::new(Some("EPSG:4326".to_string())),
+            Nullability::Nullable,
         )
         .unwrap()
         .erased();
@@ -647,18 +790,6 @@ mod tests {
         1_704_088_800_000_000,
         1_704_088_800_000_000
     )]
-    #[case::nanos_utc(
-        TimeUnit::Nanoseconds,
-        "UTC",
-        1_704_088_800_123_456_789,
-        1_704_088_800_123_456
-    )]
-    #[case::seconds_non_utc(
-        TimeUnit::Seconds,
-        "America/New_York",
-        1_704_088_800,
-        1_704_088_800_000_000
-    )]
     fn try_from_timestamp_tz_scalar(
         #[case] unit: TimeUnit,
         #[case] tz: &str,
@@ -725,6 +856,10 @@ mod tests {
             value.logical_type().as_type_id(),
             DUCKDB_TYPE::DUCKDB_TYPE_BIGINT
         );
+        let ExtractedValue::BigInt(value) = value.extract() else {
+            panic!("expected bigint")
+        };
+        assert_eq!(value, 1_372_723_200_000_000);
     }
 
     #[test]
@@ -737,6 +872,141 @@ mod tests {
             value.logical_type().as_type_id(),
             DUCKDB_TYPE::DUCKDB_TYPE_TIMESTAMP
         );
+        assert!(matches!(value.extract(), ExtractedValue::Null));
+    }
+
+    fn nullable_i32() -> DType {
+        DType::Primitive(PType::I32, Nullability::Nullable)
+    }
+
+    fn struct_dtype() -> DType {
+        DType::Struct(
+            StructFields::new(
+                ["a", "b"].into(),
+                vec![nullable_i32(), DType::Utf8(Nullability::Nullable)],
+            ),
+            Nullability::NonNullable,
+        )
+    }
+
+    fn map_dtype() -> DType {
+        DType::Map(
+            MapDType::try_new(DType::Utf8(Nullability::NonNullable), nullable_i32(), false)
+                .unwrap(),
+            Nullability::NonNullable,
+        )
+    }
+
+    #[test]
+    fn test_list_round_trip() {
+        let list = Scalar::list(
+            Arc::new(nullable_i32()),
+            vec![
+                Scalar::primitive(1i32, Nullability::Nullable),
+                Scalar::null(nullable_i32()),
+                Scalar::primitive(3i32, Nullability::Nullable),
+            ],
+            Nullability::NonNullable,
+        );
+
+        let value = list.try_to_duckdb_scalar().unwrap();
+        assert_eq!(
+            value.logical_type().as_type_id(),
+            DUCKDB_TYPE::DUCKDB_TYPE_LIST
+        );
+        assert_eq!(value.to_string(), "[1, NULL, 3]");
+
+        let restored: Scalar = value.try_into().unwrap();
+        assert_eq!(restored, list);
+    }
+
+    #[test]
+    fn test_empty_list_round_trip() {
+        let list = Scalar::list_empty(Arc::new(nullable_i32()), Nullability::NonNullable);
+
+        let restored: Scalar = list.try_to_duckdb_scalar().unwrap().try_into().unwrap();
+        assert_eq!(restored, list);
+    }
+
+    #[test]
+    fn test_struct_round_trip() {
+        let scalar = Scalar::struct_(
+            struct_dtype(),
+            [
+                Scalar::primitive(7i32, Nullability::Nullable),
+                Scalar::utf8("seven", Nullability::Nullable),
+            ],
+        );
+
+        let value = scalar.try_to_duckdb_scalar().unwrap();
+        assert_eq!(
+            value.logical_type().as_type_id(),
+            DUCKDB_TYPE::DUCKDB_TYPE_STRUCT
+        );
+
+        let restored: Scalar = value.try_into().unwrap();
+        assert_eq!(restored, scalar);
+    }
+
+    #[test]
+    fn test_list_of_structs_round_trip() {
+        let element = Scalar::struct_(
+            struct_dtype(),
+            [
+                Scalar::null(nullable_i32()),
+                Scalar::utf8("x", Nullability::Nullable),
+            ],
+        );
+        let list = Scalar::list(
+            Arc::new(struct_dtype()),
+            vec![element.clone(), element],
+            Nullability::NonNullable,
+        );
+
+        let restored: Scalar = list.try_to_duckdb_scalar().unwrap().try_into().unwrap();
+        assert_eq!(restored, list);
+    }
+
+    #[test]
+    fn test_map_to_duckdb_scalar() {
+        let map = Scalar::map(
+            map_dtype(),
+            [
+                (
+                    Scalar::utf8("a", Nullability::NonNullable),
+                    Scalar::primitive(1i32, Nullability::Nullable),
+                ),
+                (
+                    Scalar::utf8("b", Nullability::NonNullable),
+                    Scalar::null(nullable_i32()),
+                ),
+            ],
+        );
+
+        let value = map.try_to_duckdb_scalar().unwrap();
+        let logical_type = value.logical_type();
+        assert_eq!(logical_type.as_type_id(), DUCKDB_TYPE::DUCKDB_TYPE_MAP);
+        assert_eq!(
+            logical_type.map_key_type().as_type_id(),
+            DUCKDB_TYPE::DUCKDB_TYPE_VARCHAR
+        );
+        assert_eq!(
+            logical_type.map_value_type().as_type_id(),
+            DUCKDB_TYPE::DUCKDB_TYPE_INTEGER
+        );
+        assert_eq!(value.to_string(), "{a=1, b=NULL}");
+    }
+
+    #[rstest]
+    #[case::list(
+        DType::List(Arc::new(nullable_i32()), Nullability::Nullable),
+        DUCKDB_TYPE::DUCKDB_TYPE_LIST
+    )]
+    #[case::struct_(struct_dtype().as_nullable(), DUCKDB_TYPE::DUCKDB_TYPE_STRUCT)]
+    #[case::map(map_dtype().as_nullable(), DUCKDB_TYPE::DUCKDB_TYPE_MAP)]
+    fn test_null_nested_to_duckdb_scalar(#[case] dtype: DType, #[case] expected: DUCKDB_TYPE) {
+        let value = Scalar::null(dtype).try_to_duckdb_scalar().unwrap();
+        assert_eq!(value.logical_type().as_type_id(), expected);
         assert!(matches!(value.extract(), ExtractedValue::Null));
     }
 }

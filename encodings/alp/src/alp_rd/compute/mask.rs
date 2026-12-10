@@ -4,8 +4,8 @@
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::IntoArray;
-use vortex_array::scalar_fn::fns::mask::Mask as MaskExpr;
-use vortex_array::scalar_fn::fns::mask::MaskReduce;
+use vortex_array::scalar_fn::builtin::mask::Mask as MaskExpr;
+use vortex_array::scalar_fn::builtin::mask::MaskReduce;
 use vortex_error::VortexResult;
 
 use crate::ALPRD;
@@ -38,7 +38,6 @@ mod tests {
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::array_session;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::compute::conformance::mask::test_mask_conformance;
     use vortex_array::dtype::NativePType;
@@ -49,7 +48,7 @@ mod tests {
     use crate::RDEncoderExt;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        let session = array_session();
+        let session = VortexSession::empty();
         crate::initialize(&session);
         session
     });

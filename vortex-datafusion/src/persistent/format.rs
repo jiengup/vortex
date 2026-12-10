@@ -45,8 +45,12 @@ use futures::stream;
 use object_store::ObjectMeta;
 use object_store::ObjectStore;
 use vortex::VortexSessionDefault;
+use vortex::aggregate_fn::AggregateFnVTableExt;
+use vortex::aggregate_fn::EmptyOptions;
+use vortex::aggregates::is_constant::IsConstant;
 use vortex::array::memory::MemorySessionExt;
 use vortex::dtype::DType;
+use vortex::dtype::FieldPath;
 use vortex::dtype::PType;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
@@ -64,13 +68,16 @@ use vortex::scalar::ScalarValue as VortexScalarValue;
 use vortex::session::VortexSession;
 use vortex_arrow::ArrowSessionExt;
 
+use super::cache::CacheScope;
 use super::cache::CachedVortexMetadata;
+use super::cache::is_cached_metadata_valid;
 use super::sink::VortexSink;
 use super::source::VortexSource;
 use crate::PrecisionExt as _;
 use crate::convert::ExpressionConverter;
 use crate::convert::TryToDataFusion;
 use crate::convert::stats::constant_distinct_count;
+use crate::convert::stats::is_nan_free;
 
 const DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES: usize = MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
 
@@ -196,6 +203,13 @@ extensions_options! {
     /// [`ParquetFormatFactory::new_with_options`]: https://docs.rs/datafusion/latest/datafusion/datasource/file_format/parquet/struct.ParquetFormatFactory.html#method.new_with_options
     /// [`JsonFormatFactory::new_with_options`]: https://docs.rs/datafusion/latest/datafusion/datasource/file_format/json/struct.JsonFormatFactory.html#method.new_with_options
     pub struct VortexTableOptions {
+        /// Use the planner-driven V2 scan executor for supported layouts.
+        ///
+        /// Disabled by default. Select V2 before creating a table with
+        /// `SET vortex.scan_v2 = true` (with the `vortex` options extension registered),
+        /// or for one table with `OPTIONS(scan_v2 'true')`. In Rust, set
+        /// `VortexTableOptions { scan_v2: true, ..Default::default() }` on the factory.
+        pub scan_v2: bool, default = false
         /// The number of bytes to read when parsing a file footer.
         ///
         /// Values smaller than `MAX_POSTSCRIPT_SIZE + EOF_SIZE` will be clamped to that minimum
@@ -218,7 +232,8 @@ extensions_options! {
         /// Enabled by default.
         pub predicate_pushdown: bool, default = true
         /// The intra-partition scan concurrency, controlling the number of row splits to process
-        /// concurrently per-thread within each file.
+        /// concurrently per-thread within each file. The V2 scan instead bounds the chunks in
+        /// flight within each file in total.
         ///
         /// This does not affect the overall parallelism
         /// across partitions, which is controlled by DataFusion's execution configuration.
@@ -507,13 +522,15 @@ impl FileFormat for VortexFormat {
                 let cache = Arc::clone(&file_metadata_cache);
 
                 SpawnedTask::spawn(async move {
+                    let store_scope = CacheScope::object_store(&store);
                     // Check if we have entry metadata for this file
                     if let Some(entry) = cache.get(&object.location)
-                        && entry.is_valid_for(&object)
+                        && is_cached_metadata_valid(&entry, &object)
                         && let Some(cached_vortex) = entry
                             .file_metadata
                             .as_any()
                             .downcast_ref::<CachedVortexMetadata>()
+                        && cached_vortex.matches_scope(&store_scope)
                     {
                         let inferred_schema = session
                             .arrow()
@@ -523,7 +540,7 @@ impl FileFormat for VortexFormat {
 
                     // Not entry or invalid - open the file
                     let reader = Arc::new(ObjectStoreReadAt::new_with_allocator(
-                        store,
+                        Arc::clone(&store),
                         object.location.clone(),
                         session.handle(),
                         session.allocator(),
@@ -537,7 +554,7 @@ impl FileFormat for VortexFormat {
                         .await?;
 
                     // Cache the metadata
-                    let cached_metadata = Arc::new(CachedVortexMetadata::new(&vxf));
+                    let cached_metadata = Arc::new(CachedVortexMetadata::new(&vxf, store_scope));
                     let entry = CachedFileMetadataEntry::new(object.clone(), cached_metadata);
                     cache.put(&object.location, entry);
 
@@ -579,15 +596,17 @@ impl FileFormat for VortexFormat {
         let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
 
         SpawnedTask::spawn(async move {
+            let store_scope = CacheScope::object_store(&store);
             // Try to get entry metadata first
             let cached_metadata = file_metadata_cache
                 .get(&object.location)
-                .filter(|entry| entry.is_valid_for(&object))
+                .filter(|entry| is_cached_metadata_valid(entry, &object))
                 .and_then(|entry| {
                     entry
                         .file_metadata
                         .as_any()
                         .downcast_ref::<CachedVortexMetadata>()
+                        .filter(|m| m.matches_scope(&store_scope))
                         .map(|m| {
                             (
                                 m.footer().dtype().clone(),
@@ -597,12 +616,12 @@ impl FileFormat for VortexFormat {
                         })
                 });
 
-            let (dtype, file_stats, row_count) = match cached_metadata {
+            let (_dtype, file_stats, row_count) = match cached_metadata {
                 Some(metadata) => metadata,
                 None => {
                     // Not entry - open the file
                     let reader = Arc::new(ObjectStoreReadAt::new_with_allocator(
-                        store,
+                        Arc::clone(&store),
                         object.location.clone(),
                         session.handle(),
                         session.allocator(),
@@ -622,7 +641,7 @@ impl FileFormat for VortexFormat {
                         })?;
 
                     // Cache the metadata
-                    let file_metadata = Arc::new(CachedVortexMetadata::new(&vxf));
+                    let file_metadata = Arc::new(CachedVortexMetadata::new(&vxf, store_scope));
                     let entry = CachedFileMetadataEntry::new(object.clone(), file_metadata);
                     file_metadata_cache.put(&object.location, entry);
 
@@ -633,10 +652,6 @@ impl FileFormat for VortexFormat {
                     )
                 }
             };
-
-            let struct_dtype = dtype
-                .as_struct_fields_opt()
-                .vortex_expect("dtype is not a struct");
 
             // Evaluate the statistics for each column that we are able to return to DataFusion.
             let Some(file_stats) = file_stats else {
@@ -660,30 +675,34 @@ impl FileFormat for VortexFormat {
             for field in table_schema.fields().iter() {
                 // If the column does not exist, continue. This can happen if the schema has evolved
                 // but we have not yet updated the Vortex file.
-                let Some(col_idx) = struct_dtype.find(field.name()) else {
+                let Some((aggregates, stats_dtype)) =
+                    file_stats.get_by_path(&FieldPath::from_name(field.name().as_str()))
+                else {
                     // The default sets all statistics to `Precision<Absent>`.
                     column_statistics.push(ColumnStatistics::default());
                     continue;
                 };
-                let (stats_set, stats_dtype) = file_stats.get(col_idx);
+                let mut stats_set = aggregates.to_stats_set();
+                // `IsConstant` has no aggregate behind its stat slot, so `to_stats_set` omits it.
+                if let Some(is_constant) = aggregates
+                    .get(&IsConstant.bind(EmptyOptions))
+                    .as_exact()
+                    .and_then(|is_constant| bool::try_from(&is_constant).ok())
+                {
+                    stats_set.set(Stat::IsConstant, Precision::exact(is_constant));
+                }
+                let stats_set = &stats_set;
 
-                // Update the total size in bytes.
-                let column_size =
-                    stats_set.get_as::<usize>(Stat::UncompressedSizeInBytes, &PType::U64.into());
-
-                let min = scalar_stat_to_df(
-                    Stat::Min,
-                    stats_set.get(Stat::Min),
-                    stats_dtype,
-                    field.data_type(),
-                );
-
-                let max = scalar_stat_to_df(
-                    Stat::Max,
-                    stats_set.get(Stat::Max),
-                    stats_dtype,
-                    field.data_type(),
-                );
+                let nan_free = is_nan_free(stats_set, stats_dtype);
+                let bound = |stat| {
+                    if nan_free {
+                        scalar_stat_to_df(stat, stats_set.get(stat), stats_dtype, field.data_type())
+                    } else {
+                        DFPrecision::Absent
+                    }
+                };
+                let min = bound(Stat::Min);
+                let max = bound(Stat::Max);
 
                 let null_count = stats_set
                     .get_as::<usize>(Stat::NullCount, &PType::U64.into())
@@ -697,13 +716,10 @@ impl FileFormat for VortexFormat {
                     max_value: max,
                     sum_value: DFPrecision::Absent,
                     distinct_count,
-                    byte_size: column_size.to_df(),
+                    // See `stats_set_to_df` for why the uncompressed size is not reported.
+                    byte_size: DFPrecision::Absent,
                 })
             }
-
-            let total_byte_size = column_statistics
-                .iter()
-                .fold(DFPrecision::Exact(0), |acc, cs| acc.add(&cs.byte_size));
 
             Ok(Statistics {
                 num_rows: DFPrecision::Exact(
@@ -711,7 +727,7 @@ impl FileFormat for VortexFormat {
                         .map_err(|_| vortex_err!("Row count overflow"))
                         .vortex_expect("Row count overflow"),
                 ),
-                total_byte_size,
+                total_byte_size: DFPrecision::Absent,
                 column_statistics,
             })
         })
@@ -797,13 +813,10 @@ mod tests {
     use arrow_schema::DataType;
     use arrow_schema::Field;
     use arrow_schema::TimeUnit;
+    use datafusion::datasource::listing::ListingTable;
     use datafusion_common::ScalarValue;
-    use datafusion_common::config::ConfigOptions;
-    use datafusion_expr::Operator;
     use datafusion_physical_expr::PhysicalExpr;
-    use datafusion_physical_expr::expressions as df_expr;
     use datafusion_physical_expr::projection::ProjectionExprs;
-    use datafusion_physical_plan::filter_pushdown::PushedDown;
     use rstest::rstest;
     use vortex::array::stats::StatsSet;
     use vortex::dtype::Nullability;
@@ -929,12 +942,6 @@ mod tests {
         Ok(())
     }
 
-    #[derive(Clone, Copy)]
-    enum PushdownMode {
-        Reject,
-        Delegate,
-    }
-
     #[derive(Default)]
     struct ExpressionConverterCalls {
         try_convert: AtomicBool,
@@ -948,19 +955,13 @@ mod tests {
 
     struct TestExpressionConverter {
         inner: DefaultExpressionConverter,
-        pushdown_mode: PushdownMode,
         calls: Arc<ExpressionConverterCalls>,
     }
 
     impl TestExpressionConverter {
-        fn new(
-            session: VortexSession,
-            pushdown_mode: PushdownMode,
-            calls: Arc<ExpressionConverterCalls>,
-        ) -> Self {
+        fn new(session: VortexSession, calls: Arc<ExpressionConverterCalls>) -> Self {
             Self {
                 inner: DefaultExpressionConverter::new(session),
-                pushdown_mode,
                 calls,
             }
         }
@@ -973,10 +974,7 @@ mod tests {
             schema: &Schema,
         ) -> DFResult<Option<Expression>> {
             self.calls.try_convert.store(true, Ordering::Relaxed);
-            match self.pushdown_mode {
-                PushdownMode::Reject => Ok(None),
-                PushdownMode::Delegate => self.inner.try_convert(expr, schema),
-            }
+            self.inner.try_convert(expr, schema)
         }
 
         fn split_projection(
@@ -994,25 +992,15 @@ mod tests {
         Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]))
     }
 
-    fn expression_converter_test_filter() -> Arc<dyn PhysicalExpr> {
-        let column = Arc::new(df_expr::Column::new("a", 0)) as Arc<dyn PhysicalExpr>;
-        let literal =
-            Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(1)))) as Arc<dyn PhysicalExpr>;
-        Arc::new(df_expr::BinaryExpr::new(column, Operator::Gt, literal))
-    }
-
-    fn assert_rejects_pushdown_with_expression_converter(
+    fn assert_plumbs_expression_converter(
         format: &dyn FileFormat,
-        calls: &ExpressionConverterCalls,
+        converter: &Arc<dyn ExpressionConverter>,
     ) -> anyhow::Result<()> {
         let source = format.file_source(TableSchema::from(expression_converter_test_schema()));
-        let result = source.try_pushdown_filters(
-            vec![expression_converter_test_filter()],
-            &ConfigOptions::new(),
-        )?;
-
-        assert!(calls.try_convert.load(Ordering::Relaxed));
-        assert!(matches!(result.filters.as_slice(), [PushedDown::No]));
+        let source = source
+            .downcast_ref::<VortexSource>()
+            .ok_or_else(|| anyhow::anyhow!("expected VortexSource"))?;
+        assert!(Arc::ptr_eq(&source.expression_converter, converter));
         Ok(())
     }
 
@@ -1034,22 +1022,64 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn configure_format_source() -> anyhow::Result<()> {
+    async fn configure_format_source(#[values(false, true)] scan_v2: bool) -> anyhow::Result<()> {
         let ctx = TestSessionContext::default();
 
         ctx.session
             .sql(
-                "CREATE EXTERNAL TABLE my_tbl \
+                &format!("CREATE EXTERNAL TABLE my_tbl \
                 (c1 VARCHAR NOT NULL, c2 INT NOT NULL) \
                 STORED AS vortex \
                 LOCATION 'table/' \
-                OPTIONS( footer_initial_read_size_bytes '12345', predicate_pushdown 'false', scan_concurrency '3' );",
+                OPTIONS( footer_initial_read_size_bytes '12345', predicate_pushdown 'false', scan_concurrency '3', scan_v2 '{scan_v2}' );"),
             )
             .await?
             .collect()
             .await?;
 
+        let provider = ctx.session.table_provider("my_tbl").await?;
+        let table = provider
+            .downcast_ref::<ListingTable>()
+            .ok_or_else(|| anyhow::anyhow!("expected ListingTable"))?;
+        let format = table
+            .options()
+            .format
+            .downcast_ref::<VortexFormat>()
+            .ok_or_else(|| anyhow::anyhow!("expected VortexFormat"))?;
+        assert_eq!(format.options().footer_initial_read_size_bytes, 12345);
+        assert!(!format.options().predicate_pushdown);
+        assert_eq!(format.options().scan_concurrency, Some(3));
+        assert_eq!(format.options().scan_v2, scan_v2);
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn session_scan_version(#[values(false, true)] scan_v2: bool) -> anyhow::Result<()> {
+        let factory = Arc::new(VortexFormatFactory::new());
+        let ctx = TestSessionContext::new_with_factory(Arc::clone(&factory));
+        ctx.session
+            .state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .extensions
+            .insert(VortexTableOptions::default());
+
+        for enabled in [scan_v2, !scan_v2] {
+            ctx.session
+                .sql(&format!("SET vortex.scan_v2 = {enabled}"))
+                .await?
+                .collect()
+                .await?;
+            let format = factory.create(&ctx.session.state(), &Default::default())?;
+            let format = format
+                .downcast_ref::<VortexFormat>()
+                .ok_or_else(|| anyhow::anyhow!("expected VortexFormat"))?;
+            assert_eq!(format.options().scan_v2, enabled);
+        }
         Ok(())
     }
 
@@ -1065,6 +1095,7 @@ mod tests {
     #[test]
     fn format_plumbs_source_options() -> anyhow::Result<()> {
         let opts = VortexTableOptions {
+            scan_v2: true,
             projection_pushdown: true,
             predicate_pushdown: false,
             scan_concurrency: Some(3),
@@ -1084,40 +1115,36 @@ mod tests {
         );
         assert_eq!(source.options().predicate_pushdown, opts.predicate_pushdown);
         assert_eq!(source.options().scan_concurrency, opts.scan_concurrency);
+        assert_eq!(source.options().scan_v2, opts.scan_v2);
         Ok(())
     }
 
     #[test]
     fn format_plumbs_expression_converter() -> anyhow::Result<()> {
         let session = VortexSession::default();
-        let calls = Arc::new(ExpressionConverterCalls::default());
-        let converter = Arc::new(TestExpressionConverter::new(
+        let converter: Arc<dyn ExpressionConverter> = Arc::new(TestExpressionConverter::new(
             session.clone(),
-            PushdownMode::Reject,
-            Arc::clone(&calls),
+            Arc::default(),
         ));
-        let format = VortexFormat::new(session).with_expression_converter(converter);
+        let format = VortexFormat::new(session).with_expression_converter(Arc::clone(&converter));
 
-        assert_rejects_pushdown_with_expression_converter(&format, &calls)
+        assert_plumbs_expression_converter(&format, &converter)
     }
 
     #[test]
     fn factory_plumbs_expression_converter() -> anyhow::Result<()> {
-        let calls = Arc::new(ExpressionConverterCalls::default());
-        let converter = Arc::new(TestExpressionConverter::new(
+        let converter: Arc<dyn ExpressionConverter> = Arc::new(TestExpressionConverter::new(
             VortexSession::default(),
-            PushdownMode::Reject,
-            Arc::clone(&calls),
+            Arc::default(),
         ));
-        let factory = VortexFormatFactory::new().with_expression_converter(converter);
+        let factory = VortexFormatFactory::new().with_expression_converter(Arc::clone(&converter));
         let ctx = TestSessionContext::default();
 
         let format = factory.create(&ctx.session.state(), &Default::default())?;
-        assert_rejects_pushdown_with_expression_converter(format.as_ref(), &calls)?;
+        assert_plumbs_expression_converter(format.as_ref(), &converter)?;
 
-        calls.reset();
         let format = FileFormatFactory::default(&factory);
-        assert_rejects_pushdown_with_expression_converter(format.as_ref(), &calls)
+        assert_plumbs_expression_converter(format.as_ref(), &converter)
     }
 
     #[tokio::test]
@@ -1125,7 +1152,6 @@ mod tests {
         let calls = Arc::new(ExpressionConverterCalls::default());
         let converter = Arc::new(TestExpressionConverter::new(
             VortexSession::default(),
-            PushdownMode::Delegate,
             Arc::clone(&calls),
         ));
         let factory = Arc::new(VortexFormatFactory::new().with_expression_converter(converter));

@@ -8,6 +8,7 @@ mod bench_config;
 mod timed_launch_strategy;
 
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -28,6 +29,7 @@ use vortex::dtype::PType;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::session::VortexSession;
+use vortex_array::test_harness::mark_optimized;
 use vortex_cuda::CudaExecutionCtx;
 use vortex_cuda::CudaSession;
 use vortex_cuda::arrow::ArrowDeviceArray;
@@ -37,6 +39,8 @@ use vortex_cuda_macros::cuda_available;
 use vortex_cuda_macros::cuda_not_available;
 
 use crate::timed_launch_strategy::TimedLaunchStrategy;
+
+static SESSION: LazyLock<VortexSession> = LazyLock::new(vortex_cuda::cuda_session);
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -67,8 +71,7 @@ async fn device_validity_buffer(
     let (validity_offset, _, validity_buffer) = validity_bits.into_inner();
     Ok((
         validity_offset,
-        ctx.ensure_on_device(BufferHandle::new_host(validity_buffer))
-            .await?,
+        ctx.ensure_on_device(BufferHandle::new_host(validity_buffer))?,
     ))
 }
 
@@ -78,9 +81,7 @@ async fn primitive_with_device_bool_validity(
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<vortex::array::ArrayRef> {
     let values = Buffer::<i32>::from_iter((0..len).map(|idx| idx as i32));
-    let values = ctx
-        .ensure_on_device(BufferHandle::new_host(values.into_byte_buffer()))
-        .await?;
+    let values = ctx.ensure_on_device(BufferHandle::new_host(values.into_byte_buffer()))?;
 
     let (validity_offset, validity_buffer) =
         device_validity_buffer(len, validity_offset, ctx).await?;
@@ -109,15 +110,16 @@ fn benchmark_arrow_validity_export(c: &mut Criterion) {
                 &len,
                 |b, &len| {
                     b.iter_custom(|iters| {
-                        let mut cuda_ctx =
-                            CudaSession::create_execution_ctx(&VortexSession::empty())
-                                .vortex_expect("failed to create execution context");
+                        let mut cuda_ctx = CudaSession::create_execution_ctx(&SESSION)
+                            .vortex_expect("failed to create execution context");
                         let array = block_on(primitive_with_device_bool_validity(
                             len,
                             validity_offset,
                             &mut cuda_ctx,
                         ))
                         .vortex_expect("failed to create primitive fixture");
+                        mark_optimized(&array, &SESSION)
+                            .vortex_expect("optimize the benchmark input");
 
                         let mut exported_arrays = Vec::with_capacity(
                             usize::try_from(iters)
@@ -161,7 +163,7 @@ fn benchmark_arrow_validity_repack(c: &mut Criterion) {
                 b.iter_custom(|iters| {
                     let timed = TimedLaunchStrategy::default();
                     let timer = timed.timer();
-                    let mut cuda_ctx = CudaSession::create_execution_ctx(&VortexSession::empty())
+                    let mut cuda_ctx = CudaSession::create_execution_ctx(&SESSION)
                         .vortex_expect("failed to create execution context")
                         .with_launch_strategy(Arc::new(timed));
                     let (input_offset, input_buffer) =
@@ -203,7 +205,7 @@ fn benchmark_arrow_validity_count_nulls(c: &mut Criterion) {
                 b.iter_custom(|iters| {
                     let timed = TimedLaunchStrategy::default();
                     let timer = timed.timer();
-                    let mut cuda_ctx = CudaSession::create_execution_ctx(&VortexSession::empty())
+                    let mut cuda_ctx = CudaSession::create_execution_ctx(&SESSION)
                         .vortex_expect("failed to create execution context")
                         .with_launch_strategy(Arc::new(timed));
                     let (_, input_buffer) =
@@ -237,7 +239,11 @@ criterion::criterion_group! {
 }
 
 #[cuda_available]
-criterion::criterion_main!(benches);
+fn main() {
+    LazyLock::force(&SESSION);
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+}
 
 #[cuda_not_available]
 fn main() {}

@@ -24,8 +24,6 @@ use vortex_mask::Mask;
 use crate::ArrayRef;
 use crate::ArraySlots;
 use crate::ExecutionCtx;
-#[cfg(debug_assertions)]
-use crate::VortexSessionExecute;
 use crate::array::Array;
 use crate::array::ArrayParts;
 use crate::array::TypedArrayRef;
@@ -40,15 +38,13 @@ use crate::builders::ArrayBuilder;
 use crate::builders::VarBinViewBuilder;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
-#[cfg(debug_assertions)]
-use crate::legacy_session;
 use crate::validity::Validity;
 
 #[array_slots(VarBinView)]
 pub struct VarBinViewSlots {
     /// The validity bitmap indicating which elements are non-null.
     #[slot(0)]
-    pub validity: Option<ArrayRef>,
+    pub validity_child: Option<ArrayRef>,
 }
 
 /// A variable-length binary view array that stores strings and binary data efficiently.
@@ -149,18 +145,6 @@ fn for_each_invalid_range(mask: &Mask, len: usize, mut f: impl FnMut(usize, usiz
     }
 }
 
-/// Calls `f` for each valid index of `mask`, and stops at the first error.
-fn try_for_each_valid(
-    mask: &Mask,
-    mut f: impl FnMut(usize) -> VortexResult<()>,
-) -> VortexResult<()> {
-    match mask.bit_buffer() {
-        AllOr::All => (0..mask.len()).try_for_each(f),
-        AllOr::None => Ok(()),
-        AllOr::Some(buffer) => buffer.set_indices().try_for_each(&mut f),
-    }
-}
-
 /// Returns `true` if all the inlined bytes of `view` are ASCII.
 fn is_inlined_ascii(view: &BinaryView) -> bool {
     const HIGH_BITS: u128 = u128::from_le_bytes([0x80; 16]);
@@ -181,7 +165,7 @@ impl VarBinViewData {
         match dtype {
             DType::Utf8(nullability) => Ok((true, *nullability)),
             DType::Binary(nullability) => Ok((false, *nullability)),
-            _ => vortex_bail!(InvalidArgument: "invalid DType {dtype} for `VarBinViewArray`"),
+            _ => vortex_bail!("invalid DType {dtype} for `VarBinViewArray`"),
         }
     }
 
@@ -312,17 +296,6 @@ impl VarBinViewData {
         dtype: DType,
         validity: Validity,
     ) -> Self {
-        #[cfg(debug_assertions)]
-        #[expect(clippy::disallowed_methods)]
-        Self::validate(
-            &views,
-            &buffers,
-            &dtype,
-            &validity,
-            &mut legacy_session().create_execution_ctx(),
-        )
-        .vortex_expect("[Debug Assertion]: Invalid `VarBinViewArray` parameters");
-
         let handles: Vec<BufferHandle> = buffers
             .iter()
             .cloned()
@@ -407,7 +380,7 @@ impl VarBinViewData {
         vortex_ensure_eq!(
             validity.nullability(),
             nullability,
-            InvalidArgument: "validity nullability is incompatible with dtype nullability",
+            "validity nullability is incompatible with dtype nullability",
         );
         Ok(is_utf8)
     }
@@ -460,9 +433,12 @@ impl VarBinViewData {
         let buffers_utf8 = Self::buffers_utf8(mask, buffers, check_utf8);
         let buffers_utf8 = buffers_utf8.as_deref();
 
-        try_for_each_valid(mask, |idx| {
-            Self::validate_view(idx, &views[idx], buffers, buffers_utf8)
-        })
+        let validate = |idx: usize| Self::validate_view(idx, &views[idx], buffers, buffers_utf8);
+        match mask.bit_buffer() {
+            AllOr::All => (0..mask.len()).try_for_each(validate),
+            AllOr::None => Ok(()),
+            AllOr::Some(bits) => bits.try_for_each_set_index(validate),
+        }
     }
 
     /// The approximate cost of a per-view UTF-8 check, in bytes of a whole-buffer check.
@@ -511,7 +487,7 @@ impl VarBinViewData {
                 let bytes = view.as_inlined().value();
                 vortex_ensure!(
                     simdutf8::basic::from_utf8(bytes).is_ok(),
-                    InvalidArgument: "view at index {idx}: inlined bytes failed utf-8 validation"
+                    "view at index {idx}: inlined bytes failed utf-8 validation"
                 );
             }
             return Ok(());
@@ -523,25 +499,25 @@ impl VarBinViewData {
         let end_offset = start_offset.saturating_add(view.size as usize);
 
         let buf = buffers.get(buf_index).ok_or_else(||
-            vortex_err!(InvalidArgument: "view at index {idx} references invalid buffer: {buf_index} out of bounds for VarBinViewData with {} buffers",
+            vortex_err!("view at index {idx} references invalid buffer: {buf_index} out of bounds for VarBinViewData with {} buffers",
                 buffers.len()))?;
 
         vortex_ensure!(
             start_offset < buf.len(),
-            InvalidArgument: "start offset {start_offset} out of bounds for buffer {buf_index} with size {}",
+            "start offset {start_offset} out of bounds for buffer {buf_index} with size {}",
             buf.len(),
         );
 
         vortex_ensure!(
             end_offset <= buf.len(),
-            InvalidArgument: "end offset {end_offset} out of bounds for buffer {buf_index} with size {}",
+            "end offset {end_offset} out of bounds for buffer {buf_index} with size {}",
             buf.len(),
         );
 
         // Make sure the prefix data matches the buffer data.
         vortex_ensure!(
             view.prefix == buf[start_offset..start_offset + 4],
-            InvalidArgument: "VarBinView prefix does not match full string"
+            "VarBinView prefix does not match full string"
         );
 
         let Some(buffers_utf8) = buffers_utf8 else {
@@ -557,7 +533,7 @@ impl VarBinViewData {
 
         vortex_ensure!(
             valid_utf8,
-            InvalidArgument: "view at index {idx}: outlined bytes fails utf-8 validation"
+            "view at index {idx}: outlined bytes fails utf-8 validation"
         );
 
         Ok(())
@@ -744,10 +720,7 @@ pub trait VarBinViewArrayExt: TypedArrayRef<VarBinView> {
     }
 
     fn varbinview_validity(&self) -> Validity {
-        child_to_validity(
-            self.slots()[VarBinViewSlots::VALIDITY].as_ref(),
-            self.dtype_parts().1,
-        )
+        child_to_validity(self.validity_child(), self.dtype_parts().1)
     }
 }
 impl<T: TypedArrayRef<VarBinView>> VarBinViewArrayExt for T {}

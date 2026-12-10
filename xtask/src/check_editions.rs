@@ -3,7 +3,8 @@
 
 //! Check that frozen edition records under `vortex/editions` never change.
 //!
-//! A draft record carries no read-forever guarantee and is not mechanically locked by this check.
+//! A draft record carries no read-forever guarantee and is not mechanically locked by this check:
+//! its members can change and the record can be deleted.
 //! Once `min_library_version` is backfilled, the record captures the frozen edition's complete
 //! membership and may never change again. Whether a record was frozen is read from the base
 //! revision, so a change cannot unfreeze an edition and edit it in the same diff.
@@ -39,6 +40,18 @@ pub const RECORD_DIR: &str = "vortex/editions";
 
 /// A record carries this key once the edition's freeze has been documented.
 const FROZEN_MARKER: &str = "min_library_version";
+
+/// A record of an edition that never freezes carries `immutable = false`.
+const IMMUTABLE: &str = "immutable";
+
+pub(super) fn record_is_frozen(record: &Table) -> bool {
+    record.contains_key(FROZEN_MARKER)
+}
+
+/// An edition that never freezes has no place in its family's chronology.
+fn record_never_freezes(record: &Table) -> bool {
+    record.get(IMMUTABLE).and_then(|value| value.as_bool()) == Some(false)
+}
 
 const REMEDY: &str = "\
 A frozen edition is immutable. To add component IDs, declare a NEW edition in
@@ -113,6 +126,17 @@ fn newest_recorded(
         if !name.ends_with(".toml") || name == FAMILY_FILE {
             return TreeWalkResult::Ok;
         }
+
+        let record = repo.find_blob(entry.id()).ok().and_then(|blob| {
+            std::str::from_utf8(blob.content())
+                .ok()?
+                .parse::<Table>()
+                .ok()
+        });
+        if record.as_ref().is_some_and(record_never_freezes) {
+            return TreeWalkResult::Ok;
+        }
+
         match parse_name(name) {
             Ok((family, chronology)) => {
                 let slot = newest.entry(family.to_string()).or_insert(chronology);
@@ -131,8 +155,26 @@ fn newest_recorded(
     }
 }
 
+/// One-time exception: `core/core2025.06.0.toml` originally declared
+/// `min_library_version = "0.40.0"`, but `0.40.0` and `0.41.x` do not register
+/// `vortex.pco` or `vortex.zstd` in `vortex-file`'s `DEFAULT_REGISTRY`, so neither
+/// Rust's `VortexOpenOptions` nor Python's `PyRegistry` can open files written under
+/// `core2025.06.0`. `0.42.0` is the first release that registers them.
+/// See <https://github.com/vortex-data/vortex/pull/12008>.
+fn is_allowed_min_version_correction(
+    record_path: &str,
+    changed: &[&str],
+    before: &Table,
+    after: &Table,
+) -> bool {
+    record_path == "core/core2025.06.0.toml"
+        && changed == [FROZEN_MARKER]
+        && before.get(FROZEN_MARKER).and_then(|v| v.as_str()) == Some("0.40.0")
+        && after.get(FROZEN_MARKER).and_then(|v| v.as_str()) == Some("0.42.0")
+}
+
 /// A frozen record may not change at all; name the fields that did.
-fn check_modification(before: &Table, after: &Table, name: &str) -> Vec<String> {
+fn check_modification(before: &Table, after: &Table, record_path: &str) -> Vec<String> {
     let mut changed: Vec<&str> = before
         .keys()
         .chain(after.keys())
@@ -142,9 +184,14 @@ fn check_modification(before: &Table, after: &Table, name: &str) -> Vec<String> 
     changed.sort_unstable();
     changed.dedup();
 
-    if changed.is_empty() {
+    if changed.is_empty() || is_allowed_min_version_correction(record_path, &changed, before, after)
+    {
         return vec![];
     }
+    let name = Path::new(record_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(record_path);
     if changed.contains(&FROZEN_MARKER) && !after.contains_key(FROZEN_MARKER) {
         return vec![format!(
             "unfreezes {name}; an edition that recorded a {FROZEN_MARKER} carries a \
@@ -168,17 +215,25 @@ fn check_addition(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("{path} has no file name"))?;
-    let (family, chronology) = parse_name(name)?;
 
-    if let Some(previous) = newest.get(family)
-        && chronology <= *previous
-    {
-        errors.push(format!(
-            "adds {name}, which is not newer than the {family} edition already recorded \
-             ({family}{}.{:02}.{}). Editions may only be added going forward.",
-            previous.0, previous.1, previous.2,
-        ));
-    }
+    let family = if record_never_freezes(record) {
+        record
+            .get("family")
+            .and_then(|family| family.as_str())
+            .ok_or_else(|| anyhow!("adds {name}, which has no `family` field"))?
+    } else {
+        let (family, chronology) = parse_name(name)?;
+        if let Some(previous) = newest.get(family)
+            && chronology <= *previous
+        {
+            errors.push(format!(
+                "adds {name}, which is not newer than the {family} edition already recorded \
+                 ({family}{}.{:02}.{}). Editions may only be added going forward.",
+                previous.0, previous.1, previous.2,
+            ));
+        }
+        family
+    };
 
     // A record's family decides which chronology it extends, so the directory it sits in has
     // to agree with the family its name declares.
@@ -270,18 +325,19 @@ pub fn check_editions(base: &str) -> anyhow::Result<()> {
         let Some(before) = read_record(&repo, &base_commit, &old)? else {
             continue;
         };
-        if !before.contains_key(FROZEN_MARKER) {
+        if !record_is_frozen(&before) {
             continue;
         }
 
         let new = path_str(new_path);
         if delta.status() == Delta::Modified {
             let after = read_record(&repo, &head, &new)?.unwrap_or_default();
-            let name = Path::new(&new)
-                .file_name()
-                .and_then(|name| name.to_str())
+            let record_path = Path::new(&new)
+                .strip_prefix(RECORD_DIR)
+                .ok()
+                .and_then(|path| path.to_str())
                 .unwrap_or(&new);
-            errors.extend(check_modification(&before, &after, name));
+            errors.extend(check_modification(&before, &after, record_path));
         } else {
             let verb = match delta.status() {
                 Delta::Deleted => "deletes",
@@ -291,7 +347,7 @@ pub fn check_editions(base: &str) -> anyhow::Result<()> {
                 _ => "changes",
             };
             let moved = if old == new {
-                old.clone()
+                old
             } else {
                 format!("{old} -> {new}")
             };
@@ -317,4 +373,90 @@ pub fn check_editions(base: &str) -> anyhow::Result<()> {
         .collect::<Vec<_>>()
         .join("\n");
     bail!("This change breaks the edition records in {RECORD_DIR}:\n\n{listed}\n\n{REMEDY}");
+}
+
+#[cfg(test)]
+mod tests {
+    use toml::Table;
+
+    use super::check_modification;
+
+    fn parse(src: &str) -> Table {
+        src.parse().expect("valid test TOML")
+    }
+
+    const CORE_2025_06_0_BEFORE: &str = r#"
+edition = "core2025.06.0"
+min_library_version = "0.40.0"
+array = ["vortex.pco", "vortex.sequence", "vortex.zstd"]
+"#;
+
+    #[test]
+    fn allows_core_2025_06_0_min_library_version_correction() {
+        let before = parse(CORE_2025_06_0_BEFORE);
+        let after = parse(
+            r#"
+edition = "core2025.06.0"
+min_library_version = "0.42.0"
+array = ["vortex.pco", "vortex.sequence", "vortex.zstd"]
+"#,
+        );
+        assert!(check_modification(&before, &after, "core/core2025.06.0.toml").is_empty());
+    }
+
+    #[test]
+    fn rejects_other_target_version_for_core_2025_06_0() {
+        let before = parse(CORE_2025_06_0_BEFORE);
+        let after_other = parse(
+            r#"
+edition = "core2025.06.0"
+min_library_version = "0.43.0"
+array = ["vortex.pco", "vortex.sequence", "vortex.zstd"]
+"#,
+        );
+        assert!(!check_modification(&before, &after_other, "core/core2025.06.0.toml").is_empty());
+
+        let before_42 = parse(
+            r#"
+edition = "core2025.06.0"
+min_library_version = "0.42.0"
+array = ["vortex.pco", "vortex.sequence", "vortex.zstd"]
+"#,
+        );
+        assert!(
+            !check_modification(&before_42, &after_other, "core/core2025.06.0.toml").is_empty()
+        );
+    }
+
+    #[test]
+    fn rejects_same_version_change_on_other_edition() {
+        let before = parse(
+            r#"
+edition = "core2025.05.0"
+min_library_version = "0.40.0"
+array = ["vortex.primitive"]
+"#,
+        );
+        let after = parse(
+            r#"
+edition = "core2025.05.0"
+min_library_version = "0.42.0"
+array = ["vortex.primitive"]
+"#,
+        );
+        assert!(!check_modification(&before, &after, "core/core2025.05.0.toml").is_empty());
+    }
+
+    #[test]
+    fn rejects_membership_change_on_core_2025_06_0() {
+        let before = parse(CORE_2025_06_0_BEFORE);
+        let after = parse(
+            r#"
+edition = "core2025.06.0"
+min_library_version = "0.42.0"
+array = ["vortex.pco", "vortex.sequence"]
+"#,
+        );
+        assert!(!check_modification(&before, &after, "core/core2025.06.0.toml").is_empty());
+    }
 }

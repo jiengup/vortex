@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::ops::Not;
-
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
@@ -10,12 +8,13 @@ use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::ArrayView;
-use crate::arrays::BoolArray;
 use crate::arrays::Primitive;
-use crate::arrays::PrimitiveArray;
-use crate::match_each_native_ptype;
+use crate::arrays::fixed_width;
+use crate::dtype::DType;
+use crate::dtype::ToBytes;
+use crate::kernel::SupportsFn;
 use crate::scalar::Scalar;
-use crate::scalar_fn::fns::fill_null::FillNullKernel;
+use crate::scalar_fn::builtin::fill_null::FillNullKernel;
 use crate::validity::Validity;
 
 impl FillNullKernel for Primitive {
@@ -25,64 +24,53 @@ impl FillNullKernel for Primitive {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let result_validity = Validity::from(fill_value.dtype().nullability());
+        let fill_value = fill_value.as_primitive();
+        assert_eq!(array.ptype(), fill_value.ptype());
+        let fill_value = fill_value
+            .pvalue()
+            .vortex_expect("fill_null dispatch validates that the fill value is non-null");
 
-        Ok(Some(match array.validity()? {
-            Validity::Array(is_valid) => {
-                let is_invalid = is_valid.execute::<BoolArray>(ctx)?.into_bit_buffer().not();
-                match_each_native_ptype!(array.ptype(), |T| {
-                    let mut buffer = array.to_buffer::<T>().into_mut();
-                    let fill_value = fill_value
-                        .as_primitive()
-                        .typed_value::<T>()
-                        .vortex_expect("top-level fill_null ensure non-null fill value");
-                    for invalid_index in is_invalid.set_indices() {
-                        buffer[invalid_index] = fill_value;
-                    }
-                    PrimitiveArray::new(buffer.freeze(), result_validity).into_array()
-                })
-            }
-            _ => unreachable!("checked in entry point"),
-        }))
+        fixed_width::fill_null(array, fill_value.to_le_bytes(), result_validity, ctx)
+            .map(|filled| Some(filled.into_array()))
+    }
+
+    fn supports(_supports: SupportsFn<'_>, input: &DType, _fill: &DType) -> bool {
+        input.is_primitive()
     }
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
+    use std::sync::LazyLock;
+
     use vortex_buffer::buffer;
+    use vortex_session::VortexSession;
 
     use crate::IntoArray;
     use crate::VortexSessionExecute;
-    use crate::array_session;
+    use crate::arrays::BoolArray;
     use crate::arrays::PrimitiveArray;
-    use crate::arrays::primitive::compute::fill_null::BoolArray;
     use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::scalar::Scalar;
     use crate::validity::Validity;
 
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
     #[test]
     fn fill_null_leading_none() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let arr = PrimitiveArray::from_option_iter([None, Some(8u8), None, Some(10), None]);
-        let p = arr
-            .into_array()
-            .fill_null(Scalar::from(42u8))
-            .unwrap()
-            .execute::<PrimitiveArray>(&mut ctx)
-            .unwrap();
+        let p = arr.into_array().fill_null(Scalar::from(42u8)).unwrap();
         assert_arrays_eq!(
             p,
             PrimitiveArray::from_iter([42u8, 8, 42, 10, 42]),
             &mut ctx
         );
         assert!(
-            p.as_ref()
-                .validity()
+            p.validity()
                 .unwrap()
-                .execute_mask(
-                    p.as_ref().len(),
-                    &mut array_session().create_execution_ctx()
-                )
+                .execute_mask(p.len(), &mut SESSION.create_execution_ctx())
                 .unwrap()
                 .all_true()
         );
@@ -90,28 +78,19 @@ mod test {
 
     #[test]
     fn fill_null_all_none() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let arr = PrimitiveArray::from_option_iter([Option::<u8>::None, None, None, None, None]);
 
-        let p = arr
-            .into_array()
-            .fill_null(Scalar::from(255u8))
-            .unwrap()
-            .execute::<PrimitiveArray>(&mut ctx)
-            .unwrap();
+        let p = arr.into_array().fill_null(Scalar::from(255u8)).unwrap();
         assert_arrays_eq!(
             p,
             PrimitiveArray::from_iter([255u8, 255, 255, 255, 255]),
             &mut ctx
         );
         assert!(
-            p.as_ref()
-                .validity()
+            p.validity()
                 .unwrap()
-                .execute_mask(
-                    p.as_ref().len(),
-                    &mut array_session().create_execution_ctx()
-                )
+                .execute_mask(p.len(), &mut SESSION.create_execution_ctx())
                 .unwrap()
                 .all_true()
         );
@@ -119,30 +98,21 @@ mod test {
 
     #[test]
     fn fill_null_nullable_non_null() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let arr = PrimitiveArray::new(
             buffer![8u8, 10, 12, 14, 16],
             Validity::Array(BoolArray::from_iter([true, true, true, true, true]).into_array()),
         );
-        let p = arr
-            .into_array()
-            .fill_null(Scalar::from(255u8))
-            .unwrap()
-            .execute::<PrimitiveArray>(&mut ctx)
-            .unwrap();
+        let p = arr.into_array().fill_null(Scalar::from(255u8)).unwrap();
         assert_arrays_eq!(
             p,
             PrimitiveArray::from_iter([8u8, 10, 12, 14, 16]),
             &mut ctx
         );
         assert!(
-            p.as_ref()
-                .validity()
+            p.validity()
                 .unwrap()
-                .execute_mask(
-                    p.as_ref().len(),
-                    &mut array_session().create_execution_ctx()
-                )
+                .execute_mask(p.len(), &mut SESSION.create_execution_ctx())
                 .unwrap()
                 .all_true()
         );
@@ -150,26 +120,18 @@ mod test {
 
     #[test]
     fn fill_null_non_nullable() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let arr = buffer![8u8, 10, 12, 14, 16].into_array();
-        let p = arr
-            .fill_null(Scalar::from(255u8))
-            .unwrap()
-            .execute::<PrimitiveArray>(&mut ctx)
-            .unwrap();
+        let p = arr.fill_null(Scalar::from(255u8)).unwrap();
         assert_arrays_eq!(
             p,
             PrimitiveArray::from_iter([8u8, 10, 12, 14, 16]),
             &mut ctx
         );
         assert!(
-            p.as_ref()
-                .validity()
+            p.validity()
                 .unwrap()
-                .execute_mask(
-                    p.as_ref().len(),
-                    &mut array_session().create_execution_ctx()
-                )
+                .execute_mask(p.len(), &mut SESSION.create_execution_ctx())
                 .unwrap()
                 .all_true()
         );

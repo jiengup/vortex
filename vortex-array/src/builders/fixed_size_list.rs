@@ -5,17 +5,19 @@ use std::any::Any;
 use std::sync::Arc;
 
 use vortex_buffer::BufferAllocatorRef;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
-use crate::arrays::ChunkedArray;
+use crate::array::ArrayView;
+use crate::arrays::FixedSizeList;
 use crate::arrays::FixedSizeListArray;
+use crate::arrays::RepeatedArray;
 use crate::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use crate::builders::ArrayBuilder;
 use crate::builders::ChildBuilder;
@@ -24,6 +26,7 @@ use crate::builders::ValidityBuilder;
 use crate::canonical::Canonical;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
+use crate::optimizer::ArrayOptimizer;
 use crate::scalar::ListScalar;
 use crate::scalar::Scalar;
 
@@ -136,7 +139,7 @@ impl FixedSizeListBuilder {
     /// A fixed-size list array holds its elements back to back, so `n` identical lists are the
     /// array's elements tiled `n` times - there is no layout that lets the rows share one range of
     /// elements the way a list view's can. The tiling costs nothing to build even so: the elements
-    /// go in as a [`ChunkedArray`] of `n` clones of the same array, so the tile's values are stored
+    /// go in as a [`RepeatedArray`] of `array` repeated `n` times, so the tile's values are stored
     /// once however many rows reference them, and the child holds the whole run as one chunk.
     ///
     /// A caller with a run of appends to make should hand over the same `array` each time rather
@@ -153,16 +156,21 @@ impl FixedSizeListBuilder {
         if n == 0 {
             return Ok(());
         }
+        if n == 1 {
+            return self.append_array_as_list(array, ctx);
+        }
 
-        // SAFETY: every chunk is `array` itself, so they share its dtype and none is empty.
-        let tiled = unsafe {
-            ChunkedArray::new_unchecked(
-                std::iter::repeat_n(array.clone(), n).collect::<Vec<_>>(),
-                self.element_dtype().clone(),
+        let len = n.checked_mul(array.len()).ok_or_else(|| {
+            vortex_err!(
+                "{n} repeated lists of {} elements overflow usize",
+                array.len()
             )
-        };
-        self.elements_builder
-            .append_array(&tiled.into_array(), ctx)?;
+        })?;
+        // Optimizing collapses a constant tile into one constant run.
+        let repeated = RepeatedArray::try_new(array.clone(), len)?
+            .into_array()
+            .optimize_ctx(&*ctx)?;
+        self.elements_builder.append_array(&repeated, ctx)?;
         self.nulls.append_n_non_nulls(n);
 
         Ok(())
@@ -172,7 +180,7 @@ impl FixedSizeListBuilder {
     /// elements builder.
     pub(crate) fn append_fixed_size_list_array(
         &mut self,
-        array: &FixedSizeListArray,
+        array: ArrayView<'_, FixedSizeList>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
         if array.is_empty() {
@@ -226,14 +234,16 @@ impl FixedSizeListBuilder {
             "elements length must be equal to the array length times the list size"
         );
 
-        // TODO(connor): Use `new_unchecked` here.
-        FixedSizeListArray::try_new(
-            self.elements_builder.finish(),
-            self.list_size(),
-            self.nulls.finish_with_nullability(self.dtype.nullability()),
-            final_len,
-        )
-        .vortex_expect("tried to create an invalid `FixedSizeListArray` from a builder")
+        // SAFETY: The assertion above checks that the elements length is `final_len * list_size`,
+        // and the validity is built from `self.nulls`, whose length is `final_len`.
+        unsafe {
+            FixedSizeListArray::new_unchecked(
+                self.elements_builder.finish(),
+                self.list_size(),
+                self.nulls.finish_with_nullability(self.dtype.nullability()),
+                final_len,
+            )
+        }
     }
 
     /// The [`DType`] of the inner elements. Note that this is **not** the same as the [`DType`] of
@@ -317,6 +327,11 @@ impl ArrayBuilder for FixedSizeListBuilder {
 
     /// This will increase the capacity if extending with this `array` would go past the original
     /// capacity.
+    fn reserve_chunks(&mut self, additional: usize) {
+        self.elements_builder.reserve_chunks(additional);
+        self.nulls.reserve_runs(additional);
+    }
+
     fn reserve_exact(&mut self, additional: usize) {
         self.elements_builder
             .reserve_exact(additional * self.list_size() as usize);
@@ -335,18 +350,20 @@ impl ArrayBuilder for FixedSizeListBuilder {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::LazyLock;
 
     use vortex_buffer::BufferAllocatorRef;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
+    use vortex_session::VortexSession;
 
     use super::FixedSizeListBuilder;
     use crate::IntoArray as _;
     use crate::VortexSessionExecute;
-    use crate::array_session;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
     use crate::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
+    use crate::assert_arrays_eq;
     use crate::builders::ArrayBuilder;
     use crate::builders::fixed_size_list::FixedSizeListArray;
     use crate::dtype::DType;
@@ -355,6 +372,8 @@ mod tests {
     use crate::dtype::PType::I32;
     use crate::scalar::Scalar;
     use crate::validity::Validity;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[test]
     fn test_empty() {
@@ -368,6 +387,10 @@ mod tests {
 
         let fsl = builder.finish();
         assert_eq!(fsl.len(), 0);
+        assert_eq!(
+            fsl.dtype(),
+            &DType::FixedSizeList(Arc::new(I32.into()), 3, NonNullable)
+        );
     }
 
     #[test]
@@ -406,10 +429,17 @@ mod tests {
         let fsl = builder.finish();
         assert_eq!(fsl.len(), 2);
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let fsl_array = fsl.execute::<FixedSizeListArray>(&mut ctx).unwrap();
         assert_eq!(fsl_array.elements().len(), 6);
         assert_eq!(fsl_array.list_size(), 3);
+        let expected = FixedSizeListArray::new(
+            buffer![1i32, 2, 3, 4, 5, 6].into_array(),
+            3,
+            Validity::NonNullable,
+            2,
+        );
+        assert_arrays_eq!(fsl_array, expected, &mut ctx);
     }
 
     #[test]
@@ -435,11 +465,14 @@ mod tests {
         let fsl = builder.finish();
         assert_eq!(fsl.len(), 100);
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let fsl_array = fsl.execute::<FixedSizeListArray>(&mut ctx).unwrap();
         assert_eq!(fsl_array.list_size(), 0);
         // The elements array should be empty since list_size is 0.
         assert_eq!(fsl_array.elements().len(), 0);
+        let expected =
+            FixedSizeListArray::new(buffer![0i32; 0].into_array(), 0, Validity::NonNullable, 100);
+        assert_arrays_eq!(fsl_array, expected, &mut ctx);
     }
 
     #[test]
@@ -470,10 +503,17 @@ mod tests {
         let fsl = builder.finish();
         assert_eq!(fsl.len(), 100);
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let fsl_array = fsl.execute::<FixedSizeListArray>(&mut ctx).unwrap();
         assert_eq!(fsl_array.list_size(), 0);
         assert_eq!(fsl_array.elements().len(), 0);
+        let expected = FixedSizeListArray::new(
+            PrimitiveArray::from_option_iter([] as [Option<i32>; 0]).into_array(),
+            0,
+            Validity::from_iter((0..100).map(|i| i % 2 == 0)),
+            100,
+        );
+        assert_arrays_eq!(fsl_array, expected, &mut ctx);
     }
 
     #[test]
@@ -505,9 +545,16 @@ mod tests {
         let fsl = builder.finish();
         assert_eq!(fsl.len(), 5);
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let fsl_array = fsl.execute::<FixedSizeListArray>(&mut ctx).unwrap();
         assert_eq!(fsl_array.elements().len(), 10);
+        let expected = FixedSizeListArray::new(
+            buffer![0i32, 1, 2, 3, 4, 5, 6, 7, 8, 9].into_array(),
+            2,
+            Validity::NonNullable,
+            5,
+        );
+        assert_arrays_eq!(fsl_array, expected, &mut ctx);
     }
 
     #[test]
@@ -525,7 +572,7 @@ mod tests {
         let fsl = builder.finish();
         assert_eq!(fsl.len(), 0);
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let fsl_array = fsl.execute::<FixedSizeListArray>(&mut ctx).unwrap();
         assert_eq!(fsl_array.list_size(), 100000000);
         assert_eq!(fsl_array.elements().len(), 0);
@@ -533,7 +580,7 @@ mod tests {
 
     #[test]
     fn test_nullable_lists_non_nullable_elements() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let dtype: Arc<DType> = Arc::new(DType::Primitive(I32, NonNullable));
         let mut builder = FixedSizeListBuilder::with_capacity_in(
             Arc::clone(&dtype),
@@ -587,6 +634,13 @@ mod tests {
                 .execute_is_valid(2, &mut ctx)
                 .unwrap()
         );
+        let expected = FixedSizeListArray::new(
+            buffer![1i32, 2, 0, 0, 3, 4].into_array(),
+            2,
+            Validity::from_iter([true, false, true]),
+            3,
+        );
+        assert_arrays_eq!(fsl_array, expected, &mut ctx);
     }
 
     #[test]
@@ -633,9 +687,24 @@ mod tests {
         let fsl = builder.finish();
         assert_eq!(fsl.len(), 2);
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let fsl_array = fsl.execute::<FixedSizeListArray>(&mut ctx).unwrap();
         assert_eq!(fsl_array.elements().len(), 6);
+        let expected = FixedSizeListArray::new(
+            PrimitiveArray::from_option_iter([
+                Some(1i32),
+                None,
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+            ])
+            .into_array(),
+            3,
+            Validity::NonNullable,
+            2,
+        );
+        assert_arrays_eq!(fsl_array, expected, &mut ctx);
     }
 
     #[test]
@@ -654,7 +723,7 @@ mod tests {
         let fsl = builder.finish();
         assert_eq!(fsl.len(), 5);
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let fsl_array = fsl.execute::<FixedSizeListArray>(&mut ctx).unwrap();
         assert_eq!(fsl_array.list_size(), 3);
         assert_eq!(fsl_array.elements().len(), 15);
@@ -671,7 +740,7 @@ mod tests {
 
     #[test]
     fn test_append_nulls() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         // Elements must be nullable if we're going to append null lists
         let dtype: Arc<DType> = Arc::new(DType::Primitive(I32, Nullable));
         let mut builder = FixedSizeListBuilder::with_capacity_in(
@@ -706,7 +775,7 @@ mod tests {
 
     #[test]
     fn test_append_scalar_nulls() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         // Elements must be nullable if we're going to append null lists
         let dtype: Arc<DType> = Arc::new(DType::Primitive(I32, Nullable));
         let mut builder = FixedSizeListBuilder::with_capacity_in(
@@ -757,7 +826,7 @@ mod tests {
         let fsl = builder.finish();
         assert_eq!(fsl.len(), 1000);
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let fsl_array = fsl.execute::<FixedSizeListArray>(&mut ctx).unwrap();
         assert_eq!(fsl_array.list_size(), 0);
         assert_eq!(fsl_array.elements().len(), 0);
@@ -795,7 +864,7 @@ mod tests {
 
     #[test]
     fn test_extend_from_array() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let dtype: Arc<DType> = Arc::new(I32.into());
 
         // Create a source array.
@@ -871,11 +940,18 @@ mod tests {
                 .execute_is_valid(5, &mut ctx)
                 .unwrap()
         );
+        let expected = FixedSizeListArray::new(
+            buffer![1i32, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6].into_array(),
+            2,
+            Validity::from_iter([true, false, true, true, false, true]),
+            6,
+        );
+        assert_arrays_eq!(fsl_array, expected, &mut ctx);
     }
 
     #[test]
     fn test_extend_degenerate_arrays() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let dtype: Arc<DType> = Arc::new(I32.into());
 
         // Create degenerate source arrays (size = 0).
@@ -957,7 +1033,7 @@ mod tests {
 
     #[test]
     fn test_extend_empty_array() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let dtype: Arc<DType> = Arc::new(I32.into());
 
         // Create an empty source array.
@@ -996,11 +1072,18 @@ mod tests {
 
         let fsl = builder.finish();
         assert_eq!(fsl.len(), 1);
+        let expected = FixedSizeListArray::new(
+            buffer![1i32, 2, 3].into_array(),
+            3,
+            Validity::NonNullable,
+            1,
+        );
+        assert_arrays_eq!(fsl, expected, &mut ctx);
     }
 
     #[test]
     fn test_mixed_operations() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         // Use nullable elements since we'll be appending nulls
         let dtype: Arc<DType> = Arc::new(DType::Primitive(I32, Nullable));
         let mut builder = FixedSizeListBuilder::with_capacity_in(
@@ -1090,11 +1173,32 @@ mod tests {
                 .execute_is_valid(5, &mut ctx)
                 .unwrap()
         );
+        let expected = FixedSizeListArray::new(
+            PrimitiveArray::from_option_iter([
+                Some(1i32),
+                Some(2),
+                None,
+                None,
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                None,
+                None,
+                Some(5),
+                Some(6),
+            ])
+            .into_array(),
+            2,
+            Validity::from_iter([true, false, true, true, false, true]),
+            6,
+        );
+        assert_arrays_eq!(fsl_array, expected, &mut ctx);
     }
 
     #[test]
     fn test_append_scalar() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let dtype: Arc<DType> = Arc::new(I32.into());
         let mut builder = FixedSizeListBuilder::with_capacity_in(
             Arc::clone(&dtype),
@@ -1176,7 +1280,7 @@ mod tests {
     #[test]
     fn test_append_array_as_list() {
         let dtype: Arc<DType> = Arc::new(I32.into());
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut builder = FixedSizeListBuilder::with_capacity_in(
             Arc::clone(&dtype),
             3,

@@ -1,20 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::error::Error;
 use std::sync::Arc;
 
+use arrow_array::Array;
 use arrow_array::RecordBatch;
+use arrow_array::RecordBatchOptions;
 use arrow_array::RecordBatchReader;
 use arrow_array::cast::AsArray;
 use arrow_schema::ArrowError;
 use arrow_schema::Field;
+use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
 use futures::Stream;
 use futures::TryStreamExt;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
-use vortex_arrow::ArrowSessionExt;
+use vortex_arrow::ExecuteArrowExt;
+use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_io::runtime::BlockingRuntime;
 
@@ -40,7 +45,7 @@ impl ScanBuilder<ArrayRef> {
                 to_record_batch(chunk, &struct_field, &mut ctx)
             })
             .into_iter(runtime)?
-            .map(|result| result.map_err(|e| ArrowError::ExternalError(Box::new(e))));
+            .map(|result| result.map_err(vortex_err_to_arrow));
 
         Ok(RecordBatchIteratorAdapter { iter, schema })
     }
@@ -58,20 +63,46 @@ impl ScanBuilder<ArrayRef> {
                 to_record_batch(chunk, &struct_field, &mut ctx)
             })
             .into_stream()?
-            .map_err(|e| ArrowError::ExternalError(Box::new(e)));
+            .map_err(vortex_err_to_arrow);
 
         Ok(stream)
     }
 }
 
-fn to_record_batch(
+/// Convert a Vortex struct chunk into an Arrow [`RecordBatch`] without panicking on top-level
+/// struct nulls.
+pub fn to_record_batch(
     chunk: ArrayRef,
     data_type: &Field,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<RecordBatch> {
-    let session = ctx.session().clone();
-    let arrow = session.arrow().execute_arrow(chunk, Some(data_type), ctx)?;
-    Ok(RecordBatch::from(arrow.as_struct().clone()))
+    let arrow = chunk.execute_arrow(Some(data_type), ctx)?;
+    let struct_array = arrow.as_struct();
+    let row_count = struct_array.len();
+    let (fields, columns, nulls) = struct_array.clone().into_parts();
+    if nulls.is_some_and(|n| n.null_count() > 0) {
+        return Err(ArrowError::InvalidArgumentError(
+            "Cannot convert nullable StructArray to RecordBatch, see StructArray documentation"
+                .to_string(),
+        )
+        .into());
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let options = RecordBatchOptions::default().with_row_count(Some(row_count));
+    Ok(RecordBatch::try_new_with_options(
+        schema, columns, &options,
+    )?)
+}
+
+/// Convert a [`VortexError`] to an [`ArrowError`], preserving [`ArrowError::InvalidArgumentError`]
+/// so Arrow C stream consumers see `EINVAL` rather than a generic I/O error.
+pub fn vortex_err_to_arrow(err: VortexError) -> ArrowError {
+    if let Some(ArrowError::InvalidArgumentError(msg)) =
+        err.source().and_then(|e| e.downcast_ref::<ArrowError>())
+    {
+        return ArrowError::InvalidArgumentError(msg.clone());
+    }
+    ArrowError::ExternalError(Box::new(err))
 }
 
 /// We create an adapter for record batch iterators that supports clone.
@@ -198,6 +229,39 @@ mod tests {
     }
 
     #[test]
+    fn test_record_batch_rejects_nullable_struct_with_nulls() -> VortexResult<()> {
+        let schema = create_arrow_schema();
+        let mut nulls = arrow_array::builder::NullBufferBuilder::new(2);
+        nulls.append_non_null();
+        nulls.append_null();
+        let struct_array = StructArray::new(
+            schema.fields().clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), Some(2)])) as ArrowArrayRef,
+                Arc::new(StringArray::from(vec![Some("Alice"), Some("Bob")])) as ArrowArrayRef,
+            ],
+            nulls.finish(),
+        );
+        let vortex_array = SCAN_SESSION
+            .arrow()
+            .from_arrow_array(Arc::new(struct_array), true)?;
+        let struct_field = Field::new_struct("", schema.fields().clone(), false);
+        let mut ctx = SCAN_SESSION.create_execution_ctx();
+
+        let err = to_record_batch(vortex_array, &struct_field, &mut ctx).unwrap_err();
+        let arrow_err = vortex_err_to_arrow(err);
+        assert!(
+            matches!(
+                &arrow_err,
+                ArrowError::InvalidArgumentError(msg)
+                    if msg.contains("Cannot convert nullable StructArray to RecordBatch")
+            ),
+            "unexpected error: {arrow_err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_record_batch_iterator_adapter() -> VortexResult<()> {
         let schema = create_arrow_schema();
         let batch1 = RecordBatch::try_new(
@@ -215,7 +279,7 @@ mod tests {
             ],
         )?;
 
-        let iter = vec![Ok(batch1), Ok(batch2)].into_iter();
+        let iter = vec![Ok(batch1.clone()), Ok(batch2.clone())].into_iter();
         let mut adapter = RecordBatchIteratorAdapter {
             iter,
             schema: Arc::clone(&schema),
@@ -226,10 +290,10 @@ mod tests {
 
         // Test Iterator trait
         let first = adapter.next().unwrap()?;
-        assert_eq!(first.num_rows(), 2);
+        assert_eq!(first, batch1);
 
         let second = adapter.next().unwrap()?;
-        assert_eq!(second.num_rows(), 2);
+        assert_eq!(second, batch2);
 
         assert!(adapter.next().is_none());
 
@@ -267,19 +331,22 @@ mod tests {
 
         let error = ArrowError::ComputeError("test error".to_string());
 
-        let iter = vec![Ok(batch.clone()), Err(error), Ok(batch)].into_iter();
+        let iter = vec![Ok(batch.clone()), Err(error), Ok(batch.clone())].into_iter();
         let mut adapter = RecordBatchIteratorAdapter { iter, schema };
 
         // First batch succeeds
         let first = adapter.next().unwrap();
-        assert!(first.is_ok());
+        assert_eq!(first.unwrap(), batch);
 
         // Second batch errors
         let second = adapter.next().unwrap();
-        assert!(second.is_err());
+        assert!(
+            matches!(second, Err(ArrowError::ComputeError(message)) if message == "test error")
+        );
 
         // Third batch succeeds
         let third = adapter.next().unwrap();
-        assert!(third.is_ok());
+        assert_eq!(third.unwrap(), batch);
+        assert!(adapter.next().is_none());
     }
 }

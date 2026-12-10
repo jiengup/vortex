@@ -35,6 +35,43 @@ currently enables `core2026.08.3`. Calling `enable_edition` replaces the enabled
 same family. Set the selection before starting the write, because that is when the writer captures
 the permitted wire IDs.
 
+The C, C++, Java, and Python bindings select an edition by name. The `vortex.h` header provides
+versioned `VX_EDITION_CORE_*` and `VX_EDITION_PREVIEW_*` string macros for C and C++.
+`VX_EDITION_DEFAULT_CORE` and `VX_EDITION_DEFAULT_PREVIEW` name the Rust default editions for the
+version of the header you compile against. New sessions enable core but leave preview opt-in.
+In C, call `vx_session_enable_edition` before `vx_array_sink_open_file`.
+
+```c
+int configure_edition(vx_session *session, vx_error **error) {
+    return vx_session_enable_edition(session, vx_view_from_cstr(VX_EDITION_CORE_2025_10_0), error);
+}
+```
+
+A return value of `0` indicates success. On failure, free the error with `vx_error_free` if you
+requested one.
+
+In C++, call `enable_edition` before `Writer::open`. An unknown edition name throws a
+`vortex::VortexException`.
+
+```cpp
+vortex::Session session;
+session.enable_edition(VX_EDITION_DEFAULT_PREVIEW);
+```
+
+In Java, enable the edition on the session before opening a writer.
+
+```java
+Session session = Session.create();
+session.enableEdition("core2025.10.0");
+```
+
+In Python, set the edition on the write options, or pass it to `write`:
+
+```python
+options = vortex.io.VortexWriteOptions.default().with_edition("core2025.10.0")
+vortex.io.write(array, "data.vortex", edition="core2025.10.0")
+```
+
 An edition declaration describes permitted formats, but registering it does not install the code to
 read or write those formats. When constructing a session without the defaults, register the required
 implementations and declarations, then enable the target editions. See
@@ -75,12 +112,14 @@ plugin available.
 
 ## Write errors
 
-The writer rejects forbidden formats in arrays, children, layouts, nested extension dtypes, and
+The writer rejects forbidden formats in canonical arrays, layouts, nested extension dtypes, and
 stored aggregate functions.
 
-Selecting an edition restricts the permitted output, but does not automatically reconfigure a custom
-strategy or compressor. Those implementations must therefore construct permitted representations
-themselves. The default compressor's filtering is described in [Compression](design.md#compression).
+For non-canonical array encodings, flat layout serialization checks each node's wire ID against the
+selected editions before serializing it and falls back to write-time rewrites or execution when a
+wire ID is forbidden. Selecting an edition still does not reconfigure a custom strategy or
+compressor, so a custom compressor that emits disallowed encodings pays that fallback cost. The
+default compressor's filtering is described in [Compression](design.md#compression).
 
 When a write fails because a format is forbidden, choose a permitted representation or strategy.
 Alternatively, select a later edition after confirming that the readers meet its requirements.
@@ -102,6 +141,8 @@ array and a layout can share the same ID string while describing different forma
   required optional module.
 - For a draft edition, obtain a build that implements the component from the producer. A draft does
   not promise support in a published release.
+- For an unstable format, obtain the matching implementation from the producer. The same ID in
+  another build may describe a different contract.
 - For a component absent from the registry, obtain its implementation from the producer and register
   it with the session.
 

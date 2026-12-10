@@ -48,6 +48,22 @@ duckdb_vx_data duckdb_table_function_init_global(const duckdb_vx_tfunc_init_inpu
 
 extern duckdb_vx_data duckdb_table_function_init_local(const void *bind, const void *global);
 
+extern duckdb_vx_data duckdb_table_function_bind_empty(void);
+
+extern
+duckdb_vx_data duckdb_table_function_serialize(const void *bind,
+                                               const uint8_t **state_out,
+                                               size_t *state_len_out,
+                                               duckdb_vx_error *error_out);
+
+extern
+bool duckdb_table_function_deserialize(void *bind,
+                                       const uint8_t *state,
+                                       size_t state_len,
+                                       const duckdb_logical_type *types,
+                                       size_t types_len,
+                                       duckdb_vx_error *error_out);
+
 extern
 duckdb_vx_data duckdb_reader_bind(const void *first_file,
                                   duckdb_bind_result result,
@@ -76,12 +92,15 @@ duckdb_vx_data duckdb_footer_get_cached(void *bind,
 
 extern
 bool duckdb_footer_get_statistics(const void *footer,
-                                  size_t column_index,
+                                  const char *column_name,
+                                  size_t column_name_len,
                                   duckdb_column_statistics *stats_out);
 
 extern bool duckdb_reader_initialize(const void *global, void *file, duckdb_vx_error *error);
 
 extern duckdb_logical_type duckdb_reader_bind_column_type(const void *bind, size_t index);
+
+extern bool duckdb_reader_has_projection_expression(const void *bind, size_t index);
 
 extern bool duckdb_reader_is_aggregate(const void *bind);
 
@@ -110,6 +129,7 @@ duckdb_vx_data duckdb_copy_function_copy_to_bind(const char *const *column_names
                                                  size_t column_name_count,
                                                  const duckdb_logical_type *column_types,
                                                  size_t column_type_count,
+                                                 const char *edition,
                                                  duckdb_vx_error *error_out);
 
 extern
@@ -129,9 +149,14 @@ extern duckdb_vx_data duckdb_copy_function_prepare_batch_new(void);
 
 extern
 void duckdb_copy_function_prepare_batch_push(const void *bind,
+                                             const void *global,
                                              void *batch,
                                              duckdb_data_chunk chunk,
                                              duckdb_vx_error *error);
+
+extern size_t duckdb_copy_function_request_tasks(const void *global, size_t count);
+
+extern void duckdb_copy_function_run_tasks(const void *global);
 
 extern
 void duckdb_copy_function_flush_batch(const void *global,

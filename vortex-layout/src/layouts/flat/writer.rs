@@ -4,14 +4,14 @@
 use async_trait::async_trait;
 use futures::StreamExt;
 use vortex_array::dtype::DType;
-use vortex_array::expr::stats::Precision;
-use vortex_array::expr::stats::Stat;
-use vortex_array::expr::stats::StatsProvider;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarTruncation;
 use vortex_array::scalar::lower_bound;
 use vortex_array::scalar::upper_bound;
 use vortex_array::serde::SerializeOptions;
+use vortex_array::stats::Precision;
+use vortex_array::stats::Stat;
+use vortex_array::stats::StatsProvider;
 use vortex_array::stats::StatsSetRef;
 use vortex_buffer::BufferString;
 use vortex_buffer::ByteBuffer;
@@ -98,7 +98,8 @@ impl LayoutStrategy for FlatLayoutStrategy {
             )
             .into_layout());
         };
-        let (sequence_id, chunk) = chunk?;
+        // The flat writer records no aggregates, so it has no use for the definedness.
+        let (sequence_id, chunk, _) = chunk?.into_parts();
 
         let row_count = chunk.len() as u64;
 
@@ -142,7 +143,7 @@ impl LayoutStrategy for FlatLayoutStrategy {
             _ => {}
         }
 
-        let buffers = chunk.serialize(
+        let buffers = chunk.serialize_with_fallback(
             ctx.array_ctx(),
             session,
             &SerializeOptions {
@@ -156,9 +157,9 @@ impl LayoutStrategy for FlatLayoutStrategy {
             flat_layout_inline_array_node().then(|| buffers[buffers.len() - 2].clone());
         let segment_id = segment_sink.write(sequence_id, buffers).await?;
 
-        let None = stream.next().await else {
+        if stream.next().await.transpose()?.is_some() {
             vortex_bail!("flat layout received stream with more than a single chunk");
-        };
+        }
         Ok(FlatLayout::new_with_metadata(
             row_count,
             stream.dtype().clone(),
@@ -174,30 +175,38 @@ impl LayoutStrategy for FlatLayoutStrategy {
 mod tests {
     use std::sync::Arc;
 
+    use futures::StreamExt;
     use vortex_array::ArrayContext;
     use vortex_array::ArrayRef;
+    use vortex_array::ArrayVTable;
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::array_session;
     use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::Widen;
+    use vortex_array::arrays::WidenArray;
     use vortex_array::arrays::struct_::StructArrayExt;
+    use vortex_array::assert_arrays_eq;
     use vortex_array::builders::ArrayBuilder;
     use vortex_array::builders::VarBinViewBuilder;
     use vortex_array::dtype::DType;
+    use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::FieldName;
     use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::Nullability;
-    use vortex_array::expr::root;
-    use vortex_array::expr::stats::Precision;
-    use vortex_array::expr::stats::Stat;
-    use vortex_array::expr::stats::StatsProviderExt;
+    use vortex_array::stats::Precision;
+    use vortex_array::stats::Stat;
+    use vortex_array::stats::StatsProviderExt;
     use vortex_array::validity::Validity;
     use vortex_buffer::BitBufferMut;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
+    use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
+    use vortex_expr::root;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::AllOr;
@@ -207,14 +216,16 @@ mod tests {
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
+    use crate::sequence::SequentialChunk;
+    use crate::sequence::SequentialStreamAdapter;
+    use crate::sequence::SequentialStreamExt;
     use crate::test::SESSION;
     use crate::test::new_session;
 
     // Currently, flat layouts do not force compute stats during write, they only retain
     // pre-computed stats.
-    #[should_panic]
     #[test]
-    fn flat_stats() {
+    fn flat_does_not_compute_missing_stats() {
         block_on(|handle| async {
             let session = new_session().with_handle(handle);
             let ctx = ArrayContext::empty();
@@ -248,7 +259,7 @@ mod tests {
 
             assert_eq!(
                 result.statistics().get_as::<bool>(Stat::IsSorted),
-                Precision::Exact(true)
+                Precision::Absent
             );
         })
     }
@@ -269,12 +280,11 @@ mod tests {
             builder.append_value("Another string that's meant to be smaller than the previous value, though still need extra padding");
             let array = builder.finish();
             let mut stats_ctx = session.create_execution_ctx();
-            array.statistics().set_iter(
+            array.statistics().set_all(
                 array
                     .statistics()
                     .compute_all(&Stat::all().collect::<Vec<_>>(), &mut stats_ctx)
-                    .vortex_expect("stats computation should succeed for test array")
-                    .into_iter(),
+                    .vortex_expect("stats computation should succeed for test array"),
             );
 
             let layout = FlatLayoutStrategy::default()
@@ -322,7 +332,7 @@ mod tests {
     #[test]
     fn struct_array_round_trip() {
         block_on(|handle| async {
-            let mut ctx_exec = array_session().create_execution_ctx();
+            let mut ctx_exec = SESSION.create_execution_ctx();
             let session = new_session().with_handle(handle);
             let mut validity_builder = BitBufferMut::with_capacity(2);
             validity_builder.append(true);
@@ -405,6 +415,80 @@ mod tests {
                 .execute::<PrimitiveArray>(&mut ctx_exec)
                 .unwrap();
             assert_eq!(field_b.as_slice::<u64>(), &[3, 4]);
+        })
+    }
+
+    #[test]
+    fn flat_writes_decimal_widen() -> VortexResult<()> {
+        let values = DecimalArray::new(
+            buffer![-125i32, 50, 900],
+            DecimalDType::new(9, 2),
+            Validity::from_iter([true, false, true]),
+            &mut SESSION.create_execution_ctx(),
+        );
+        let dtype = DType::Decimal(DecimalDType::new(38, 2), Nullability::Nullable);
+        let array = WidenArray::try_new(values.into_array(), dtype)?.into_array();
+
+        block_on(|handle| async {
+            let mut ctx_exec = SESSION.create_execution_ctx();
+            let session = new_session().with_handle(handle);
+            let ctx = ArrayContext::empty();
+            let segments = Arc::new(TestSegments::default());
+            let (ptr, eof) = SequenceId::root().split();
+            let layout = FlatLayoutStrategy::default()
+                .write_stream(
+                    ctx.clone().into(),
+                    Arc::<TestSegments>::clone(&segments),
+                    array.clone().to_array_stream().sequenced(ptr),
+                    eof,
+                    &session,
+                )
+                .await?;
+
+            let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+            let expr = root().bind(reader.dtype())?;
+            let result = reader
+                .projection_evaluation(
+                    &(0..layout.row_count()),
+                    &expr,
+                    MaskFuture::new_true(usize::try_from(layout.row_count())?),
+                )?
+                .await?;
+
+            assert!(!ctx.to_ids().contains(&ArrayVTable::id(&Widen)));
+            assert_arrays_eq!(result, array, &mut ctx_exec);
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_write_stream_propagates_trailing_stream_error() {
+        block_on(|handle| async {
+            let session = new_session().with_handle(handle);
+            let ctx = ArrayContext::empty();
+            let segments = Arc::new(TestSegments::default());
+            let (mut ptr, eof) = SequenceId::root().split();
+            let array = PrimitiveArray::from_iter([1u8, 2]).into_array();
+            let dtype = array.dtype().clone();
+            let stream = SequentialStreamAdapter::new(
+                dtype,
+                futures::stream::iter([
+                    Ok(SequentialChunk::fully_defined(ptr.advance(), array)),
+                    Err(vortex_err!("trailing upstream boom")),
+                ])
+                .boxed(),
+            )
+            .sendable();
+
+            let err = FlatLayoutStrategy::default()
+                .write_stream(ctx.into(), segments, stream, eof, &session)
+                .await
+                .expect_err("expected trailing upstream error");
+            assert!(
+                err.to_string().contains("trailing upstream boom"),
+                "unexpected error: {err}"
+            );
         })
     }
 }

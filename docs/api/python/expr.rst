@@ -38,6 +38,7 @@ Expressions are picklable, so a filter built in one process can be sent to anoth
    ~vortex.expr.sub
    ~vortex.expr.mul
    ~vortex.expr.div
+   ~vortex.expr.compare
    ~vortex.expr.between
    ~vortex.expr.is_null
    ~vortex.expr.is_not_null
@@ -52,12 +53,15 @@ Expressions are picklable, so a filter built in one process can be sent to anoth
    ~vortex.expr.pack
    ~vortex.expr.merge
    ~vortex.expr.list_contains
+   ~vortex.expr.in_list
    ~vortex.expr.list_length
    ~vortex.expr.list_sum
    ~vortex.expr.case_when
    ~vortex.expr.zip_
    ~vortex.expr.mask
    ~vortex.expr.cast
+   ~vortex.expr.change_time_unit
+   ~vortex.expr.date_at_time
    ~vortex.expr.ext_storage
    ~vortex.expr.variant_get
    ~vortex.expr.deserialize
@@ -113,6 +117,8 @@ Comparisons and arithmetic
 
 .. autofunction:: vortex.expr.div
 
+.. autofunction:: vortex.expr.compare
+
 .. autofunction:: vortex.expr.between
 
 Nullability
@@ -153,6 +159,8 @@ Lists
 
 .. autofunction:: vortex.expr.list_contains
 
+.. autofunction:: vortex.expr.in_list
+
 .. autofunction:: vortex.expr.list_length
 
 .. autofunction:: vortex.expr.list_sum
@@ -167,6 +175,10 @@ Conditionals and conversions
 .. autofunction:: vortex.expr.mask
 
 .. autofunction:: vortex.expr.cast
+
+.. autofunction:: vortex.expr.change_time_unit
+
+.. autofunction:: vortex.expr.date_at_time
 
 .. autofunction:: vortex.expr.ext_storage
 

@@ -14,9 +14,8 @@
 //!   boolean-gather predicate and a `u32` comparison predicate.
 //!
 //! `words_gather_dispatch` carries `#[cpu_features]`, so it is measured on every walltime
-//! CPU-feature leg rather than in simulation: the shipped entry point is written once and
-//! picks its pack kernel through `cfg(target_feature)`, so each leg measures a different
-//! build of it. `words_gather_scalar`, the frozen copy of the previous scalar loop, is
+//! CPU-feature leg. It measures the shipped runtime dispatcher with that leg's build flags.
+//! `words_gather_scalar`, the frozen copy of the previous scalar loop, is
 //! compiled only outside CodSpeed: its code never changes, so a change in its walltime is
 //! never actionable, and it flipped by up to 15% between runs of identical code. Run
 //! `cargo bench` locally to compare the two under one set of build flags.
@@ -121,8 +120,17 @@ fn bench_words_gather(
         .bench_refs(|words| collect(words, len, &bools));
 }
 
+// A 65536-bool gather is close to the duration at which divan stops tuning the sample size, so
+// divan picked a different sample size in different runs, and each size reported a different
+// time. A fixed `sample_size` keeps the size the same in every run. The guide owns the rationale
+// (`docs/developer-guide/benchmarking.md`, "How CodSpeed measures a benchmark"), and
+// https://github.com/vortex-data/vortex/pull/10808 has the measurements.
+//
+// 16 iterations make each 65536-bool sample take at least 16 µs on every leg. A larger value keeps
+// more input buffers alive, because divan creates the inputs of a whole sample before it times the
+// sample.
 #[vortex_bench_support::cpu_features]
-#[divan::bench(args = GATHER_INPUT_SIZE)]
+#[divan::bench(args = GATHER_INPUT_SIZE, sample_size = 16)]
 fn words_gather_dispatch(bencher: Bencher, len: usize) {
     bench_words_gather(bencher, len, |words, len, bools| {
         // SAFETY: `collect_bool_words` invokes the predicate with indices `0..len` only.
@@ -143,8 +151,11 @@ fn words_gather_scalar(bencher: Bencher, len: usize) {
 #[cfg(not(codspeed))]
 #[divan::bench(args = GATHER_INPUT_SIZE)]
 fn words_gather_sse2(bencher: Bencher, len: usize) {
+    if !is_x86_feature_detected!("sse2") {
+        return;
+    }
     bench_words_gather(bencher, len, |words, len, bools| {
-        // SAFETY: SSE2 is part of the x86-64 baseline; indices passed are `0..len`.
+        // SAFETY: runtime detection guarantees SSE2; indices passed are `0..len`.
         unsafe { vortex_buffer::collect_bool_words_sse2(words, len, |i| *bools.get_unchecked(i)) }
     });
 }
@@ -179,8 +190,11 @@ fn words_gather_avx512(bencher: Bencher, len: usize) {
 #[cfg(not(codspeed))]
 #[divan::bench(args = GATHER_INPUT_SIZE)]
 fn words_gather_neon(bencher: Bencher, len: usize) {
+    if !std::arch::is_aarch64_feature_detected!("neon") {
+        return;
+    }
     bench_words_gather(bencher, len, |words, len, bools| {
-        // SAFETY: NEON is part of the aarch64 baseline; indices passed are `0..len`.
+        // SAFETY: runtime detection guarantees NEON; indices passed are `0..len`.
         unsafe { vortex_buffer::collect_bool_words_neon(words, len, |i| *bools.get_unchecked(i)) }
     });
 }

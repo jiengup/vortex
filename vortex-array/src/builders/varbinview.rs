@@ -19,18 +19,23 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
 use vortex_mask::AllOr;
 use vortex_mask::Mask;
+use vortex_mask::MaskValues;
 use vortex_utils::aliases::hash_map::Entry;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::array::ArrayView;
+use crate::arrays::VarBinView;
 use crate::arrays::VarBinViewArray;
+use crate::arrays::filter::append_filtered_slice;
 use crate::arrays::varbinview::VarBinViewArrayExt;
 use crate::arrays::varbinview::build_views::BinaryView;
 use crate::arrays::varbinview::build_views::MAX_BUFFER_LEN;
 use crate::arrays::varbinview::build_views::extend_views;
 use crate::arrays::varbinview::compact::BufferUtilization;
+use crate::arrays::varbinview::compact::VarBinViewCompactExt;
 use crate::builders::ArrayBuilder;
 use crate::builders::LazyBitBufferBuilder;
 use crate::canonical::Canonical;
@@ -357,7 +362,9 @@ impl VarBinViewBuilder {
         utilizations: &[BufferUtilization],
     ) -> Vec<CompactedSlot> {
         self.flush_in_progress();
-        buffers
+
+        let mut rewritten_bytes = 0usize;
+        let slots = buffers
             .into_iter()
             .zip(utilizations)
             .map(|(buffer, utilization)| {
@@ -371,10 +378,22 @@ impl VarBinViewBuilder {
                             .push(buffer.slice(start as usize..end as usize)),
                         shift: start,
                     },
-                    CompactionStrategy::Rewrite => CompactedSlot::Rewrite { source: buffer },
+                    CompactionStrategy::Rewrite => {
+                        rewritten_bytes += utilization.used() as usize;
+                        CompactedSlot::Rewrite { source: buffer }
+                    }
                 }
             })
-            .collect()
+            .collect();
+
+        // The measured bytes are an upper bound on what the remap copies. One block of that
+        // size replaces the growth strategy's chain of small blocks and per-value capacity
+        // misses.
+        if rewritten_bytes > 0 && rewritten_bytes <= MAX_BUFFER_LEN {
+            self.init_in_progress(rewritten_bytes);
+        }
+
+        slots
     }
 
     /// [`remap_view`] against [`CompactedSlot`]s: views into kept or sliced buffers are rebased
@@ -395,7 +414,7 @@ impl VarBinViewBuilder {
             CompactedSlot::Rewrite { source } => {
                 let bytes = &source.as_slice()[view_ref.as_range()];
                 let (buffer_idx, offset) = self.append_value_to_buffer(bytes);
-                BinaryView::make_view(bytes, buffer_idx, offset)
+                view_ref.with_buffer_and_offset(buffer_idx, offset).into()
             }
         }
     }
@@ -451,6 +470,73 @@ impl VarBinViewBuilder {
                 bits.for_each_set_index(|row| {
                     gathered[row] = remap_view(views[view_at(row)], &mapping);
                 });
+            }
+        }
+
+        self.nulls.append_validity_mask(validity);
+        debug_assert_eq!(self.nulls.len(), self.views_builder.len());
+    }
+
+    /// Appends the views that `selection` selects, with no byte copy and no intermediate array.
+    ///
+    /// `buffers` are the data buffers the views reference, in the numbering the views use.
+    /// `validity` has one entry per selected row. Null rows get an empty view, so their source
+    /// views are never dereferenced and do not count toward buffer utilization.
+    ///
+    /// When the builder compacts buffers, utilization is measured from the selected valid views
+    /// and each buffer is adopted, sliced, or rewritten accordingly.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `selection` is not `views.len()` long, if `validity` is not
+    /// `selection.true_count()` long, or if a selected valid view references a buffer index
+    /// outside `buffers`.
+    pub(crate) fn append_views_filtered(
+        &mut self,
+        buffers: impl IntoIterator<Item = ByteBuffer>,
+        views: &[BinaryView],
+        selection: &MaskValues,
+        validity: &Mask,
+    ) {
+        assert_eq!(selection.len(), views.len());
+        assert_eq!(selection.true_count(), validity.len());
+
+        if validity.all_false() {
+            self.views_builder
+                .push_n(BinaryView::empty_view(), validity.len());
+            self.nulls.append_validity_mask(validity);
+            return;
+        }
+
+        let start = self.views_builder.len();
+        append_filtered_slice(views, selection, &mut self.views_builder);
+        if let AllOr::Some(bits) = validity.bit_buffer() {
+            let selected = &mut self.views_builder[start..];
+            bits.for_each_unset_index(|row| selected[row] = BinaryView::empty_view());
+        }
+
+        if self.compacts_buffers() {
+            let buffers = buffers.into_iter().collect::<Vec<_>>();
+            let mut utilizations = unmeasured_utilizations(&buffers);
+            for view in &self.views_builder[start..] {
+                measure_view(&mut utilizations, view);
+            }
+
+            let slots = self.push_buffers_compacted(buffers, &utilizations);
+            for row in start..self.views_builder.len() {
+                self.views_builder[row] =
+                    self.remap_view_compacted(self.views_builder[row], &slots);
+            }
+        } else {
+            let mapping = self.push_buffers(buffers);
+            let is_identity = mapping
+                .iter()
+                .enumerate()
+                .all(|(index, &landed)| landed as usize == index);
+            if !is_identity {
+                for view in &mut self.views_builder[start..] {
+                    *view = remap_view(*view, &mapping);
+                }
             }
         }
 
@@ -565,8 +651,8 @@ impl VarBinViewBuilder {
     ///
     /// # Panics
     ///
-    /// Panics if `lengths` and `validity` disagree in length, if the lengths do not describe
-    /// `bytes` exactly, or if this builder deduplicates buffers and already holds `bytes`.
+    /// Panics if `lengths` and `validity` disagree in length or if the lengths do not describe
+    /// `bytes` exactly.
     pub fn append_buffer_with_lengths<P: NativePType + AsPrimitive<usize>>(
         &mut self,
         bytes: ByteBuffer,
@@ -656,6 +742,7 @@ impl VarBinViewBuilder {
             }
         }
 
+        let start_view = self.views_builder.len();
         let start_index = self.completed.len();
         let segments = extend_views(
             &mut self.views_builder,
@@ -666,13 +753,33 @@ impl VarBinViewBuilder {
             len_at,
         );
 
-        let expected_completed_len = start_index as usize + segments.len();
-        self.completed.extend_from_slice_unchecked(&segments);
-        assert_eq!(
-            self.completed.len() as usize,
-            expected_completed_len,
-            "Some buffers already exist",
-        );
+        match &mut self.completed {
+            CompletedBuffers::Default(buffers) => {
+                assert!(
+                    buffers.len() + segments.len() <= u32::MAX as usize,
+                    "Too many blocks"
+                );
+                buffers.extend(segments);
+            }
+            CompletedBuffers::Deduplicated(buffers) => {
+                let actual_indices: Vec<u32> = segments
+                    .into_iter()
+                    .map(|segment| buffers.push(segment))
+                    .collect();
+                let needs_remap = actual_indices
+                    .iter()
+                    .zip(start_index..)
+                    .any(|(&actual, expected)| actual != expected);
+                if needs_remap {
+                    for view in &mut self.views_builder[start_view..] {
+                        if !view.is_inlined() {
+                            let seg_idx = (view.as_view().buffer_index - start_index) as usize;
+                            view.as_view_mut().buffer_index = actual_indices[seg_idx];
+                        }
+                    }
+                }
+            }
+        }
 
         self.nulls.append_validity_mask(validity);
         debug_assert_eq!(self.nulls.len(), self.views_builder.len());
@@ -731,7 +838,7 @@ impl VarBinViewBuilder {
     /// Finishes the builder directly into a [`VarBinViewArray`].
     pub fn finish_into_varbinview(&mut self) -> VarBinViewArray {
         self.flush_in_progress();
-        let buffers = std::mem::take(&mut self.completed);
+        let buffers = self.completed.take();
 
         assert_eq!(
             self.views_builder.len(),
@@ -755,7 +862,7 @@ impl VarBinViewBuilder {
 
     pub(crate) fn append_varbinview_array(
         &mut self,
-        array: &VarBinViewArray,
+        array: ArrayView<'_, VarBinView>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
         self.flush_in_progress();
@@ -880,7 +987,7 @@ impl VarBinViewBuilder {
         &mut self,
         view: BinaryView,
         adjustment: &RewritingViewAdjustment,
-        array: &VarBinViewArray,
+        array: ArrayView<'_, VarBinView>,
         idx: usize,
     ) -> BinaryView {
         if view.is_inlined() {
@@ -1026,6 +1133,13 @@ impl CompletedBuffers {
         }
     }
 
+    fn take(&mut self) -> Self {
+        match self {
+            Self::Default(buffers) => Self::Default(std::mem::take(buffers)),
+            Self::Deduplicated(buffers) => Self::Deduplicated(std::mem::take(buffers)),
+        }
+    }
+
     fn finish(self) -> Arc<[ByteBuffer]> {
         match self {
             Self::Default(buffers) => Arc::from(buffers),
@@ -1074,14 +1188,13 @@ impl DeduplicatedBuffers {
             .collect()
     }
 
-    pub(crate) fn extend_from_iter(
-        &mut self,
-        buffers: impl Iterator<Item = ByteBuffer>,
-    ) -> Vec<u32> {
+    /// Pushes each of `buffers`, returning the index of each in the deduplicated buffers.
+    pub fn extend_from_iter(&mut self, buffers: impl Iterator<Item = ByteBuffer>) -> Vec<u32> {
         buffers.map(|buffer| self.push(buffer)).collect()
     }
 
-    pub(crate) fn finish(self) -> Arc<[ByteBuffer]> {
+    /// The deduplicated buffers, in the order they were first pushed.
+    pub fn finish(self) -> Arc<[ByteBuffer]> {
         Arc::from(self.buffers)
     }
 }
@@ -1163,7 +1276,7 @@ enum BuffersWithOffsets {
 
 impl BuffersWithOffsets {
     pub fn from_array(
-        array: &VarBinViewArray,
+        array: ArrayView<'_, VarBinView>,
         compaction_threshold: f64,
         ctx: &mut ExecutionCtx,
     ) -> Self {
@@ -1400,20 +1513,25 @@ impl RewritingViewAdjustment {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use vortex_buffer::BufferAllocatorRef;
     use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
     use vortex_mask::Mask;
+    use vortex_session::VortexSession;
 
     use crate::IntoArray;
     use crate::VortexSessionExecute;
-    use crate::array_session;
     use crate::assert_arrays_eq;
     use crate::builders::ArrayBuilder;
     use crate::builders::VarBinViewBuilder;
     use crate::builders::varbinview::VarBinViewArray;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
+    use crate::scalar::Scalar;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     /// A long-enough value that a view over it must reference a data buffer.
     const LONG: &str = "a value that is far too long to inline";
@@ -1422,7 +1540,7 @@ mod tests {
     /// and the append composes with staged in-progress bytes on either side.
     #[test]
     fn test_append_buffer_with_lengths() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut builder = VarBinViewBuilder::with_capacity_in(
             DType::Utf8(Nullability::Nullable),
             8,
@@ -1456,7 +1574,7 @@ mod tests {
     /// Offsets need not start at zero: only the referenced range of the heap is adopted.
     #[test]
     fn test_append_buffer_with_offsets() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut builder = VarBinViewBuilder::with_capacity_in(
             DType::Utf8(Nullability::Nullable),
             8,
@@ -1493,7 +1611,7 @@ mod tests {
     /// never reference it, so an under-utilized heap is rewritten to just the referencing values.
     #[test]
     fn test_append_buffer_with_lengths_compacts_underutilized_heap() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut builder = VarBinViewBuilder::with_compaction_in(
             DType::Utf8(Nullability::Nullable),
             4,
@@ -1525,7 +1643,7 @@ mod tests {
     /// bytes or producing views that reference them.
     #[test]
     fn test_append_buffer_with_lengths_compaction_skips_null_bytes() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut builder = VarBinViewBuilder::with_compaction_in(
             DType::Utf8(Nullability::Nullable),
             2,
@@ -1574,7 +1692,7 @@ mod tests {
     /// resolve their index.
     #[test]
     fn test_append_views_gathered() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let dictionary = <VarBinViewArray as FromIterator<_>>::from_iter([
             Some("tiny"),
             Some(LONG),
@@ -1620,7 +1738,7 @@ mod tests {
     fn test_append_views_scattered() {
         use crate::arrays::varbinview::build_views::BinaryView;
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let patch_values =
             <VarBinViewArray as FromIterator<_>>::from_iter([Some(LONG), Some("tiny")]);
         let mut buffers = patch_values
@@ -1669,7 +1787,7 @@ mod tests {
         const DEAD: &str = "a dead value nobody gathers, far too long to inline";
         const OTHER: &str = "another value far too long to inline";
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let dictionary =
             <VarBinViewArray as FromIterator<_>>::from_iter([Some(LONG), Some(DEAD), Some(OTHER)]);
         assert_eq!(dictionary.data_buffers().len(), 1);
@@ -1717,7 +1835,7 @@ mod tests {
     fn test_append_views_gathered_slices_contiguous_range() {
         const TAIL: &str = "the referenced tail value, too long to inline";
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let dictionary = <VarBinViewArray as FromIterator<_>>::from_iter([Some(LONG), Some(TAIL)]);
         let heap = dictionary.data_buffers()[0].as_host().clone();
 
@@ -1751,7 +1869,7 @@ mod tests {
     fn test_append_views_gathered_keeps_utilized_buffer() {
         const SHORTER: &str = "a shorter long value";
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let dictionary =
             <VarBinViewArray as FromIterator<_>>::from_iter([Some(LONG), Some(SHORTER)]);
         let heap = dictionary.data_buffers()[0].as_host().clone();
@@ -1782,7 +1900,7 @@ mod tests {
     /// buffers — and must never resolve a code.
     #[test]
     fn test_append_views_gathered_all_null_drops_buffers() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let dictionary = <VarBinViewArray as FromIterator<_>>::from_iter([Some(LONG)]);
         let buffers = dictionary
             .data_buffers()
@@ -1813,7 +1931,7 @@ mod tests {
     /// A fully-inlined heap has zero utilization; a compacting builder must not retain it at all.
     #[test]
     fn test_append_buffer_with_lengths_drops_fully_inlined_heap() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut builder = VarBinViewBuilder::with_compaction_in(
             DType::Utf8(Nullability::Nullable),
             4,
@@ -1840,7 +1958,7 @@ mod tests {
 
     #[test]
     fn test_utf8_builder() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut builder = VarBinViewBuilder::with_capacity_in(
             DType::Utf8(Nullability::Nullable),
             10,
@@ -1867,12 +1985,31 @@ mod tests {
             Some(""),
             Some("test"),
         ]);
+        for (index, value) in [
+            Some("Hello"),
+            None,
+            Some("World"),
+            None,
+            None,
+            Some(""),
+            Some(""),
+            Some("test"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let expected = value.map_or_else(
+                || Scalar::null(DType::Utf8(Nullability::Nullable)),
+                |value| Scalar::utf8(value, Nullability::Nullable),
+            );
+            assert_eq!(actual.execute_scalar(index, &mut ctx).unwrap(), expected);
+        }
         assert_arrays_eq!(actual, expected, &mut ctx);
     }
 
     #[test]
     fn test_utf8_builder_with_extend() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let array = {
             let mut builder = VarBinViewBuilder::with_capacity_in(
                 DType::Utf8(Nullability::Nullable),
@@ -1903,7 +2040,25 @@ mod tests {
             None,
             Some("Hello3"),
         ]);
-        assert_arrays_eq!(actual.into_array(), expected.into_array(), &mut ctx);
+        let actual = actual.into_array();
+        for (index, value) in [
+            Some("Hello1"),
+            None,
+            Some("Hello2"),
+            None,
+            None,
+            Some("Hello3"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let expected = value.map_or_else(
+                || Scalar::null(DType::Utf8(Nullability::Nullable)),
+                |value| Scalar::utf8(value, Nullability::Nullable),
+            );
+            assert_eq!(actual.execute_scalar(index, &mut ctx).unwrap(), expected);
+        }
+        assert_arrays_eq!(actual, expected.into_array(), &mut ctx);
     }
 
     #[test]
@@ -1926,7 +2081,7 @@ mod tests {
             BufferAllocatorRef::statically_allocated(),
         );
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
 
         array.append_to_builder(&mut builder, &mut ctx)?;
         assert_eq!(builder.completed_block_count(), 1);
@@ -1959,12 +2114,25 @@ mod tests {
             .slice(0..1)?
             .append_to_builder(&mut builder, &mut ctx)?;
         assert_eq!(builder.completed_block_count(), 2);
+        let actual = builder.finish_into_varbinview();
+        let long = "This is a long string that should not be inlined";
+        assert_eq!(actual.dtype(), &DType::Utf8(Nullability::Nullable));
+        assert_eq!(actual.len(), 7);
+        for (index, value) in [long, "short string", "short string", long, long, long, long]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                actual.execute_scalar(index, &mut ctx)?,
+                Scalar::utf8(value, Nullability::Nullable)
+            );
+        }
         Ok(())
     }
 
     #[test]
     fn test_append_scalar() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         use crate::scalar::Scalar;
 
         // Test with Utf8 builder.
@@ -2067,7 +2235,7 @@ mod tests {
 
         // Verify the value was stored correctly
         let retrieved = array
-            .execute_scalar(0, &mut array_session().create_execution_ctx())
+            .execute_scalar(0, &mut SESSION.create_execution_ctx())
             .unwrap()
             .as_binary()
             .value()
@@ -2075,5 +2243,64 @@ mod tests {
             .unwrap();
         assert_eq!(retrieved.len(), 8192);
         assert_eq!(retrieved.as_slice(), &large_value);
+    }
+
+    #[test]
+    fn test_buffer_deduplication_preserved_across_finish_reuse() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let array = {
+            let mut builder = VarBinViewBuilder::with_capacity_in(
+                DType::Utf8(Nullability::Nullable),
+                4,
+                BufferAllocatorRef::statically_allocated(),
+            );
+            builder.append_value(LONG);
+            builder.finish_into_varbinview()
+        };
+
+        let mut builder = VarBinViewBuilder::with_buffer_deduplication_in(
+            DType::Utf8(Nullability::Nullable),
+            4,
+            BufferAllocatorRef::statically_allocated(),
+        );
+        array.append_to_builder(&mut builder, &mut ctx)?;
+        let first = builder.finish_into_varbinview();
+        assert_eq!(first.data_buffers().len(), 1);
+
+        // Reuse the finished builder; deduplication mode must still be active.
+        array.append_to_builder(&mut builder, &mut ctx)?;
+        array.append_to_builder(&mut builder, &mut ctx)?;
+        assert_eq!(builder.completed_block_count(), 1);
+
+        let second = builder.finish_into_varbinview();
+        assert_eq!(second.data_buffers().len(), 1);
+        let expected = <VarBinViewArray as FromIterator<_>>::from_iter([Some(LONG), Some(LONG)]);
+        assert_arrays_eq!(second, expected, &mut ctx);
+
+        // Appending the same offset-based `VarBinArray` twice after reuse must deduplicate
+        // its byte buffer and remap views instead of panicking.
+        let varbin = crate::arrays::VarBinArray::from_iter(
+            [Some(LONG), Some("another long string > 12 bytes")],
+            DType::Utf8(Nullability::Nullable),
+        );
+        varbin
+            .clone()
+            .into_array()
+            .append_to_builder(&mut builder, &mut ctx)?;
+        varbin
+            .into_array()
+            .append_to_builder(&mut builder, &mut ctx)?;
+        assert_eq!(builder.completed_block_count(), 1);
+
+        let third = builder.finish_into_varbinview();
+        assert_eq!(third.data_buffers().len(), 1);
+        let expected_third = <VarBinViewArray as FromIterator<_>>::from_iter([
+            Some(LONG),
+            Some("another long string > 12 bytes"),
+            Some(LONG),
+            Some("another long string > 12 bytes"),
+        ]);
+        assert_arrays_eq!(third, expected_third, &mut ctx);
+        Ok(())
     }
 }

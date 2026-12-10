@@ -37,23 +37,7 @@ fn accumulate_primitive_float(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
     match_each_float_ptype!(array.ptype(), |T| {
-        let slice = array.as_slice::<T>();
-
-        match array.validity()?.execute_mask(slice.len(), ctx)? {
-            Mask::AllTrue(_) => {
-                for value in slice {
-                    partial.insert(value.to_le_bytes());
-                }
-            }
-            Mask::AllFalse(_) => {}
-            Mask::Values(mask_values) => {
-                for &(start, end) in mask_values.slices() {
-                    for value in &slice[start..end] {
-                        partial.insert(value.to_le_bytes());
-                    }
-                }
-            }
-        };
+        insert_primitive_slice(array, partial, ctx, array.as_slice::<T>())?
     });
 
     Ok(())
@@ -65,13 +49,14 @@ fn accumulate_primitive_int(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
     match_each_integer_ptype!(array.ptype(), |T| {
-        insert_integer_slice(array, partial, ctx, array.as_slice::<T>())?
+        insert_primitive_slice(array, partial, ctx, array.as_slice::<T>())?
     });
 
     Ok(())
 }
 
-fn insert_integer_slice<T>(
+/// Inserts the little-endian bytes of each valid value in `slice` into `partial`.
+fn insert_primitive_slice<T>(
     array: &PrimitiveArray,
     partial: &mut BloomPartial,
     ctx: &mut ExecutionCtx,
@@ -111,8 +96,12 @@ mod tests {
     #[cfg(test)]
     use vortex_array::scalar::PValue;
     use vortex_array::scalar::Scalar;
+    use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
     use vortex_error::VortexResult;
 
+    use crate::layouts::zoned::aggregates::bloom_filter::BloomOptions;
+    use crate::layouts::zoned::aggregates::bloom_filter::BloomPartial;
     use crate::layouts::zoned::aggregates::bloom_filter::test_utils::build_filter;
     use crate::layouts::zoned::aggregates::bloom_filter::test_utils::setup;
 
@@ -174,7 +163,7 @@ mod tests {
         T: Copy + NativePType + Into<PValue>,
     {
         let ctx = setup()?;
-        let all_invalid = PrimitiveArray::from_option_iter(present.iter().map(|_| None::<T>));
+        let all_invalid = PrimitiveArray::new(Buffer::copy_from(present), Validity::AllInvalid);
         let bloom_filter = build_filter(
             all_invalid.into_array(),
             DType::Primitive(T::PTYPE, Nullability::Nullable),
@@ -196,14 +185,12 @@ mod tests {
         T: Copy + NativePType + Into<PValue>,
     {
         let ctx = setup()?;
-        let mixed: Vec<Option<T>> = present
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (i % 2 == 0).then_some(v))
-            .collect();
-
         let bloom_filter = build_filter(
-            PrimitiveArray::from_option_iter(mixed).into_array(),
+            PrimitiveArray::new(
+                Buffer::copy_from(present),
+                Validity::from_iter((0..present.len()).map(|i| i % 2 == 0)),
+            )
+            .into_array(),
             DType::Primitive(T::PTYPE, Nullability::Nullable),
             ctx,
         )?;
@@ -215,6 +202,16 @@ mod tests {
             }
         }
 
+        let mut expected = BloomPartial::from(&BloomOptions::default());
+        for (i, &value) in present.iter().enumerate() {
+            if i % 2 == 0 {
+                expected.insert_scalar(&Scalar::primitive(value, Nullability::Nullable))?;
+            }
+        }
+        assert!(
+            bloom_filter == expected,
+            "only valid physical values belong in the filter"
+        );
         Ok(())
     }
 

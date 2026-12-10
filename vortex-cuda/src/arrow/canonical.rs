@@ -7,12 +7,9 @@ use std::ptr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cudarc::driver::CudaSlice;
-use cudarc::driver::DeviceRepr;
-use cudarc::driver::LaunchConfig;
-use cudarc::driver::PushKernelArg;
 use futures::future::BoxFuture;
-use futures::future::join;
+use futures::future::join_all;
+use tracing::error;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
 use vortex::array::ExecutionCtx;
@@ -47,27 +44,30 @@ use vortex::array::arrays::varbinview::VarBinViewDataParts;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::buffer::DeviceBuffer;
 use vortex::array::builtins::ArrayBuiltins;
-use vortex::array::match_each_decimal_value_type;
+use vortex::array::optimizer::ArrayOptimizer;
 use vortex::array::validity::Validity;
 use vortex::buffer::Buffer;
 use vortex::dtype::DType;
-use vortex::dtype::DecimalType;
-use vortex::dtype::NativeDecimalType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
-use vortex::dtype::i256;
 use vortex::encodings::fsst::FSST;
+use vortex::error::VortexError;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_ensure_eq;
 use vortex::error::vortex_err;
 use vortex::extension::datetime::AnyTemporal;
+use vortex_cuda_driver::CudaSlice;
+use vortex_cuda_driver::LaunchConfig;
+use vortex_cuda_driver::PushKernelArg;
+use vortex_cuda_driver::sys;
 use vortex_onpair::OnPair;
 
 use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
 use crate::CudaExecutionCtx;
+use crate::CudaReadGuards;
 use crate::DictionaryExport;
 use crate::VarBinExportLayout;
 use crate::arrow::ARROW_DEVICE_CUDA;
@@ -75,12 +75,14 @@ use crate::arrow::ArrowArray;
 use crate::arrow::ArrowDeviceArray;
 use crate::arrow::ArrowDeviceArrayWithSchema;
 use crate::arrow::ExportDeviceArray;
+use crate::arrow::PendingArrowChildren;
 use crate::arrow::PrivateData;
 use crate::arrow::SyncEvent;
 use crate::arrow::arrow_device_export_dictionary_codes_dtype;
 use crate::arrow::arrow_schema_for_array;
 use crate::arrow::cuda_decimal_value_type;
 use crate::arrow::list_view::export_device_list_view;
+use crate::arrow::offsets::read_offset_summary;
 use crate::cub::exclusive_sum_i32;
 use crate::device_buffer::CUDF_VALIDITY_BUFFER_PADDING;
 use crate::device_buffer::cuda_aligned_bitmap_view;
@@ -89,11 +91,11 @@ use crate::executor::execute_validity_cuda;
 use crate::kernel::DecodedVarBin;
 use crate::kernel::decode_fsst_varbin;
 use crate::kernel::decode_onpair_varbin;
+use crate::kernel::widen_decimal_values;
 use crate::stream::zero_padding;
 
 const BITMAP_THREADS_PER_BLOCK: u32 = 256;
-// Exercise grid-stride wrapping on small bitmaps in tests.
-const MAX_BITMAP_BLOCKS: u32 = if cfg!(test) { 2 } else { 4096 };
+const MAX_BITMAP_BLOCKS: u32 = 4096;
 
 /// An implementation of `ExportDeviceArray` that exports Vortex arrays to `ArrowDeviceArray` by
 /// first decoding the array on the GPU and then converting the canonical type to the nearest
@@ -178,7 +180,7 @@ fn rebuild_array_for_export_schema(
                 ..
             } = list.into_data_parts();
             let elements = rebuild_array_for_export_schema(elements, ctx)?;
-            return Ok(ListArray::try_new(elements, offsets, validity)?.into_array());
+            return Ok(ListArray::try_new(elements, offsets, validity, ctx)?.into_array());
         }
         Err(array) => array,
     };
@@ -288,7 +290,7 @@ fn export_canonical(
 
                 let (validity_buffer, null_count) =
                     export_arrow_validity_buffer(validity, len, 0, ctx).await?;
-                let buffer = ctx.ensure_on_device(buffer).await?;
+                let buffer = ctx.ensure_on_device(buffer)?;
 
                 export_fixed_size(buffer, len, 0, validity_buffer, null_count, ctx)
             }
@@ -323,7 +325,7 @@ fn export_canonical(
                 let (validity_buffer, null_count) =
                     export_arrow_validity_buffer(validity, len, 0, ctx).await?;
 
-                let buffer = ctx.ensure_on_device(buffer).await?;
+                let buffer = ctx.ensure_on_device(buffer)?;
                 export_fixed_size(buffer, len, 0, validity_buffer, null_count, ctx)
             }
             Canonical::Bool(bool_array) => export_bool(bool_array, ctx).await,
@@ -337,7 +339,9 @@ fn export_canonical(
                 }
                 export_varbinview(varbinview, ctx).await
             }
-            c => vortex_bail!("unsupported Arrow Device export for {} array", c.dtype()),
+            c => {
+                vortex_bail!("unsupported Arrow Device export for {} array", c.dtype())
+            }
         }
     })
 }
@@ -352,7 +356,7 @@ async fn export_bool(
     let (validity_buffer, null_count) =
         export_arrow_validity_buffer(validity, len, meta.offset(), ctx).await?;
 
-    let bits = ctx.ensure_on_device(bits).await?;
+    let bits = ctx.ensure_on_device(bits)?;
     // cuDF reads bool values as padded mask words. Values and validity share Arrow's offset.
     let bits = if len == 0 {
         bits
@@ -374,7 +378,7 @@ async fn export_dict(
     let parts = array.into_parts();
     let PrimitiveDataParts { buffer, .. } = export_dictionary_codes(parts.codes, ctx).await?;
     let (validity_buffer, null_count) = export_arrow_validity_buffer(validity, len, 0, ctx).await?;
-    let codes_buffer = ctx.ensure_on_device(buffer).await?;
+    let codes_buffer = ctx.ensure_on_device(buffer)?;
     // Arrow permits null dictionary values, so preserve the child's validity bitmap. The outer
     // bitmap independently marks each row whose code selects a null dictionary value, ensuring
     // consumers that require non-null dictionary keys do not lose the logical nulls.
@@ -431,11 +435,8 @@ async fn export_dictionary_codes(
     Ok(parts)
 }
 
-/// Exports decimals with value buffers cast to Arrow's Decimal32/64/128/256 layout.
-///
-/// Decimal values are already decoded; this only adapts the physical buffer width. Storage-to-Arrow
-/// narrowing is rejected instead of checked on-device to avoid a device-to-host synchronization
-/// point.
+/// Exports decimal values in the Arrow layout for their precision. Arrow's smallest decimal
+/// uses `i32`, so only `i8` and `i16` buffers need widening.
 async fn export_decimal(
     decimal: DecimalArray,
     ctx: &mut CudaExecutionCtx,
@@ -450,94 +451,13 @@ async fn export_decimal(
 
     let (validity_buffer, null_count) = export_arrow_validity_buffer(validity, len, 0, ctx).await?;
     let target_type = cuda_decimal_value_type(decimal_dtype);
-    let values = export_decimal_values(values, values_type, target_type, len, ctx).await?;
+    let values = if values_type == target_type {
+        ctx.ensure_on_device(values)?
+    } else {
+        widen_decimal_values(values, values_type, target_type, len, ctx).await?
+    };
 
     export_fixed_size(values, len, 0, validity_buffer, null_count, ctx)
-}
-
-/// Ensure the values buffer is on-device and has the Arrow-required decimal width.
-///
-/// Storage wider than the precision-implied Arrow width is rejected. Callers that hit this
-/// should narrow the storage via a decimal cast before exporting.
-async fn export_decimal_values(
-    values: BufferHandle,
-    values_type: DecimalType,
-    target_type: DecimalType,
-    len: usize,
-    ctx: &mut CudaExecutionCtx,
-) -> VortexResult<BufferHandle> {
-    if values_type.byte_width() > target_type.byte_width() {
-        vortex_bail!(
-            "cannot export decimal values from {values_type} storage to Arrow {target_type}: narrowing would require a device-to-host overflow check",
-        );
-    }
-    let values = ctx.ensure_on_device(values).await?;
-    if values_type == target_type {
-        return Ok(values);
-    }
-
-    match_each_decimal_value_type!(values_type, |S| {
-        export_decimal_values_from::<S>(values, target_type, len, ctx).await
-    })
-}
-
-/// Dispatch from a concrete storage type `S` to the Arrow-required output width.
-async fn export_decimal_values_from<S>(
-    values: BufferHandle,
-    target_type: DecimalType,
-    len: usize,
-    ctx: &mut CudaExecutionCtx,
-) -> VortexResult<BufferHandle>
-where
-    S: NativeDecimalType + DeviceRepr,
-{
-    match target_type {
-        DecimalType::I32 => decimal_cast::<S, i32>(values, len, ctx).await,
-        DecimalType::I64 => decimal_cast::<S, i64>(values, len, ctx).await,
-        DecimalType::I128 => decimal_cast::<S, i128>(values, len, ctx).await,
-        DecimalType::I256 => decimal_cast::<S, i256>(values, len, ctx).await,
-        target_type => {
-            vortex_bail!("cannot export DecimalArray as Arrow decimal value type {target_type}")
-        }
-    }
-}
-
-/// Launches the CUDA kernel that casts from Vortex storage type `S` to Arrow output type `D`.
-///
-/// The caller must ensure this is not a narrowing cast.
-async fn decimal_cast<S, D>(
-    values: BufferHandle,
-    len: usize,
-    ctx: &mut CudaExecutionCtx,
-) -> VortexResult<BufferHandle>
-where
-    S: NativeDecimalType + DeviceRepr,
-    D: NativeDecimalType + DeviceRepr,
-{
-    if len == 0 {
-        return ctx
-            .ensure_on_device(BufferHandle::new_host(
-                Buffer::<D>::empty().into_byte_buffer(),
-            ))
-            .await;
-    }
-
-    let mut output_buffer = ctx.device_alloc::<D>(len)?;
-
-    let values_view = values.cuda_view::<S>()?;
-    let len_u64 = len as u64;
-    let cuda_function = ctx.load_function_with_suffixes(
-        "decimal_cast",
-        &[&S::DECIMAL_TYPE.to_string(), &D::DECIMAL_TYPE.to_string()],
-    )?;
-
-    ctx.launch_kernel(&cuda_function, len, |args| {
-        args.arg(&values_view).arg(&mut output_buffer).arg(&len_u64);
-    })?;
-
-    Ok(BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(
-        output_buffer,
-    ))))
 }
 
 /// Export Vortex binary views as an Arrow Device array with `Utf8View`/`BinaryView` layout.
@@ -555,12 +475,12 @@ async fn export_varbinview(
 
     let (validity_buffer, null_count) = export_arrow_validity_buffer(validity, len, 0, ctx).await?;
 
-    let views = ctx.ensure_on_device(views).await?;
+    let views = ctx.ensure_on_device(views)?;
     let mut buffers = Vec::with_capacity(data_buffers.len() + 3);
     buffers.push(validity_buffer);
     buffers.push(Some(views));
     for buffer in data_buffers.iter() {
-        buffers.push(Some(ctx.ensure_on_device(buffer.clone()).await?));
+        buffers.push(Some(ctx.ensure_on_device(buffer.clone())?));
     }
     // Nanoarrow's Utf8View/BinaryView C layout stores the variadic data buffer sizes
     // as the final buffer slot, after the null bitmap, views, and data buffers.
@@ -568,12 +488,9 @@ async fn export_varbinview(
         .iter()
         .map(|buffer| i64::try_from(buffer.len()))
         .collect::<Result<Vec<_>, _>>()?;
-    buffers.push(Some(
-        ctx.ensure_on_device(BufferHandle::new_host(
-            Buffer::from(variadic_buffer_sizes).into_byte_buffer(),
-        ))
-        .await?,
-    ));
+    buffers.push(Some(ctx.ensure_on_device(BufferHandle::new_host(
+        Buffer::from(variadic_buffer_sizes).into_byte_buffer(),
+    ))?));
 
     let n_buffers = i64::try_from(buffers.len())?;
     let mut private_data = PrivateData::new(buffers, vec![], ctx)?;
@@ -610,7 +527,7 @@ async fn export_varbin(
     } = varbinview.into_data_parts();
 
     let (validity_buffer, null_count) = export_arrow_validity_buffer(validity, len, 0, ctx).await?;
-    let views = ctx.ensure_on_device(views).await?;
+    let views = ctx.ensure_on_device(views)?;
     let (offsets, values) =
         export_binary_buffers(&views, &data_buffers, validity_buffer.as_ref(), len, ctx).await?;
     export_varbin_buffers(len, validity_buffer, null_count, offsets, values, ctx)
@@ -674,27 +591,21 @@ async fn export_binary_buffers(
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<(BufferHandle, BufferHandle)> {
     let mut device_data_buffers = Vec::with_capacity(data_buffers.len());
+    let mut len_values = Vec::with_capacity(data_buffers.len().max(1));
     for buffer in data_buffers {
-        device_data_buffers.push(ctx.ensure_on_device(buffer.clone()).await?);
+        let device_buffer = ctx.ensure_on_device(buffer.clone())?;
+        len_values.push(u64::try_from(device_buffer.len())?);
+        device_data_buffers.push(device_buffer);
     }
-
-    let mut ptr_values = Vec::with_capacity(device_data_buffers.len());
-    let mut len_values = Vec::with_capacity(device_data_buffers.len());
-    for buffer in &device_data_buffers {
-        ptr_values.push(buffer.cuda_device_ptr()?);
-        len_values.push(u64::try_from(buffer.len())?);
-    }
-    if device_data_buffers.is_empty() {
-        // Kernels never dereference these when data_buffer_count is zero, but the arguments
-        // still need a real device allocation.
-        ptr_values.push(0);
+    if len_values.is_empty() {
+        // Kernels never dereference this when data_buffer_count is zero, but the argument
+        // still needs a real device allocation.
         len_values.push(0);
     }
-    let data_buffer_ptrs = device_buffer_from(ptr_values, ctx).await?;
-    let data_buffer_lens = device_buffer_from(len_values, ctx).await?;
-    let mut status = ctx.device_alloc::<u32>(1)?;
+    let data_buffer_lens = ctx.copy_to_device(&len_values)?;
+    let mut summary = ctx.device_alloc::<u32>(2)?;
     ctx.stream()
-        .memset_zeros(&mut status)
+        .memset_zeros(&mut summary)
         .map_err(|err| vortex_err!("Failed to zero Arrow Binary status buffer: {err}"))?;
 
     let scan_input = init_binary_scan(
@@ -702,30 +613,19 @@ async fn export_binary_buffers(
         validity,
         &data_buffer_lens,
         device_data_buffers.len(),
-        &mut status,
+        &mut summary,
         len,
         ctx,
     )?;
-    let output_offsets = BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(
-        exclusive_sum_i32(&scan_input, len + 1, ctx)?,
-    )));
-    validate_binary_offsets(&output_offsets, len, &mut status, ctx)?;
-    let status = BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(status)));
-
-    // One status read covers init_scan and offset validation. Both must pass before gather may
-    // dereference view payloads through the scanned offsets. Enqueue both copies up front so the
-    // readbacks share one stream round-trip; await both so an error cannot drop a copy mid-flight.
-    let status_copy = status.try_to_host()?;
-    let total_copy = output_offsets
-        .slice_typed::<i32>(len..len + 1)
-        .try_to_host()?;
-    let (status_value, total_value) = join(status_copy, total_copy).await;
-
-    check_binary_status(Buffer::<u32>::from_byte_buffer(status_value?)[0])?;
-    let total_bytes = usize::try_from(Buffer::<i32>::from_byte_buffer(total_value?)[0])?;
+    let offsets = exclusive_sum_i32(&scan_input, len + 1, ctx)?;
+    let [status, total] = read_offset_summary(&offsets, summary, ctx).await?;
+    // Both view references and offsets must be valid before gather dereferences them.
+    check_binary_status(status)?;
+    let total_bytes = usize::try_from(total)?;
+    let output_offsets = BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(offsets)?));
     let output_values = gather_binary_values(
         views,
-        &data_buffer_ptrs,
+        &device_data_buffers,
         &output_offsets,
         total_bytes,
         len,
@@ -733,20 +633,6 @@ async fn export_binary_buffers(
     )?;
 
     Ok((output_offsets, output_values))
-}
-
-/// Copy a small host vector to a device-resident buffer.
-async fn device_buffer_from<T>(
-    values: Vec<T>,
-    ctx: &mut CudaExecutionCtx,
-) -> VortexResult<BufferHandle>
-where
-    Buffer<T>: From<Vec<T>>,
-{
-    ctx.ensure_on_device(BufferHandle::new_host(
-        Buffer::from(values).into_byte_buffer(),
-    ))
-    .await
 }
 
 fn check_binary_status(status: u32) -> VortexResult<()> {
@@ -774,10 +660,8 @@ fn init_binary_scan(
     let scan_len = len + 1;
     let views_view = views.cuda_view::<u8>()?;
     // A null pointer signals an all-valid array to the kernel.
-    let validity_ptr = validity
-        .map(|v| v.cuda_device_ptr())
-        .transpose()?
-        .unwrap_or(0);
+    let validity_view = validity.map(|v| v.cuda_view::<u8>()).transpose()?;
+    let null_validity_ptr: sys::CUdeviceptr = 0;
     let lens_view = data_buffer_lens.cuda_view::<u64>()?;
     let data_buffer_count_u64 = data_buffer_count as u64;
     let len_u64 = len as u64;
@@ -785,9 +669,16 @@ fn init_binary_scan(
     let kernel = ctx.load_function_with_suffixes("arrow_binary", &["init_scan"])?;
 
     ctx.launch_kernel(&kernel, scan_len, |args| {
-        args.arg(&views_view)
-            .arg(&validity_ptr)
-            .arg(&lens_view)
+        args.arg(&views_view);
+        match &validity_view {
+            Some(view) => {
+                args.arg(view);
+            }
+            None => {
+                args.arg(&null_validity_ptr);
+            }
+        }
+        args.arg(&lens_view)
             .arg(&mut scan_input)
             .arg(&mut *status)
             .arg(&data_buffer_count_u64)
@@ -797,28 +688,9 @@ fn init_binary_scan(
     Ok(scan_input)
 }
 
-/// Flag scanned offsets that overflowed i32. A negative offset is proof of overflow because
-/// init_scan caps every row size at `i32::MAX`, so the first overflowing prefix sum always wraps
-/// into the negative range.
-fn validate_binary_offsets(
-    offsets: &BufferHandle,
-    len: usize,
-    status: &mut CudaSlice<u32>,
-    ctx: &mut CudaExecutionCtx,
-) -> VortexResult<()> {
-    let scan_len = len + 1;
-    let offsets_view = offsets.cuda_view::<i32>()?;
-    let scan_len_u64 = scan_len as u64;
-    let kernel = ctx.load_function_with_suffixes("arrow_binary", &["validate_offsets"])?;
-
-    ctx.launch_kernel(&kernel, scan_len, |args| {
-        args.arg(&offsets_view).arg(&mut *status).arg(&scan_len_u64);
-    })
-}
-
 fn gather_binary_values(
     views: &BufferHandle,
-    data_buffer_ptrs: &BufferHandle,
+    data_buffers: &[BufferHandle],
     offsets: &BufferHandle,
     total_bytes: usize,
     len: usize,
@@ -828,24 +700,41 @@ fn gather_binary_values(
 
     if total_bytes != 0 {
         let views_view = views.cuda_view::<u8>()?;
-        let ptrs_view = data_buffer_ptrs.cuda_view::<u64>()?;
         let offsets_view = offsets.cuda_view::<i32>()?;
         let len_u64 = len as u64;
         let total_bytes_u64 = total_bytes as u64;
         let kernel = ctx.load_function_with_suffixes("arrow_binary", &["gather"])?;
 
-        ctx.launch_kernel(&kernel, total_bytes, |args| {
+        // Data buffers are passed indirectly via a device pointer table rather than as `CudaView`
+        // launch args. Keep their read guards alive until after `arrow_binary_gather` is enqueued
+        // so cross-stream frees wait for the kernel to finish reading them.
+        let stream = ctx.stream().clone();
+        let mut ptr_values = Vec::with_capacity(data_buffers.len().max(1));
+        let mut guards = CudaReadGuards::with_capacity(data_buffers.len());
+        for buffer in data_buffers {
+            ptr_values.push(guards.track_read(buffer, &stream)?);
+        }
+        if ptr_values.is_empty() {
+            // Kernels never dereference this when all views are inline, but the argument
+            // still needs a real device allocation.
+            ptr_values.push(0);
+        }
+        let data_buffer_ptrs = ctx.copy_to_device(&ptr_values)?;
+        let ptrs_view = data_buffer_ptrs.cuda_view::<u64>()?;
+
+        let launch_result = ctx.launch_kernel(&kernel, total_bytes, |args| {
             args.arg(&views_view)
                 .arg(&ptrs_view)
                 .arg(&offsets_view)
                 .arg(&mut output_values)
                 .arg(&len_u64)
                 .arg(&total_bytes_u64);
-        })?;
+        });
+        guards.finish_after(launch_result, "Arrow Binary data buffers")?;
     }
 
     Ok(
-        BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(output_values)))
+        BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(output_values)?))
             .slice(0..total_bytes),
     )
 }
@@ -890,7 +779,7 @@ pub(super) async fn export_arrow_validity_buffer(
                 )
             })?;
             let BoolDataParts { bits, meta } = array.into_data().into_parts(len);
-            let bitmap = ctx.ensure_on_device(bits).await?;
+            let bitmap = ctx.ensure_on_device(bits)?;
             let bitmap = export_arrow_bitmap(&bitmap, meta.offset(), len, arrow_offset, ctx)?;
             // Keep nullable exports self-describing for consumers that require exact null counts.
             let null_count = count_arrow_validity_nulls(&bitmap, len, arrow_offset, ctx)?;
@@ -943,7 +832,7 @@ fn export_arrow_bitmap(
     let allocation_bytes = output_bytes.next_multiple_of(CUDF_VALIDITY_BUFFER_PADDING);
     // cuDF reads both validity and bool values as 4-byte-aligned mask words.
     if bitmap
-        .cuda_device_ptr()?
+        .cuda_device_address()?
         .is_multiple_of(size_of::<u32>() as u64)
         && bitmap.has_zeroed_tail_padding(output_bytes, allocation_bytes)?
     {
@@ -1184,6 +1073,8 @@ impl ListChildExport {
         elements: ArrayRef,
         ctx: &mut CudaExecutionCtx,
     ) -> VortexResult<ArrowArray> {
+        let elements = elements.optimize_ctx(ctx.execution_ctx())?;
+
         let (elements_child, _) = match self {
             ListChildExport::PreserveConcreteLayout => export_array(elements, ctx).await?,
             ListChildExport::RebuiltListViewChild if elements.as_opt::<Dict>().is_some() => {
@@ -1290,7 +1181,7 @@ fn fixed_size_list_offsets(
 
     Ok(BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(
         offsets,
-    ))))
+    )?)))
 }
 
 /// Return Arrow Device `List` offsets as an `i32` device buffer.
@@ -1315,7 +1206,7 @@ async fn export_arrow_list_offsets(
         "list offsets cast to i32 produced an unexpected ptype"
     );
 
-    ctx.ensure_on_device(buffer).await
+    ctx.ensure_on_device(buffer)
 }
 
 async fn export_struct(
@@ -1329,15 +1220,61 @@ async fn export_struct(
 
     let (validity_buffer, null_count) = export_arrow_validity_buffer(validity, len, 0, ctx).await?;
 
-    // We need the children to be held across await points.
-    let mut children = Vec::with_capacity(fields.len());
+    // Release earlier exports if a later child fails or this future is cancelled.
+    let mut pending = PendingArrowChildren {
+        children: Vec::with_capacity(fields.len()),
+        dictionary: None,
+    };
 
-    for field in fields.iter() {
-        let (arrow_field, _) = export_array(field.clone(), ctx).await?;
-        children.push(arrow_field);
+    // Export the fields concurrently, each on its own stream, so that while one field waits for
+    // a readback (e.g. a string total that sizes its output) the others keep the GPU busy.
+    let mut field_ctxs = fields
+        .iter()
+        .map(|_| ctx.fork())
+        .collect::<VortexResult<Vec<_>>>()?;
+    let exports = join_all(fields.iter().zip(field_ctxs.iter_mut()).map(
+        |(field, field_ctx)| async move {
+            let (arrow_field, _) = export_array(field.clone(), field_ctx).await?;
+            // Release the field if a sibling fails or the join is cancelled.
+            let exported = PendingArrowChildren {
+                children: vec![arrow_field],
+                dictionary: None,
+            };
+            let done = field_ctx
+                .stream()
+                .record_event(None)
+                .map_err(|err| vortex_err!("Failed to record CUDA field export event: {err}"));
+            Ok::<_, VortexError>((exported, done))
+        },
+    ))
+    .await;
+
+    // Keep every exported field for release before reporting the first error.
+    let mut first_error = None;
+    let mut field_events = Vec::with_capacity(fields.len());
+    for export in exports {
+        match export {
+            Ok((mut exported, done)) => {
+                pending.children.append(&mut exported.children);
+                field_events.push(done);
+            }
+            Err(err) => {
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    // The struct's sync event, recorded on this stream, must cover every field's stream.
+    for done in field_events {
+        ctx.stream()
+            .wait(&done?)
+            .map_err(|err| vortex_err!("Failed to wait for CUDA field export: {err}"))?;
     }
 
-    let mut private_data = PrivateData::new(vec![validity_buffer], children, ctx)?;
+    let mut private_data =
+        PrivateData::new(vec![validity_buffer], mem::take(&mut pending.children), ctx)?;
     let sync_event: SyncEvent = private_data.sync_event();
 
     // Populate the ArrowArray with the child arrays.
@@ -1405,10 +1342,10 @@ unsafe extern "C" fn release_array(array: *mut ArrowArray) {
         if !private_data_ptr.is_null() {
             let mut private_data = Box::from_raw(private_data_ptr.cast::<PrivateData>());
             // Queue a non-blocking wait so CudaSlice::Drop frees after export work.
-            let wait_result = private_data.cuda_stream.wait(&private_data.export_event);
-            // Arrow release callbacks cannot return errors, so record wait-enqueue
-            // failures for later CUDA operations to observe on this context.
-            private_data.cuda_stream.context().record_err(wait_result);
+            if let Err(err) = private_data.cuda_stream.wait(&private_data.export_event) {
+                // Arrow release callbacks cannot return errors to their caller.
+                error!(error = ?err, "Failed to enqueue CUDA Arrow release wait");
+            }
             release_children(&mut private_data);
             release_dictionary(&mut private_data);
         }
@@ -1454,6 +1391,9 @@ unsafe fn release_array_ptr(array: *mut ArrowArray) {
 mod tests {
     use std::mem::size_of;
     use std::sync::Arc;
+    use std::sync::LazyLock;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use arrow_schema::DataType;
     use arrow_schema::Field;
@@ -1463,7 +1403,6 @@ mod tests {
     use vortex::array::ArrayRef;
     use vortex::array::IntoArray;
     use vortex::array::VortexSessionExecute;
-    use vortex::array::array_session;
     use vortex::array::arrays::BoolArray;
     use vortex::array::arrays::ChunkedArray;
     use vortex::array::arrays::DecimalArray;
@@ -1474,13 +1413,17 @@ mod tests {
     use vortex::array::arrays::NullArray;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::StructArray;
-    use vortex::array::arrays::TemporalArray;
     use vortex::array::arrays::VarBinArray;
     use vortex::array::arrays::VarBinViewArray;
+    use vortex::array::arrays::WidenArray;
     use vortex::array::arrays::primitive::PrimitiveArrayExt;
     use vortex::array::arrays::varbinview::BinaryView;
+    use vortex::array::assert_arrays_eq;
     use vortex::array::buffer::BufferHandle;
+    use vortex::array::optimizer::ArrayOptimizer;
     use vortex::array::validity::Validity;
+    use vortex::arrow::ArrowSessionExt;
+    use vortex::arrow::ExecuteArrowExt;
     use vortex::buffer::BitBuffer;
     use vortex::buffer::Buffer;
     use vortex::buffer::ByteBuffer;
@@ -1502,6 +1445,8 @@ mod tests {
     use vortex::error::vortex_bail;
     use vortex::error::vortex_err;
     use vortex::extension::datetime::TimeUnit;
+    use vortex::session::VortexSession;
+    use vortex::temporal::arrays::TemporalArray;
 
     use crate::CudaBufferExt;
     use crate::CudaDeviceBuffer;
@@ -1522,10 +1467,17 @@ mod tests {
     use crate::arrow::dictionary_tests::upload;
     use crate::arrow::tests::private_data_buffer_bytes;
     use crate::device_buffer::CUDF_VALIDITY_BUFFER_PADDING;
-    use crate::device_buffer::cuda_backing_allocation;
+    use crate::device_buffer::test_support::cuda_address;
+    use crate::device_buffer::test_support::cuda_backing_allocation;
     use crate::executor::CudaArrayExt;
     use crate::session::CudaSession;
     use crate::session::VarBinExportLayout;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex::temporal::initialize(&session);
+        session
+    });
 
     fn device_bool(
         bits: BitBuffer,
@@ -1533,7 +1485,7 @@ mod tests {
         ctx: &CudaExecutionCtx,
     ) -> VortexResult<BoolArray> {
         let (offset, len, bytes) = bits.into_inner();
-        let buffer = ctx.stream().copy_to_device_sync(bytes.as_ref())?;
+        let buffer = ctx.stream().copy_to_device(bytes.as_ref())?;
         BoolArray::try_new_from_handle(buffer, offset, len, validity)
     }
     unsafe fn release_exported_array(array: *mut ArrowArray) {
@@ -1545,8 +1497,9 @@ mod tests {
     }
 
     fn cuda_ctx_with_varbin_layout(layout: VarBinExportLayout) -> VortexResult<CudaExecutionCtx> {
-        let session = array_session()
+        let session = VortexSession::empty()
             .with_some(CudaSession::try_default()?.with_varbin_export_layout(layout));
+        vortex::file::register_default_encodings(&session);
         CudaSession::create_execution_ctx(&session)
     }
 
@@ -1617,16 +1570,30 @@ mod tests {
         Ok(())
     }
 
-    // Export a nullable array and assert its null-buffer metadata.
+    // Read Arrow validity at the exported bit offset, including synthesized bitmaps.
     async fn assert_nullable_export(
         array: ArrayRef,
         expected_n_buffers: i64,
         expected_null_count: i64,
+        expected_validity: &[bool],
         ctx: &mut CudaExecutionCtx,
     ) -> VortexResult<ArrowDeviceArray> {
         let device_array = array.export_device_array(ctx).await?;
         assert_eq!(device_array.array.n_buffers, expected_n_buffers);
         assert_null_buffer(&device_array.array, expected_null_count)?;
+        assert_eq!(
+            usize::try_from(device_array.array.length)?,
+            expected_validity.len()
+        );
+        let offset = usize::try_from(device_array.array.offset)?;
+        let bits = BitBuffer::new(
+            private_data_buffer_bytes(&device_array.array, 0)?,
+            offset + expected_validity.len(),
+        );
+        assert_eq!(
+            bits.slice(offset..offset + expected_validity.len()),
+            BitBuffer::from_iter(expected_validity.iter().copied())
+        );
         Ok(device_array)
     }
 
@@ -1713,7 +1680,7 @@ mod tests {
             Arc::from([first, second]),
             dtype,
             Validity::NonNullable,
-            &mut array_session().create_execution_ctx(),
+            &mut SESSION.create_execution_ctx(),
         )
         .vortex_expect("valid multi-buffer VarBinViewArray")
         .into_array();
@@ -1726,9 +1693,7 @@ mod tests {
         ctx: &mut CudaExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let primitive = PrimitiveArray::from_iter(values);
-        let handle = ctx
-            .ensure_on_device(primitive.buffer_handle().clone())
-            .await?;
+        let handle = ctx.ensure_on_device(primitive.buffer_handle().clone())?;
         Ok(
             PrimitiveArray::from_buffer_handle(handle, T::PTYPE, Validity::NonNullable)
                 .into_array(),
@@ -1757,7 +1722,9 @@ mod tests {
             PType::I16 => primitive_on_device(values.iter().map(|&value| value as i16), ctx).await,
             PType::I32 => primitive_on_device(values.iter().map(|&value| value as i32), ctx).await,
             PType::I64 => primitive_on_device(values.iter().copied(), ctx).await,
-            ptype => vortex_bail!("test helper only supports integer PTypes, got {ptype}"),
+            ptype => {
+                vortex_bail!("test helper only supports integer PTypes, got {ptype}")
+            }
         }
     }
 
@@ -1766,9 +1733,7 @@ mod tests {
         ctx: &mut CudaExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let primitive = PrimitiveArray::from_option_iter(values);
-        let handle = ctx
-            .ensure_on_device(primitive.buffer_handle().clone())
-            .await?;
+        let handle = ctx.ensure_on_device(primitive.buffer_handle().clone())?;
         Ok(
             PrimitiveArray::from_buffer_handle(handle, PType::I32, primitive.validity()?)
                 .into_array(),
@@ -1798,7 +1763,7 @@ mod tests {
             .map_err(|err| vortex_err!("Failed to upload unpadded test buffer: {err}"))?;
         Ok(BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(
             allocation,
-        ))))
+        )?)))
     }
 
     /// Assert cuDF word alignment and zeroed tail padding, returning the logical bytes on the host.
@@ -1810,11 +1775,11 @@ mod tests {
     ) -> VortexResult<ByteBuffer> {
         assert!(buffer.is_on_device());
         assert_eq!(buffer.len(), logical_bytes);
-        let pointer = buffer.cuda_device_ptr()?;
+        let pointer = cuda_address(buffer)?;
         assert!(pointer.is_multiple_of(size_of::<u32>() as u64));
         let padded_bytes = logical_bytes.next_multiple_of(CUDF_VALIDITY_BUFFER_PADDING);
         let backing = cuda_backing_allocation(buffer)?;
-        let start = usize::try_from(pointer - backing.cuda_device_ptr()?)?;
+        let start = usize::try_from(pointer - cuda_address(&backing)?)?;
         // Sliced exports may retain a larger allocation; repacked outputs must be exact-sized.
         if exact_allocation {
             assert_eq!(backing.len(), padded_bytes);
@@ -1860,11 +1825,12 @@ mod tests {
     }
 
     fn assert_exported_decimal_values<T: NativeDecimalType>(
-        value_buffer: &BufferHandle,
+        array: &ArrowArray,
         expected: &[T],
-    ) {
-        let values = Buffer::<T>::from_byte_buffer(value_buffer.to_host_sync());
+    ) -> VortexResult<()> {
+        let values = Buffer::<T>::from_byte_buffer(private_data_buffer_bytes(array, 1)?);
         assert_eq!(values.as_slice(), expected);
+        Ok(())
     }
 
     // Build a nested struct fixture with an out-of-line string-view value.
@@ -1929,7 +1895,10 @@ mod tests {
         let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
 
-        let mut exported = array.export_device_array_with_schema(&mut ctx).await?;
+        let mut exported = array
+            .clone()
+            .export_device_array_with_schema(&mut ctx)
+            .await?;
 
         let field = Field::try_from(&exported.schema)?;
         assert_eq!(field, Field::new("", expected_data_type, false));
@@ -1940,6 +1909,13 @@ mod tests {
         assert_eq!(exported.array.array.n_children, 0);
         assert!(exported.array.array.release.is_some());
         assert_eq!(exported.array.device_type, ARROW_DEVICE_CUDA);
+
+        let actual = PrimitiveArray::from_buffer_handle(
+            BufferHandle::new_host(private_data_buffer_bytes(&exported.array.array, 1)?),
+            array.dtype().as_ptype(),
+            Validity::NonNullable,
+        );
+        assert_arrays_eq!(actual, array, ctx.execution_ctx());
 
         unsafe { release_exported_array(&raw mut exported.array.array) };
         Ok(())
@@ -2007,6 +1983,13 @@ mod tests {
             &[0, 5, i32::try_from(5 + out_of_line.len())?],
             ["alpha", out_of_line].concat().as_bytes(),
         )?;
+
+        let codes = private_data_buffer_i16_values(&exported.array.array, 1)?;
+        assert_eq!([codes[0], codes[2], codes[3]], [0, 1, 0]);
+        assert_eq!(
+            BitBuffer::new(private_data_buffer_bytes(&exported.array.array, 0)?, 4),
+            BitBuffer::from_iter([true, false, true, true])
+        );
 
         unsafe { release_exported_array(&raw mut exported.array.array) };
         Ok(())
@@ -2121,6 +2104,24 @@ mod tests {
         Ok(())
     }
 
+    fn widened_decimal<T: NativeDecimalType>(
+        values: impl IntoIterator<Item = T>,
+        precision: u8,
+        scale: i8,
+    ) -> ArrayRef {
+        let child = DecimalArray::from_iter(values, DecimalDType::new(T::MAX_PRECISION, scale));
+        let dtype = DType::Decimal(
+            DecimalDType::new(precision, scale),
+            Nullability::NonNullable,
+        );
+        WidenArray::try_new(child.into_array(), dtype)
+            .vortex_expect("the target has a wider canonical width")
+            .into_array()
+    }
+
+    const MAX_P10: i64 = 9_999_999_999;
+    const MAX_P19: i128 = 9_999_999_999_999_999_999;
+
     async fn assert_exported_decimal<T: NativeDecimalType>(
         array: ArrayRef,
         expected_data_type: DataType,
@@ -2148,7 +2149,7 @@ mod tests {
             .as_ref()
             .vortex_expect("value buffer should be present");
         assert_eq!(value_buffer.len(), expected_values.len() * size_of::<T>());
-        assert_exported_decimal_values(value_buffer, &expected_values);
+        assert_exported_decimal_values(&exported.array.array, &expected_values)?;
 
         unsafe { release_exported_array(&raw mut exported.array.array) };
         Ok(())
@@ -2180,15 +2181,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::i32(
-        DecimalArray::from_iter([1_000_000i32, -2_000_000, 3_000_000], DecimalDType::new(10, 2)).into_array(),
+    #[case::widen_i32(
+        widened_decimal([1_000_000i32, -2_000_000, 3_000_000], 10, 2),
         DataType::Decimal64(10, 2),
         vec![1_000_000i64, -2_000_000, 3_000_000]
     )]
-    #[case::i32_boundary(
-        DecimalArray::from_iter([i32::MIN, -1i32, 0, 1, i32::MAX], DecimalDType::new(10, 0)).into_array(),
+    #[case::precision_10_bounds(
+        DecimalArray::from_iter([-MAX_P10, 0, MAX_P10], DecimalDType::new(10, 0)).into_array(),
         DataType::Decimal64(10, 0),
-        vec![i32::MIN as i64, -1, 0, 1, i32::MAX as i64]
+        vec![-MAX_P10, 0, MAX_P10]
     )]
     #[case::i64(
         DecimalArray::from_iter([1_000_000i64, -2_000_000, 3_000_000], DecimalDType::new(18, 2)).into_array(),
@@ -2205,10 +2206,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::i64_boundary(
-        DecimalArray::from_iter([i64::MIN, -1i64, 0, 1, i64::MAX], DecimalDType::new(19, 0)).into_array(),
+    #[case::precision_19_bounds(
+        DecimalArray::from_iter([-MAX_P19, 0, MAX_P19], DecimalDType::new(19, 0)).into_array(),
         DataType::Decimal128(19, 0),
-        vec![i64::MIN as i128, -1, 0, 1, i64::MAX as i128]
+        vec![-MAX_P19, 0, MAX_P19]
     )]
     #[case::i128(
         DecimalArray::from_iter([1i128, -2, 3], DecimalDType::new(38, 2)).into_array(),
@@ -2231,6 +2232,7 @@ mod tests {
                 Buffer::<i32>::empty(),
                 DecimalDType::new(9, 2),
                 Validity::NonNullable,
+                &mut SESSION.create_execution_ctx(),
             )
             .into_array(),
             DataType::Decimal32(9, 2),
@@ -2244,64 +2246,45 @@ mod tests {
         assert_exported_decimal(
             DecimalArray::new(
                 Buffer::<i8>::empty(),
-                DecimalDType::new(9, 2),
+                DecimalDType::new(2, 2),
                 Validity::NonNullable,
+                &mut SESSION.create_execution_ctx(),
             )
             .into_array(),
-            DataType::Decimal32(9, 2),
+            DataType::Decimal32(2, 2),
             Vec::<i32>::new(),
         )
         .await
     }
 
     #[crate::test]
-    async fn test_export_decimal_narrowing_errors() -> VortexResult<()> {
-        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
-            .vortex_expect("failed to create execution context");
-        let array = DecimalArray::from_iter([i256::from_parts(0, 1)], DecimalDType::new(38, 0))
-            .into_array();
-
-        let err = array
-            .export_device_array_with_schema(&mut ctx)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("narrowing would require"));
-        Ok(())
-    }
-
-    #[crate::test]
-    async fn test_export_decimal_narrowing_from_arrow_import() -> VortexResult<()> {
-        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
-            .vortex_expect("failed to create execution context");
-        let array = DecimalArray::from_iter([0i128, 1, -2], DecimalDType::new(10, 2)).into_array();
-
-        let err = array
-            .export_device_array_with_schema(&mut ctx)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("narrowing would require"));
-        Ok(())
+    async fn test_export_decimal_from_wider_arrow_import() -> VortexResult<()> {
+        let field = Field::new("", DataType::Decimal128(10, 2), false);
+        let source = DecimalArray::from_iter([0i64, 1, -2], DecimalDType::new(10, 2)).into_array();
+        let arrow = source.execute_arrow(Some(&field), &mut SESSION.create_execution_ctx())?;
+        let imported = SESSION.arrow().from_arrow_array(arrow, &field)?;
+        assert_exported_decimal(imported, DataType::Decimal64(10, 2), vec![0i64, 1, -2]).await
     }
 
     #[rstest]
-    #[case::i64(
-        DecimalArray::from_iter([i64::MIN, -1i64, 1, i64::MAX], DecimalDType::new(39, 0)).into_array(),
+    #[case::widen_i64(
+        widened_decimal([-1i64 << 55, 0, 1 << 55], 39, 0),
         DataType::Decimal256(39, 0),
-        vec![i256::from_i128(i64::MIN as i128), i256::from_i128(-1), i256::from_i128(1), i256::from_i128(i64::MAX as i128)]
+        [-1 << 55, 0, 1 << 55].map(i256::from_i128).to_vec()
     )]
-    #[case::i128(
-        DecimalArray::from_iter([1i128, -2, 3], DecimalDType::new(39, 2)).into_array(),
+    #[case::widen_i128(
+        widened_decimal([1i128, -2, 3], 39, 2),
         DataType::Decimal256(39, 2),
         vec![i256::from_i128(1), i256::from_i128(-2), i256::from_i128(3)]
     )]
     #[case::i256(
         DecimalArray::from_iter(
-            [i256::from_i128(10), i256::from_i128(-20), i256::from_i128(30)],
+            [i256::from_parts(0, -1), i256::from_i128(0), i256::from_parts(0, 1)],
             DecimalDType::new(76, 2),
         )
         .into_array(),
         DataType::Decimal256(76, 2),
-        vec![i256::from_i128(10), i256::from_i128(-20), i256::from_i128(30)]
+        vec![i256::from_parts(0, -1), i256::from_i128(0), i256::from_parts(0, 1)]
     )]
     #[crate::test]
     async fn test_export_decimal256(
@@ -2330,6 +2313,11 @@ mod tests {
         assert_eq!(device_array.array.n_children, 0);
         assert!(device_array.array.release.is_some());
         assert_eq!(device_array.device_type, ARROW_DEVICE_CUDA);
+
+        assert_eq!(
+            private_data_buffer_i32_values(&device_array.array, 1)?,
+            [100, 200, 300]
+        );
 
         unsafe { release_exported_array(&raw mut device_array.array) };
         Ok(())
@@ -2367,8 +2355,13 @@ mod tests {
             let values = private.buffers[1]
                 .as_ref()
                 .ok_or_else(|| vortex_err!("expected exported bool values"))?;
-            assert_eq!(values.cuda_device_ptr()?, input_values.cuda_device_ptr()?);
+            assert_eq!(cuda_address(values)?, cuda_address(&input_values)?);
         }
+
+        assert_eq!(
+            BitBuffer::new(private_data_buffer_bytes(&device_array.array, 1)?, len),
+            BitBuffer::from_iter([true, false, true].into_iter().take(len)),
+        );
 
         unsafe { release_exported_array(&raw mut device_array.array) };
         Ok(())
@@ -2579,6 +2572,7 @@ mod tests {
             PrimitiveArray::from_iter(0i32..5).into_array(),
             PrimitiveArray::from_iter([0i32, 2, 2, 5]).into_array(),
             Validity::NonNullable,
+            ctx.execution_ctx(),
         )?
         .into_array();
         let mut exported = array.export_device_array_with_schema(&mut ctx).await?;
@@ -2604,6 +2598,15 @@ mod tests {
         assert_eq!(elements.length, 5);
         assert_eq!(elements.n_buffers, 2);
         assert_eq!(exported.array.device_type, ARROW_DEVICE_CUDA);
+
+        assert_eq!(
+            private_data_buffer_i32_values(&exported.array.array, 1)?,
+            [0, 2, 2, 5]
+        );
+        assert_eq!(
+            private_data_buffer_i32_values(elements, 1)?,
+            (0..5).collect::<Vec<_>>()
+        );
 
         unsafe { release_exported_array(&raw mut exported.array.array) };
         Ok(())
@@ -2634,6 +2637,7 @@ mod tests {
             elements,
             PrimitiveArray::from_iter([0i32, 2, 3]).into_array(),
             Validity::NonNullable,
+            ctx.execution_ctx(),
         )?
         .into_array();
         let dtype = chunk.dtype().clone();
@@ -2775,7 +2779,7 @@ mod tests {
             Some(&b"echo"[..]),
         ];
         let fsst = fsst_array_from(values, DType::Utf8(Nullability::Nullable), &mut ctx)?;
-        let sliced = fsst.slice(1..4)?;
+        let sliced = fsst.slice(1..4)?.optimize_ctx(ctx.execution_ctx())?;
         assert!(sliced.as_opt::<FSST>().is_some());
 
         let mut exported = sliced.export_device_array_with_schema(&mut ctx).await?;
@@ -2860,6 +2864,7 @@ mod tests {
             PrimitiveArray::from_iter([0i32, 2, 2]).into_array(),
             PrimitiveArray::from_iter([2i32, 0, 3]).into_array(),
             Validity::NonNullable,
+            ctx.execution_ctx(),
         )
         .into_array();
         let mut exported = array.export_device_array_with_schema(&mut ctx).await?;
@@ -2871,6 +2876,13 @@ mod tests {
             [0, 2, 2, 5]
         );
         assert_eq!(exported.array.device_type, ARROW_DEVICE_CUDA);
+
+        assert_eq!(exported.array.array.n_children, 1);
+        let elements = unsafe { &**exported.array.array.children };
+        assert_eq!(
+            private_data_buffer_i32_values(elements, 1)?,
+            [0, 1, 2, 3, 4]
+        );
 
         unsafe { release_exported_array(&raw mut exported.array.array) };
         Ok(())
@@ -2894,6 +2906,7 @@ mod tests {
             PrimitiveArray::from_iter([0i32, 1]).into_array(),
             PrimitiveArray::from_iter([3i32, 2]).into_array(),
             Validity::NonNullable,
+            ctx.execution_ctx(),
         )
         .into_array();
         let mut exported = array.export_device_array_with_schema(&mut ctx).await?;
@@ -2934,6 +2947,7 @@ mod tests {
             PrimitiveArray::from_iter([0i32, 1]).into_array(),
             PrimitiveArray::from_iter([3i32, 2]).into_array(),
             Validity::NonNullable,
+            ctx.execution_ctx(),
         )
         .into_array();
         let mut exported = array.export_device_array_with_schema(&mut ctx).await?;
@@ -2994,6 +3008,7 @@ mod tests {
             PrimitiveArray::from_iter([128i32, 0]).into_array(),
             PrimitiveArray::from_iter([128i32, 128]).into_array(),
             Validity::NonNullable,
+            ctx.execution_ctx(),
         )
         .into_array();
         let mut exported = array.export_device_array_with_schema(&mut ctx).await?;
@@ -3049,8 +3064,14 @@ mod tests {
         let elements = primitive_i32_on_device(0..5, &mut ctx).await?;
         let offsets = integer_array_on_device(offsets_ptype, &[0, 2, 2], &mut ctx).await?;
         let sizes = integer_array_on_device(sizes_ptype, &[2, 0, 3], &mut ctx).await?;
-        let array =
-            ListViewArray::new(elements, offsets, sizes, Validity::NonNullable).into_array();
+        let array = ListViewArray::new(
+            elements,
+            offsets,
+            sizes,
+            Validity::NonNullable,
+            ctx.execution_ctx(),
+        )
+        .into_array();
         let mut exported = array.export_device_array_with_schema(&mut ctx).await?;
 
         let field = Field::try_from(&exported.schema)?;
@@ -3069,6 +3090,13 @@ mod tests {
             [0, 2, 2, 5]
         );
         assert_eq!(exported.array.device_type, ARROW_DEVICE_CUDA);
+
+        assert_eq!(exported.array.array.n_children, 1);
+        let elements = unsafe { &**exported.array.array.children };
+        assert_eq!(
+            private_data_buffer_i32_values(elements, 1)?,
+            [0, 1, 2, 3, 4]
+        );
 
         unsafe { release_exported_array(&raw mut exported.array.array) };
         Ok(())
@@ -3137,6 +3165,7 @@ mod tests {
             PrimitiveArray::from_iter(0i32..5).into_array(),
             offsets,
             Validity::NonNullable,
+            ctx.execution_ctx(),
         )?
         .into_array();
         let mut exported = array.export_device_array_with_schema(&mut ctx).await?;
@@ -3146,6 +3175,13 @@ mod tests {
         assert_eq!(
             private_data_buffer_i32_values(&exported.array.array, 1)?,
             [0, 2, 2, 5]
+        );
+
+        assert_eq!(exported.array.array.n_children, 1);
+        let elements = unsafe { &**exported.array.array.children };
+        assert_eq!(
+            private_data_buffer_i32_values(elements, 1)?,
+            [0, 1, 2, 3, 4]
         );
 
         unsafe { release_exported_array(&raw mut exported.array.array) };
@@ -3168,8 +3204,14 @@ mod tests {
         let elements = primitive_i32_on_device([10, 11, 12, 13, 14], &mut ctx).await?;
         let offsets = integer_array_on_device(offsets_ptype, &[3, 0, 2], &mut ctx).await?;
         let sizes = integer_array_on_device(sizes_ptype, &[2, 2, 1], &mut ctx).await?;
-        let array =
-            ListViewArray::new(elements, offsets, sizes, Validity::NonNullable).into_array();
+        let array = ListViewArray::new(
+            elements,
+            offsets,
+            sizes,
+            Validity::NonNullable,
+            ctx.execution_ctx(),
+        )
+        .into_array();
         let mut exported = array.export_device_array_with_schema(&mut ctx).await?;
 
         assert_eq!(exported.array.array.length, 3);
@@ -3199,8 +3241,14 @@ mod tests {
         let elements = DictArray::try_new(codes, values)?.into_array();
         let offsets = primitive_i32_on_device([3, 0, 2], &mut ctx).await?;
         let sizes = primitive_i32_on_device([2, 2, 1], &mut ctx).await?;
-        let array =
-            ListViewArray::new(elements, offsets, sizes, Validity::NonNullable).into_array();
+        let array = ListViewArray::new(
+            elements,
+            offsets,
+            sizes,
+            Validity::NonNullable,
+            ctx.execution_ctx(),
+        )
+        .into_array();
         let mut exported = array.export_device_array_with_schema(&mut ctx).await?;
 
         let field = Field::try_from(&exported.schema)?;
@@ -3247,8 +3295,14 @@ mod tests {
         let elements = DictArray::try_new(codes, values)?.into_array();
         let offsets = primitive_i32_on_device([3, 0, 2], &mut ctx).await?;
         let sizes = primitive_i32_on_device([2, 2, 1], &mut ctx).await?;
-        let array =
-            ListViewArray::new(elements, offsets, sizes, Validity::NonNullable).into_array();
+        let array = ListViewArray::new(
+            elements,
+            offsets,
+            sizes,
+            Validity::NonNullable,
+            ctx.execution_ctx(),
+        )
+        .into_array();
         let mut exported = array.export_device_array_with_schema(&mut ctx).await?;
 
         let children = unsafe { std::slice::from_raw_parts(exported.array.array.children, 1) };
@@ -3276,7 +3330,7 @@ mod tests {
             .vortex_expect("failed to create execution context");
 
         let codes = PrimitiveArray::from_option_iter([Some(0u8), None, Some(2), Some(0), Some(1)]);
-        let codes_handle = ctx.ensure_on_device(codes.buffer_handle().clone()).await?;
+        let codes_handle = ctx.ensure_on_device(codes.buffer_handle().clone())?;
         let codes = PrimitiveArray::from_buffer_handle(codes_handle, PType::U8, codes.validity()?)
             .into_array();
         let values =
@@ -3284,8 +3338,14 @@ mod tests {
         let elements = DictArray::try_new(codes, values)?.into_array();
         let offsets = primitive_i32_on_device([3, 0, 2], &mut ctx).await?;
         let sizes = primitive_i32_on_device([2, 2, 1], &mut ctx).await?;
-        let array =
-            ListViewArray::new(elements, offsets, sizes, Validity::NonNullable).into_array();
+        let array = ListViewArray::new(
+            elements,
+            offsets,
+            sizes,
+            Validity::NonNullable,
+            ctx.execution_ctx(),
+        )
+        .into_array();
         let err = match array.export_device_array(&mut ctx).await {
             Ok(mut exported) => {
                 unsafe { release_exported_array(&raw mut exported.array) };
@@ -3351,8 +3411,14 @@ mod tests {
         .into_array();
         let offsets = primitive_i32_on_device([0, 1], &mut ctx).await?;
         let sizes = primitive_i32_on_device([3, 2], &mut ctx).await?;
-        let array =
-            ListViewArray::new(elements, offsets, sizes, Validity::NonNullable).into_array();
+        let array = ListViewArray::new(
+            elements,
+            offsets,
+            sizes,
+            Validity::NonNullable,
+            ctx.execution_ctx(),
+        )
+        .into_array();
         let err = match array.export_device_array(&mut ctx).await {
             Ok(mut exported) => {
                 unsafe { release_exported_array(&raw mut exported.array) };
@@ -3382,8 +3448,14 @@ mod tests {
         .await?;
         let offsets = primitive_i32_on_device([3, 0, 2], &mut ctx).await?;
         let sizes = primitive_i32_on_device([2, 2, 1], &mut ctx).await?;
-        let array =
-            ListViewArray::new(elements, offsets, sizes, Validity::NonNullable).into_array();
+        let array = ListViewArray::new(
+            elements,
+            offsets,
+            sizes,
+            Validity::NonNullable,
+            ctx.execution_ctx(),
+        )
+        .into_array();
         let err = match array.export_device_array(&mut ctx).await {
             Ok(mut exported) => {
                 unsafe { release_exported_array(&raw mut exported.array) };
@@ -3440,6 +3512,11 @@ mod tests {
         assert_eq!(elements.n_buffers, 2);
         assert_eq!(exported.array.device_type, ARROW_DEVICE_CUDA);
 
+        assert_eq!(
+            private_data_buffer_i32_values(elements, 1)?,
+            (0..6).collect::<Vec<_>>()
+        );
+
         unsafe { release_exported_array(&raw mut exported.array.array) };
         Ok(())
     }
@@ -3479,6 +3556,11 @@ mod tests {
         assert_eq!(device_array.array.length, 5);
         assert_eq!(device_array.array.offset, 0);
         assert_eq!(device_array.array.n_buffers, 2);
+        assert_eq!(
+            Buffer::<u32>::from_byte_buffer(private_data_buffer_bytes(&device_array.array, 1)?)
+                .as_slice(),
+            &[3, 4, 5, 6, 7]
+        );
         unsafe { release_exported_array(&raw mut device_array.array) };
 
         let bools = BoolArray::from_iter([true, false, true, true, false, false, true, false])
@@ -3487,6 +3569,10 @@ mod tests {
         let mut device_array = bools.export_device_array(&mut ctx).await?;
         assert_eq!(device_array.array.length, 5);
         assert_eq!(device_array.array.offset, 1);
+        assert_eq!(
+            BitBuffer::new(private_data_buffer_bytes(&device_array.array, 1)?, 6).slice(1..6),
+            BitBuffer::from_iter([false, true, true, false, false])
+        );
         assert_eq!(device_array.array.n_buffers, 2);
         unsafe { release_exported_array(&raw mut device_array.array) };
 
@@ -3554,10 +3640,15 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::multi_block(10_001, false)]
+    #[case::capped_grid(8 * 256 * 4096 + 1, true)]
     #[crate::test]
-    async fn test_count_arrow_validity_nulls_capped_grid() -> VortexResult<()> {
+    async fn test_count_arrow_validity_nulls_capped_grid(
+        #[case] len: usize,
+        #[case] capped: bool,
+    ) -> VortexResult<()> {
         let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
-        let len = 10_001usize;
         let arrow_offset = 13;
         let bitmap_bits = arrow_offset + len;
         // Dirty prefix and tail bits must not count as valid rows.
@@ -3570,7 +3661,10 @@ mod tests {
                 )),
         );
         let input = upload_unpadded(source.inner(), &ctx)?;
-        assert!(input.len() > (BITMAP_THREADS_PER_BLOCK * MAX_BITMAP_BLOCKS) as usize);
+        assert_eq!(
+            input.len() > (BITMAP_THREADS_PER_BLOCK * MAX_BITMAP_BLOCKS) as usize,
+            capped
+        );
 
         let null_count = count_arrow_validity_nulls(&input, len, arrow_offset, &mut ctx)?;
         let expected_nulls = (0..len).filter(|idx| idx % 3 == 0).count();
@@ -3592,8 +3686,9 @@ mod tests {
     #[case::full_padding_block(7, 3, 509, 7)]
     #[case::above_padding_block(7, 3, 517, 1)]
     #[case::multi_block(13, 5, 20_001, 0)]
-    // The test cap of two blocks forces multiple grid-stride iterations.
-    #[case::capped_grid(13, 5, 100_001, 7)]
+    #[case::large_multi_block(13, 5, 100_001, 7)]
+    // One more word than the production grid can cover in its first iteration.
+    #[case::capped_grid(13, 5, 64 * 256 * 4096 + 1, 7)]
     #[crate::test]
     async fn test_repack_arrow_bitmap_offsets(
         #[case] input_offset: usize,
@@ -3618,7 +3713,7 @@ mod tests {
         let input_buffer =
             upload_unpadded(input_bytes, &ctx)?.slice(byte_offset..input_bytes.len());
         assert_eq!(
-            input_buffer.cuda_device_ptr()? % 8,
+            cuda_address(&input_buffer)? % 8,
             u64::try_from(byte_offset % 8)?
         );
         let output_bits = len + arrow_offset;
@@ -3654,7 +3749,7 @@ mod tests {
             device_bool(values.slice(3..len + 3), validity, &ctx)?.into_array()
         } else {
             let values = Buffer::from_iter(0..i32::try_from(len)?);
-            let values = ctx.stream().copy_to_device_sync(values.as_ref())?;
+            let values = ctx.stream().copy_to_device(values.as_ref())?;
             PrimitiveArray::from_buffer_handle(values, PType::I32, validity).into_array()
         };
         let mut exported = array
@@ -3700,9 +3795,7 @@ mod tests {
         #[case] len: usize,
     ) -> VortexResult<()> {
         let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
-        let input = ctx
-            .ensure_on_device(BufferHandle::new_host(ByteBuffer::from(vec![0xff])))
-            .await?;
+        let input = ctx.ensure_on_device(BufferHandle::new_host(ByteBuffer::from(vec![0xff])))?;
         assert!(repack_arrow_bitmap(&input, input_offset, len, 0, &mut ctx).is_err());
         Ok(())
     }
@@ -3748,8 +3841,8 @@ mod tests {
         let source = BitBuffer::from_iter(
             std::iter::repeat_n(true, byte_offset * 8).chain(logical_bits.clone()),
         );
-        let input = ctx.stream().copy_to_device_sync(source.inner().as_ref())?;
-        let input_ptr = input.cuda_device_ptr()? + byte_offset as u64;
+        let input = ctx.stream().copy_to_device(source.inner().as_ref())?;
+        let input_ptr = cuda_address(&input)? + byte_offset as u64;
         // Slicing to the end preserves the zeroed tail, measured from the allocation base.
         let input = input.slice(byte_offset..input.len());
         let validity =
@@ -3762,7 +3855,7 @@ mod tests {
             i64::try_from(logical_bits.clone().filter(|bit| !bit).count())?
         );
         let buffer = buffer.vortex_expect("nullable validity should export a null buffer");
-        assert_eq!(buffer.cuda_device_ptr()?, input_ptr);
+        assert_eq!(cuda_address(&buffer)?, input_ptr);
         let bytes = assert_bitmap_padding(&buffer, len.div_ceil(8), false)?;
         assert_eq!(
             BitBuffer::new(bytes, len),
@@ -3780,10 +3873,8 @@ mod tests {
         let len = 3;
         let source = BitBuffer::from_iter((0..80).map(|idx| idx % 3 != 1));
         let (input_offset, _, input_buffer) = source.into_inner();
-        let input_buffer = ctx
-            .ensure_on_device(BufferHandle::new_host(input_buffer))
-            .await?;
-        let input_ptr = input_buffer.cuda_device_ptr()?;
+        let input_buffer = ctx.ensure_on_device(BufferHandle::new_host(input_buffer))?;
+        let input_ptr = cuda_address(&input_buffer)?;
         let validity = BoolArray::new_handle(
             input_buffer.clone(),
             input_offset,
@@ -3799,7 +3890,7 @@ mod tests {
 
         assert_eq!(null_count, 1);
         let buffer = buffer.vortex_expect("nullable validity should export a null buffer");
-        assert_ne!(buffer.cuda_device_ptr()?, input_ptr);
+        assert_ne!(cuda_address(&buffer)?, input_ptr);
         let output_bytes = (len + input_offset).div_ceil(8);
         let bytes = assert_bitmap_padding(&buffer, output_bytes, true)?;
         assert_eq!(
@@ -3860,15 +3951,20 @@ mod tests {
             PrimitiveArray::from_option_iter([Some(1i32), None, Some(3)]).into_array(),
             2,
             1,
+            &[true, false, true],
             &mut ctx,
         )
         .await?;
+        let values = private_data_buffer_i32_values(&primitive.array, 1)?;
+        assert_eq!([values[0], values[2]], [1, 3]);
+
         unsafe { release_exported_array(&raw mut primitive.array) };
 
         let mut all_null_primitive = assert_nullable_export(
             PrimitiveArray::from_option_iter([None::<i32>, None]).into_array(),
             2,
             2,
+            &[false, false],
             &mut ctx,
         )
         .await?;
@@ -3889,10 +3985,14 @@ mod tests {
                 .slice(1..4)?,
             2,
             1,
+            &[false, true, true],
             &mut ctx,
         )
         .await?;
         assert_eq!(bools.array.offset, 1);
+        let bits = BitBuffer::new(private_data_buffer_bytes(&bools.array, 1)?, 4);
+        assert_eq!(bits.slice(2..4), BitBuffer::from_iter([false, true]));
+
         unsafe { release_exported_array(&raw mut bools.array) };
 
         Ok(())
@@ -3908,6 +4008,7 @@ mod tests {
             BoolArray::from_iter([None; 10]).into_array().slice(7..9)?,
             2,
             2,
+            &[false, false],
             &mut ctx,
         )
         .await?;
@@ -3932,12 +4033,13 @@ mod tests {
 
         let mut decimal = assert_nullable_export(
             DecimalArray::from_option_iter(
-                [Some(100i32), None, Some(300)],
-                DecimalDType::new(10, 2),
+                [Some(100i16), None, Some(300)],
+                DecimalDType::new(4, 2),
             )
             .into_array(),
             2,
             1,
+            &[true, false, true],
             &mut ctx,
         )
         .await?;
@@ -3946,8 +4048,9 @@ mod tests {
         let value_buffer = private_data.buffers[1]
             .as_ref()
             .vortex_expect("value buffer should be present");
-        assert_eq!(value_buffer.len(), 3 * size_of::<i64>());
-        assert_exported_decimal_values(value_buffer, &[100i64, 0, 300]);
+        assert_eq!(value_buffer.len(), 3 * size_of::<i32>());
+        let values = Buffer::<i32>::from_byte_buffer(private_data_buffer_bytes(&decimal.array, 1)?);
+        assert_eq!([values[0], values[2]], [100, 300]);
 
         unsafe { release_exported_array(&raw mut decimal.array) };
 
@@ -3968,9 +4071,13 @@ mod tests {
             .into_array(),
             2,
             1,
+            &[true, false, true],
             &mut ctx,
         )
         .await?;
+        let values = private_data_buffer_i32_values(&temporal.array, 1)?;
+        assert_eq!([values[0], values[2]], [100, 300]);
+
         unsafe { release_exported_array(&raw mut temporal.array) };
 
         Ok(())
@@ -3991,9 +4098,19 @@ mod tests {
             .into_array(),
             3,
             1,
+            &[true, false, true],
             &mut ctx,
         )
         .await?;
+        assert_varbin_contents(
+            &varbinview.array,
+            &[
+                Some(b"one"),
+                None,
+                Some(b"this is a longer string for out-of-line storage"),
+            ],
+        )?;
+
         unsafe { release_exported_array(&raw mut varbinview.array) };
 
         Ok(())
@@ -4015,6 +4132,7 @@ mod tests {
             .into_array(),
             1,
             1,
+            &[true, false, true],
             &mut ctx,
         )
         .await?;
@@ -4046,6 +4164,7 @@ mod tests {
             .into_array(),
             1,
             1,
+            &[true, false, true],
             &mut ctx,
         )
         .await?;
@@ -4109,6 +4228,12 @@ mod tests {
     // Check parent release recursively releases children and is safe to repeat.
     #[crate::test]
     async fn test_release_is_idempotent_and_releases_children() -> VortexResult<()> {
+        static CHILD_RELEASES: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn count_child_release(array: *mut ArrowArray) {
+            CHILD_RELEASES.fetch_add(1, Ordering::SeqCst);
+            unsafe { super::release_array(array) };
+        }
+        CHILD_RELEASES.store(0, Ordering::SeqCst);
         let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
 
@@ -4145,11 +4270,16 @@ mod tests {
                 .all(|child| unsafe { (**child).release.is_some() })
         );
 
+        for child in children.iter().chain(nested_children) {
+            unsafe { (**child).release = Some(count_child_release) };
+        }
         unsafe { release_exported_array(&raw mut device_array.array) };
+        assert_eq!(CHILD_RELEASES.load(Ordering::SeqCst), 4);
         assert!(device_array.array.release.is_none());
         assert!(device_array.array.private_data.is_null());
 
         unsafe { release_exported_array(&raw mut device_array.array) };
+        assert_eq!(CHILD_RELEASES.load(Ordering::SeqCst), 4);
         assert!(device_array.array.release.is_none());
 
         Ok(())
@@ -4179,6 +4309,29 @@ mod tests {
         assert_eq!(device_array.array.n_children, 2);
         assert!(device_array.array.release.is_some());
         assert_eq!(device_array.device_type, ARROW_DEVICE_CUDA);
+
+        let children = unsafe {
+            std::slice::from_raw_parts(
+                device_array.array.children,
+                usize::try_from(device_array.array.n_children)?,
+            )
+        };
+        assert_eq!(
+            Buffer::<u32>::from_byte_buffer(private_data_buffer_bytes(
+                unsafe { &*children[0] },
+                1
+            )?)
+            .as_slice(),
+            &[0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            Buffer::<i64>::from_byte_buffer(private_data_buffer_bytes(
+                unsafe { &*children[1] },
+                1
+            )?)
+            .as_slice(),
+            &[0, 1, 2, 3, 4]
+        );
 
         unsafe { release_exported_array(&raw mut device_array.array) };
         Ok(())
@@ -4216,6 +4369,39 @@ mod tests {
         assert_eq!(exported.array.array.n_buffers, 1);
         assert_eq!(exported.array.array.n_children, 3);
         assert_eq!(exported.array.device_type, ARROW_DEVICE_CUDA);
+
+        let children = unsafe {
+            std::slice::from_raw_parts(
+                exported.array.array.children,
+                usize::try_from(exported.array.array.n_children)?,
+            )
+        };
+        assert_eq!(
+            Buffer::<u32>::from_byte_buffer(private_data_buffer_bytes(
+                unsafe { &*children[0] },
+                1
+            )?)
+            .as_slice(),
+            &[0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            Buffer::<i64>::from_byte_buffer(private_data_buffer_bytes(
+                unsafe { &*children[1] },
+                1
+            )?)
+            .as_slice(),
+            &[0, 1, 2, 3, 4]
+        );
+        assert_varbin_contents(
+            unsafe { &*children[2] },
+            &[
+                Some(b"one"),
+                Some(b"two"),
+                Some(b"three"),
+                Some(b"four"),
+                Some(b"five"),
+            ],
+        )?;
 
         unsafe { release_exported_array(&raw mut exported.array.array) };
         Ok(())
@@ -4310,6 +4496,11 @@ mod tests {
             .as_ref()
             .vortex_expect("value buffer should be present");
         assert_eq!(value_buffer.len(), 3 * size_of::<i32>());
+
+        assert_eq!(
+            private_data_buffer_i32_values(decimal_child, 1)?,
+            [100, -200, 300]
+        );
 
         unsafe { release_exported_array(&raw mut exported.array.array) };
         Ok(())

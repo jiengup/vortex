@@ -6,10 +6,10 @@ use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
-use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::scalar_fn::fns::between::BetweenKernel;
-use vortex_array::scalar_fn::fns::between::BetweenOptions;
 use vortex_error::VortexResult;
+use vortex_functions::between::BetweenKernel;
+use vortex_functions::between::BetweenOptions;
+use vortex_functions::builtins::ArrayFunctions;
 
 use crate::Sparse;
 use crate::SparseExt as _;
@@ -70,18 +70,18 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::assert_arrays_eq;
-    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::scalar::Scalar;
-    use vortex_array::scalar_fn::fns::between::BetweenOptions;
-    use vortex_array::scalar_fn::fns::between::StrictComparison;
     use vortex_buffer::buffer;
+    use vortex_functions::between::BetweenOptions;
+    use vortex_functions::between::StrictComparison;
+    use vortex_functions::builtins::ArrayFunctions;
     use vortex_session::VortexSession;
 
     use crate::Sparse;
     use crate::initialize;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        let session = vortex_array::array_session();
+        let session = VortexSession::empty();
         initialize(&session);
         session
     });
@@ -96,11 +96,13 @@ mod tests {
         #[case] lower_strict: StrictComparison,
         #[case] upper_strict: StrictComparison,
     ) {
+        let mut ctx = SESSION.create_execution_ctx();
         let array = Sparse::try_new(
             buffer![1u64, 3, 5].into_array(),
             buffer![10i32, 20, 30].into_array(),
             8,
             Scalar::from(1i32),
+            &mut ctx,
         )
         .unwrap()
         .into_array();
@@ -113,23 +115,15 @@ mod tests {
         let lower = ConstantArray::new(Scalar::from(lo), len).into_array();
         let upper = ConstantArray::new(Scalar::from(hi), len).into_array();
 
-        let mut ctx = SESSION.create_execution_ctx();
-
         // Kernel path: between pushes through the Sparse encoding.
         let kernel = array
             .clone()
             .between(lower.clone(), upper.clone(), options.clone())
-            .unwrap()
-            .execute::<Canonical>(&mut ctx)
             .unwrap();
 
         // Baseline: canonicalize the input first so between runs on a PrimitiveArray.
         let canonical_input = array.execute::<Canonical>(&mut ctx).unwrap().into_array();
-        let baseline = canonical_input
-            .between(lower, upper, options)
-            .unwrap()
-            .execute::<Canonical>(&mut ctx)
-            .unwrap();
+        let baseline = canonical_input.between(lower, upper, options).unwrap();
 
         assert_arrays_eq!(kernel, baseline, &mut ctx);
     }

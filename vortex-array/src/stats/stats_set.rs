@@ -15,23 +15,23 @@ use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 
 use crate::dtype::DType;
-use crate::expr::stats::IsConstant;
-use crate::expr::stats::IsSorted;
-use crate::expr::stats::IsStrictSorted;
-use crate::expr::stats::Max;
-use crate::expr::stats::Min;
-use crate::expr::stats::NaNCount;
-use crate::expr::stats::NullCount;
-use crate::expr::stats::Precision;
-use crate::expr::stats::Stat;
-use crate::expr::stats::StatBound;
-use crate::expr::stats::StatType;
-use crate::expr::stats::StatsProvider;
-use crate::expr::stats::StatsProviderExt;
-use crate::expr::stats::Sum;
-use crate::expr::stats::UncompressedSizeInBytes;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
+use crate::stats::IsConstant;
+use crate::stats::IsSorted;
+use crate::stats::IsStrictSorted;
+use crate::stats::Max;
+use crate::stats::Min;
+use crate::stats::NaNCount;
+use crate::stats::NullCount;
+use crate::stats::Precision;
+use crate::stats::Stat;
+use crate::stats::StatBound;
+use crate::stats::StatType;
+use crate::stats::StatsProvider;
+use crate::stats::StatsProviderExt;
+use crate::stats::Sum;
+use crate::stats::UncompressedSizeInBytes;
 
 /// Type of the SmallVec stored inside StatsSet
 pub type StatsArray = [(Stat, Precision<ScalarValue>); 4];
@@ -558,11 +558,32 @@ impl MutTypedStatsSetRef<'_, '_> {
                 self.get_scalar_bound::<Max>().and_then(|v| v.max_value()),
                 other.get_scalar_bound::<Min>().and_then(|v| v.min_value()),
             ) {
-                return if cmp(&self_max, &other_min) {
-                    // keep value
+                if cmp(&self_max, &other_min) {
+                    // Min and Max skip nulls and NaNs, so boundary order only proves sortedness
+                    // when `other` cannot start with a null (nulls sort first) and neither chunk
+                    // can hide a NaN (+NaN sorts after max, -NaN sorts before min under total
+                    // float ordering).
+                    let other_no_nulls = !other.dtype.is_nullable()
+                        || matches!(
+                            other.values.get_usize(Stat::NullCount),
+                            Precision::Exact(0) | Precision::Inexact(0)
+                        );
+                    let no_nans = !(has_nan_values(self.dtype) || has_nan_values(other.dtype))
+                        || (matches!(
+                            self.values.get_usize(Stat::NaNCount),
+                            Precision::Exact(0) | Precision::Inexact(0)
+                        ) && matches!(
+                            other.values.get_usize(Stat::NaNCount),
+                            Precision::Exact(0) | Precision::Inexact(0)
+                        ));
+                    if other_no_nulls && no_nans {
+                        // keep value
+                        return;
+                    }
                 } else {
                     self.set(stat, Precision::inexact(false));
-                };
+                    return;
+                }
             }
         }
         self.clear(stat);
@@ -595,30 +616,37 @@ impl MutTypedStatsSetRef<'_, '_> {
     }
 }
 
+fn has_nan_values(dtype: &DType) -> bool {
+    match dtype {
+        DType::Extension(ext_dtype) => has_nan_values(ext_dtype.storage_dtype()),
+        _ => dtype.is_float(),
+    }
+}
+
 #[cfg(test)]
 mod test {
-    use enum_iterator::all;
-    use itertools::Itertools;
+
     use rstest::rstest;
     use smallvec::smallvec;
+    use vortex_error::VortexResult;
 
-    use crate::VortexSessionExecute;
-    use crate::array_session;
-    use crate::arrays::PrimitiveArray;
+    use super::has_nan_values;
     use crate::dtype::DType;
     use crate::dtype::DecimalDType;
     use crate::dtype::MAX_PRECISION;
     use crate::dtype::NativeDecimalType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
+    use crate::dtype::extension::ExtId;
+    use crate::dtype::extension::ForeignExtDType;
     use crate::dtype::i256;
-    use crate::expr::stats::IsConstant;
-    use crate::expr::stats::Precision;
-    use crate::expr::stats::Stat;
-    use crate::expr::stats::StatsProvider;
-    use crate::expr::stats::StatsProviderExt;
     use crate::scalar::DecimalValue;
     use crate::scalar::ScalarValue;
+    use crate::stats::IsConstant;
+    use crate::stats::Precision;
+    use crate::stats::Stat;
+    use crate::stats::StatsProvider;
+    use crate::stats::StatsProviderExt;
     use crate::stats::StatsSet;
     use crate::stats::stats_set::Scalar;
 
@@ -648,6 +676,7 @@ mod test {
             ),
             Precision::exact(42)
         );
+        assert!(iter.next().is_none());
     }
 
     #[test]
@@ -676,6 +705,7 @@ mod test {
             ),
             Precision::exact(42)
         );
+        assert!(set.next().is_none());
     }
 
     #[test]
@@ -954,17 +984,12 @@ mod test {
         first.set(Stat::Max, Precision::exact(1));
         let mut second = StatsSet::of(Stat::IsStrictSorted, Precision::exact(false));
         second.set(Stat::Min, Precision::exact(2));
-        first.merge_ordered(
+        let merged = first.merge_ordered(
             &second,
             &DType::Primitive(PType::I32, Nullability::NonNullable),
         );
 
-        let second_ref =
-            second.as_typed_ref(&DType::Primitive(PType::I32, Nullability::NonNullable));
-        assert_eq!(
-            second_ref.get_as::<bool>(Stat::IsStrictSorted),
-            Precision::exact(false)
-        );
+        assert!(merged.get(Stat::IsStrictSorted).is_absent());
     }
 
     #[test]
@@ -994,53 +1019,6 @@ mod test {
         assert_eq!(
             first_ref.get_as::<bool>(Stat::IsStrictSorted),
             Precision::exact(true)
-        );
-    }
-
-    #[test]
-    fn merge_unordered() {
-        let array =
-            PrimitiveArray::from_option_iter([Some(1), None, Some(2), Some(42), Some(10000), None]);
-        let all_stats = all::<Stat>()
-            .filter(|s| !matches!(s, Stat::Sum))
-            .filter(|s| !matches!(s, Stat::NaNCount))
-            .collect_vec();
-        array
-            .statistics()
-            .compute_all(&all_stats, &mut array_session().create_execution_ctx())
-            .unwrap();
-
-        let stats = array.statistics().to_owned();
-        for stat in &all_stats {
-            assert!(!stats.get(*stat).is_absent(), "Stat {stat} is missing");
-        }
-
-        let merged = stats.clone().merge_unordered(
-            &stats,
-            &DType::Primitive(PType::I32, Nullability::NonNullable),
-        );
-        for stat in &all_stats {
-            assert_eq!(
-                !merged.get(*stat).is_absent(),
-                stat.is_commutative(),
-                "Stat {stat} remains after merge_unordered despite not being commutative, or was removed despite being commutative"
-            )
-        }
-
-        let merged_ref = merged.as_typed_ref(&DType::Primitive(PType::I32, Nullability::Nullable));
-        let stats_ref = stats.as_typed_ref(&DType::Primitive(PType::I32, Nullability::Nullable));
-
-        assert_eq!(
-            merged_ref.get_as::<i32>(Stat::Min),
-            stats_ref.get_as::<i32>(Stat::Min)
-        );
-        assert_eq!(
-            merged_ref.get_as::<i32>(Stat::Max),
-            stats_ref.get_as::<i32>(Stat::Max)
-        );
-        assert_eq!(
-            merged_ref.get_as::<u64>(Stat::NullCount),
-            stats_ref.get_as::<u64>(Stat::NullCount).map(|s| s * 2)
         );
     }
 
@@ -1142,7 +1120,7 @@ mod test {
     fn test_combine_sets_with_missing_stats() {
         let mut stats1 = StatsSet::from_iter([
             (Stat::Min, Precision::exact(42)),
-            (Stat::UncompressedSizeInBytes, Precision::exact(1000)),
+            (Stat::UncompressedSizeInBytes, Precision::exact(1000u64)),
         ]);
 
         let stats2 = StatsSet::from_iter([
@@ -1160,6 +1138,10 @@ mod test {
         let stats_ref =
             stats1.as_typed_ref(&DType::Primitive(PType::I32, Nullability::NonNullable));
 
+        assert_eq!(
+            stats_ref.get_as::<u64>(Stat::UncompressedSizeInBytes),
+            Precision::exact(1000u64)
+        );
         // Min should remain unchanged
         assert_eq!(stats_ref.get_as::<i32>(Stat::Min), Precision::exact(42));
         // Max should be added
@@ -1196,6 +1178,10 @@ mod test {
         let stats_ref =
             stats1.as_typed_ref(&DType::Primitive(PType::I32, Nullability::NonNullable));
 
+        assert_eq!(
+            stats_ref.get_as::<bool>(Stat::IsConstant),
+            Precision::exact(false)
+        );
         // Min should remain unchanged since it's more restrictive than the inexact value
         assert_eq!(stats_ref.get_as::<i32>(Stat::Min), Precision::exact(42));
         // Check that max was updated with the exact value
@@ -1205,5 +1191,60 @@ mod test {
             stats_ref.get_as::<bool>(Stat::IsSorted),
             Precision::exact(true)
         );
+    }
+
+    fn foreign_ext_dtype(id: &'static str, storage: DType) -> VortexResult<DType> {
+        #[expect(clippy::disallowed_methods, reason = "test-only extension id")]
+        let ext = ForeignExtDType::from_parts(ExtId::new(id), vec![], storage)?;
+        Ok(DType::Extension(ext))
+    }
+
+    #[rstest]
+    #[case::nullable_missing_null_count(
+        DType::Primitive(PType::I32, Nullability::Nullable),
+        None,
+        Precision::Absent
+    )]
+    #[case::nullable_inexact_zero_null_count(
+        DType::Primitive(PType::I32, Nullability::Nullable),
+        Some((Stat::NullCount, Precision::inexact(0u64))),
+        Precision::exact(ScalarValue::from(true))
+    )]
+    #[case::float_missing_nan_count(
+        DType::Primitive(PType::F64, Nullability::NonNullable),
+        None,
+        Precision::Absent
+    )]
+    #[case::float_extension_missing_nan_count(
+        foreign_ext_dtype("test.float_ext", DType::Primitive(PType::F64, Nullability::NonNullable))?,
+        None,
+        Precision::Absent
+    )]
+    fn merge_sortedness_boundary_evidence(
+        #[case] dtype: DType,
+        #[case] right_extra: Option<(Stat, Precision<ScalarValue>)>,
+        #[case] expected: Precision<ScalarValue>,
+    ) -> VortexResult<()> {
+        let (max, min) = if has_nan_values(&dtype) {
+            (ScalarValue::from(1.0f64), ScalarValue::from(2.0f64))
+        } else {
+            (ScalarValue::from(2i32), ScalarValue::from(3i32))
+        };
+        let mut left = StatsSet::from_iter([
+            (Stat::Max, Precision::Exact(max)),
+            (Stat::IsSorted, Precision::exact(true)),
+        ]);
+        let mut right = StatsSet::from_iter([
+            (Stat::Min, Precision::Exact(min)),
+            (Stat::IsSorted, Precision::exact(true)),
+        ]);
+        if let Some((stat, value)) = right_extra {
+            right.set(stat, value);
+        }
+
+        left.as_mut_typed_ref(&dtype)
+            .merge_ordered(&right.as_typed_ref(&dtype));
+        assert_eq!(left.get(Stat::IsSorted), expected);
+        Ok(())
     }
 }

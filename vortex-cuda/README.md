@@ -2,6 +2,23 @@
 
 `vortex-cuda` provides CUDA execution and Arrow C Device export support for Vortex arrays.
 
+## Environment
+
+The Pixi environment provides locked CUDA/cuDF and C++ build/test dependencies
+for Linux x86-64 and AArch64. Requires Pixi 0.84.2 and a driver supporting CUDA 13.0.
+See the [Pixi installation instructions](https://pixi.sh/latest/installation/#installer-script-options),
+using `PIXI_VERSION=v0.84.2` with the installer.
+
+From the repository root:
+
+```sh
+pixi shell --locked --manifest-path vortex-cuda/pixi.toml
+```
+
+Run CMake/CTest commands inside that shell. GPU AMI provisioning uses the same manifest and
+lockfile. After changing dependencies, run `pixi lock --manifest-path vortex-cuda/pixi.toml`
+with Pixi 0.84.2.
+
 ## Arrow Device export
 
 Key files:
@@ -9,6 +26,11 @@ Key files:
 - `vortex-cuda/src/arrow/mod.rs`: Arrow C Device ABI, export traits, and lifetime management.
 - `vortex-cuda/src/arrow/canonical.rs`: canonical-array export to `ArrowDeviceArray`.
 - `vortex-test/e2e-cuda/src/lib.rs`: cuDF interop harness.
+
+## CUDA file scans
+
+Local pooled file reads use fixed 8 MiB chunks with concurrency 32. These are physical
+file-read/H2D chunks, independent of logical row ranges or scan batch sizes.
 
 ## Building cuDF for Arrow Device interop
 

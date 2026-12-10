@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use fearless_simd::Level;
 use fearless_simd::Simd;
 use fearless_simd::prelude::*;
 use fearless_simd::u8x64;
@@ -9,21 +8,27 @@ use fearless_simd::u64x8;
 use fearless_simd_macros::simd;
 use vortex_error::VortexExpect;
 
+use crate::simd_level;
+
+/// Short ranges fit in the scalar word loop.
+const SIMD_MIN_BITS: usize = 256;
+
 #[inline]
 pub fn count_ones(bytes: &[u8], offset: usize, len: usize) -> usize {
     if bytes.is_empty() {
         return 0;
     }
 
-    let (head, middle, tail) = align_offset_len(bytes, offset, len);
-
-    let mut count = head.map_or(0, |v| v.count_ones() as usize);
-
-    if !middle.is_empty() {
-        count += count_ones_aligned(middle);
+    if len < SIMD_MIN_BITS {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::arch::is_x86_feature_detected!("popcnt") {
+            // SAFETY: POPCNT was detected above.
+            return unsafe { count_ones_popcnt(bytes, offset, len) };
+        }
+        return count_ones_scalar(bytes, offset, len);
     }
 
-    count + tail.map_or(0, |v| v.count_ones() as usize)
+    fearless_simd::dispatch!(simd_level(), simd => count_ones_simd(simd, bytes, offset, len))
 }
 
 #[inline]
@@ -75,19 +80,28 @@ fn mask_byte(byte: u8, bit_offset: usize, bit_len: usize) -> u8 {
     shifted & mask
 }
 
-#[inline]
-fn count_ones_aligned(bytes: &[u8]) -> usize {
-    // SIMD kernels only pay off from 32 bytes. Below that, call the scalar kernel
-    // directly: it stays inlinable and skips the dispatch, which would otherwise
-    // dominate the couple of word popcounts.
-    if bytes.len() < 32 {
-        return count_ones_aligned_scalar(bytes);
-    }
-
-    fearless_simd::dispatch!(Level::new(), simd => count_ones_aligned_simd(simd, bytes))
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "popcnt")]
+unsafe fn count_ones_popcnt(bytes: &[u8], offset: usize, len: usize) -> usize {
+    count_ones_scalar(bytes, offset, len)
 }
 
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn count_ones_scalar(bytes: &[u8], offset: usize, len: usize) -> usize {
+    let (head, middle, tail) = align_offset_len(bytes, offset, len);
+    count_byte(head) + count_ones_aligned_scalar(middle) + count_byte(tail)
+}
+
+// Always inlined so the calls in `count_ones_simd` compile with the SIMD level's `popcnt`.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn count_byte(byte: Option<u8>) -> usize {
+    byte.map_or(0, |v| v.count_ones() as usize)
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn count_ones_aligned_scalar(bytes: &[u8]) -> usize {
     let (words, tail) = bytes.as_chunks::<8>();
     let count = words
@@ -102,67 +116,89 @@ fn count_ones_aligned_scalar(bytes: &[u8]) -> usize {
             .sum::<usize>()
 }
 
-/// Lane-wise `u64` popcount over 64-byte vectors. The total is independent of lane byte order.
+/// Lane-wise `u64` popcount over 64-byte vectors, with the level's target features also
+/// applying to the scalar head, tail and remainder. The total is independent of lane byte order.
 #[simd]
-fn count_ones_aligned_simd<S: Simd>(simd: S, bytes: &[u8]) -> usize {
-    let (chunks, tail) = bytes.as_chunks::<64>();
+fn count_ones_simd<S: Simd>(simd: S, bytes: &[u8], offset: usize, len: usize) -> usize {
+    let (head, middle, tail) = align_offset_len(bytes, offset, len);
+    let (chunks, remainder) = middle.as_chunks::<64>();
     let mut accum = u64x8::splat(simd, 0);
     for chunk in chunks {
         let words: u64x8<S> = u8x64::from_slice(simd, chunk).bitcast();
         accum += words.count_ones();
     }
 
-    usize::try_from(accum.reduce_sum()).vortex_expect("true_count doesn't fit in usize")
-        + count_ones_aligned_scalar(tail)
+    count_byte(head)
+        + usize::try_from(accum.reduce_sum()).vortex_expect("true_count doesn't fit in usize")
+        + count_ones_aligned_scalar(remainder)
+        + count_byte(tail)
 }
 
 #[cfg(test)]
 mod tests {
+    use hegel::TestCase;
+    use hegel::generators as gs;
+    #[cfg(target_arch = "x86_64")]
     use rstest::rstest;
 
+    #[cfg(target_arch = "x86_64")]
+    use super::count_ones_scalar;
+    #[cfg(target_arch = "x86_64")]
+    use super::count_ones_simd;
     use crate::BitBuffer;
+    #[cfg(target_arch = "x86_64")]
+    use crate::simd_level;
 
-    #[cfg_attr(miri, ignore)]
-    #[rstest]
-    fn test_count_ones_matches_iteration_for_slices(
-        #[values(
-            0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-            23, 24, 25, 26, 27, 28, 29, 30
-        )]
-        offset: usize,
-        #[values(
-            0usize, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256, 257, 513
-        )]
-        slice_len: usize,
-    ) {
-        let len = 513;
-        let buf = BitBuffer::collect_bool(len + 31, |i| (i % 3 == 0) ^ (i % 11 == 0));
+    const MAX_LEN: usize = 4096;
 
-        if offset + slice_len > buf.len() {
-            return;
+    fn draw_bits(tc: &TestCase, len: usize) -> Vec<bool> {
+        match tc.draw(gs::integers::<u8>().max_value(2)) {
+            0 => vec![true; len],
+            1 => vec![false; len],
+            _ => tc.draw(gs::vecs(gs::booleans()).min_size(len).max_size(len)),
         }
-
-        let sliced = buf.slice(offset..offset + slice_len);
-        let expected = sliced.iter().filter(|bit| *bit).count();
-
-        assert_eq!(
-            sliced.true_count(),
-            expected,
-            "offset={offset} len={slice_len}"
-        );
     }
 
-    /// Lengths spanning many 64-byte SIMD chunks plus a scalar tail.
+    #[vortex_hegel::test]
+    #[cfg_attr(miri, ignore)]
+    fn true_count(tc: TestCase) {
+        let len = tc.draw(gs::integers::<usize>().max_value(MAX_LEN));
+        let bits = draw_bits(&tc, len);
+        let buf = BitBuffer::from(bits.clone());
+        let end = tc.draw(gs::integers::<usize>().max_value(len));
+        let start = tc.draw(gs::integers::<usize>().max_value(end));
+
+        let sliced = buf.slice(start..end);
+        let expected = bits[start..end].iter().filter(|&&b| b).count();
+
+        assert_eq!(sliced.true_count(), expected);
+    }
+
+    /// Every SIMD level the host supports must match the scalar count, not only the one
+    /// `simd_level` selects.
+    #[cfg(target_arch = "x86_64")]
     #[cfg_attr(miri, ignore)]
     #[rstest]
-    fn test_count_ones_matches_iteration_multi_chunk(
-        #[values(0usize, 5)] offset: usize,
-        #[values(1024usize, 4096, 4097, 65_537)] len: usize,
+    fn test_count_ones_x86_levels_match_scalar(
+        #[values(0usize, 3, 8)] offset: usize,
+        #[values(0usize, 7, 64, 255, 256, 511, 4097, 65_537)] len: usize,
     ) {
         let buf = BitBuffer::collect_bool(offset + len, |i| (i % 3 == 0) ^ (i % 7 == 0));
-        let sliced = buf.slice(offset..offset + len);
-        let expected = sliced.iter().filter(|bit| *bit).count();
+        let bytes = buf.inner().as_slice();
+        let expected = count_ones_scalar(bytes, offset, len);
+        let level = simd_level();
 
-        assert_eq!(sliced.true_count(), expected, "offset={offset} len={len}");
+        if let Some(sse2) = level.as_sse2() {
+            assert_eq!(count_ones_simd(sse2, bytes, offset, len), expected);
+        }
+        if let Some(sse4_2) = level.as_sse4_2() {
+            assert_eq!(count_ones_simd(sse4_2, bytes, offset, len), expected);
+        }
+        if let Some(avx2) = level.as_avx2() {
+            assert_eq!(count_ones_simd(avx2, bytes, offset, len), expected);
+        }
+        if let Some(avx512) = level.as_avx512() {
+            assert_eq!(count_ones_simd(avx512, bytes, offset, len), expected);
+        }
     }
 }

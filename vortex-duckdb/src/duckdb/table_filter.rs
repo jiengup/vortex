@@ -96,8 +96,12 @@ impl TableFilterRef {
                 };
 
                 TableFilterClass::ConjunctionOr(Conjunction {
-                    children: unsafe {
-                        std::slice::from_raw_parts(out.children, out.children_count)
+                    children: if out.children_count == 0 {
+                        &[]
+                    } else {
+                        // SAFETY: `children_count > 0`, so DuckDB populated `out.children` with a
+                        // valid pointer to `out.children_count` child handles owned by `self`.
+                        unsafe { std::slice::from_raw_parts(out.children, out.children_count) }
                     },
                 })
             }
@@ -111,8 +115,12 @@ impl TableFilterRef {
                 };
 
                 TableFilterClass::ConjunctionAnd(Conjunction {
-                    children: unsafe {
-                        std::slice::from_raw_parts(out.children, out.children_count)
+                    children: if out.children_count == 0 {
+                        &[]
+                    } else {
+                        // SAFETY: `children_count > 0`, so DuckDB populated `out.children` with a
+                        // valid pointer to `out.children_count` child handles owned by `self`.
+                        unsafe { std::slice::from_raw_parts(out.children, out.children_count) }
                     },
                 })
             }
@@ -161,7 +169,6 @@ impl TableFilterRef {
                     comparison_type: cpp::DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_INVALID,
                 };
                 unsafe { cpp::duckdb_vx_table_filter_get_dynamic(self.as_ptr(), &raw mut out) };
-
                 TableFilterClass::Dynamic(DynamicFilter {
                     data: unsafe { DynamicFilterData::own(out.data) },
                     operator: out.comparison_type,

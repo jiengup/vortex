@@ -14,21 +14,29 @@ use itertools::Itertools;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
-use vortex_array::expr::Expression;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_expr::BoundExpression;
+use vortex_expr::Expression;
 use vortex_layout::LayoutReader;
 use vortex_layout::scan::layout::LayoutReaderDataSource;
+use vortex_layout::scan::metrics::ScanUsage;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::SplitBy;
+use vortex_layout::scan::v2::ScanFile;
 use vortex_layout::segments::SegmentSource;
+use vortex_layout::segments::UsageSegmentSource;
 use vortex_scan::DataSourceRef;
+use vortex_scan::prepare::ScanCache;
+use vortex_scan::prepare::SegmentLocation;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::FileStatistics;
 use crate::footer::Footer;
-use crate::pruning::can_prune_file_stats;
+use crate::pruning::is_falsified_by_file_stats;
+use crate::source::FileDataSource;
 use crate::v2::FileStatsLayoutReader;
 
 /// Represents a Vortex file, providing access to its metadata and content.
@@ -48,6 +56,18 @@ pub struct VortexFile {
     metadata: Arc<HashMap<String, ByteBuffer>>,
     /// None id LayoutReader caching is turned off
     layout_reader_cache: Option<OnceLock<Arc<dyn LayoutReader>>>,
+    /// None if V2 scan caching is turned off
+    scan_cache: Option<FileScanCache>,
+    /// Resource usage that segment reads and scans of this handle add to.
+    usage: Option<Arc<ScanUsage>>,
+}
+
+/// What repeated V2 scans of a file share: its segment locations, read from the footer once, and
+/// the plan state derived from them.
+#[derive(Clone)]
+struct FileScanCache {
+    locations: Arc<[SegmentLocation]>,
+    plans: ScanCache,
 }
 
 fn layout_reader(
@@ -84,6 +104,8 @@ impl VortexFile {
             session,
             metadata: Arc::new(HashMap::new()),
             layout_reader_cache: None,
+            scan_cache: None,
+            usage: None,
         }
     }
 
@@ -92,17 +114,24 @@ impl VortexFile {
         self
     }
 
-    /// Enable layout reader caching.
+    /// Enable layout reader and V2 scan caching.
     ///
     /// Repeated calls to [`layout_reader`](Self::layout_reader), [`scan`](Self::scan), and
-    /// [`data_source`](Self::data_source) will share the same reader tree.
+    /// [`data_source`](Self::data_source) will share the same reader tree. Repeated V2 scans of
+    /// [`scan_file`](Self::scan_file) will share its segment locations and a [`ScanCache`].
     pub fn with_caching(self) -> Self {
+        let scan_cache = FileScanCache {
+            locations: self.footer.segment_locations(),
+            plans: ScanCache::default(),
+        };
         Self {
             footer: self.footer,
             segment_source: self.segment_source,
             session: self.session,
             metadata: self.metadata,
             layout_reader_cache: Some(OnceLock::new()),
+            scan_cache: Some(scan_cache),
+            usage: self.usage,
         }
     }
 
@@ -126,6 +155,11 @@ impl VortexFile {
     /// Statistics can be used for query optimization and data exploration.
     pub fn file_stats(&self) -> Option<&FileStatistics> {
         self.footer.statistics()
+    }
+
+    /// The user-defined metadata segments loaded for this file.
+    pub(crate) fn metadata(&self) -> &Arc<HashMap<String, ByteBuffer>> {
+        &self.metadata
     }
 
     /// Returns the user-defined metadata segments loaded for this file.
@@ -154,14 +188,31 @@ impl VortexFile {
 
     /// Replace the segment source used by this file.
     ///
-    /// Any cached layout reader is cleared so that subsequent scans construct readers over the
-    /// replacement source.
+    /// Any cached layout reader or V2 scan state is cleared so that subsequent scans read from
+    /// the replacement source. Usage from [`Self::with_usage`] is cleared too, because the
+    /// replacement source does not count reads.
     pub fn with_segment_source(mut self, segment_source: Arc<dyn SegmentSource>) -> Self {
         self.segment_source = segment_source;
+        self.usage = None;
         if self.layout_reader_cache.is_some() {
             self.layout_reader_cache = Some(OnceLock::new());
         }
+        if let Some(cache) = &mut self.scan_cache {
+            cache.plans = ScanCache::default();
+        }
         self
+    }
+
+    /// Returns a handle on this file whose segment reads and scans add to `usage`.
+    ///
+    /// The handle shares the footer and the inner segment source, so deriving it reads nothing.
+    /// It counts every segment read above the current segment source, so apply it after any
+    /// caching wrapper: reads that a cache serves then count too.
+    pub fn with_usage(self, usage: Arc<ScanUsage>) -> Self {
+        let source = UsageSegmentSource::new(self.segment_source(), Arc::clone(&usage));
+        let mut file = self.with_segment_source(Arc::new(source));
+        file.usage = Some(usage);
+        file
     }
 
     /// Returns a reference to the Vortex session used to open this file.
@@ -202,23 +253,42 @@ impl VortexFile {
     /// Create a [`DataSource`](vortex_scan::DataSource) from this file for scanning.
     ///
     /// Wraps the file's layout reader with [`FileStatsLayoutReader`] (when file-level
-    /// statistics are available) and [`LayoutReaderDataSource`].
+    /// statistics are available) and [`LayoutReaderDataSource`]. Stored footer aggregates are
+    /// available through the source statistics methods without reading payloads.
     pub fn data_source(&self) -> VortexResult<DataSourceRef> {
         let reader = self.layout_reader()?;
 
-        Ok(Arc::new(LayoutReaderDataSource::new(
-            reader,
-            self.session.clone(),
+        Ok(Arc::new(FileDataSource::new(
+            LayoutReaderDataSource::new(reader, self.session.clone()),
+            self.file_stats().cloned(),
         )))
     }
 
     /// Initiate a scan of the file, returning a builder for projection, filtering, selection, and
     /// execution options.
     pub fn scan(&self) -> VortexResult<ScanBuilder<ArrayRef>> {
-        Ok(ScanBuilder::new(
-            self.session.clone(),
-            self.layout_reader()?,
-        ))
+        Ok(
+            ScanBuilder::new(self.session.clone(), self.layout_reader()?)
+                .with_some_usage(self.usage.clone()),
+        )
+    }
+
+    /// The parts of this file the planner-driven scan executor reads through: its root layout,
+    /// where each of its segments lives, and its segment source.
+    ///
+    /// Pass this to [`vortex_layout::scan::v2::ScanBuilder::new`] to build a V2 scan explicitly.
+    /// With [caching](Self::with_caching), every returned [`ScanFile`] shares one [`ScanCache`].
+    pub fn scan_file(&self) -> ScanFile {
+        let (locations, cache) = match &self.scan_cache {
+            Some(cache) => (Arc::clone(&cache.locations), Some(cache.plans.clone())),
+            None => (self.footer.segment_locations(), None),
+        };
+        ScanFile {
+            layout: Arc::clone(self.footer.layout()),
+            locations,
+            segments: Arc::clone(&self.segment_source),
+            cache,
+        }
     }
 
     /// Returns `true` if file-level statistics prove the expression cannot
@@ -227,30 +297,47 @@ impl VortexFile {
     /// Row-count-aware pruning predicates are evaluated with the file's total
     /// row count as their scope.
     pub fn can_prune(&self, filter: &Expression) -> VortexResult<bool> {
-        let Some((stats, fields)) = self
-            .footer
-            .statistics()
-            .zip(self.footer.dtype().as_struct_fields_opt())
-        else {
+        let Some(stats) = self.footer.statistics() else {
             return Ok(false);
         };
 
-        can_prune_file_stats(
+        is_falsified_by_file_stats(
             &filter.bind(self.footer.dtype())?,
             self.footer.row_count(),
             stats,
-            fields,
             &self.session,
         )
+    }
+
+    /// Returns whether file statistics rule out a predicate already bound to this file's dtype.
+    /// This does not construct a layout reader or read data segments.
+    pub fn can_prune_bound(&self, filter: &BoundExpression) -> VortexResult<bool> {
+        vortex_ensure!(
+            filter.is_root_bound_to(self.dtype()),
+            "File pruning predicate is bound to a different dtype"
+        );
+        let Some(stats) = self.footer.statistics() else {
+            return Ok(false);
+        };
+        is_falsified_by_file_stats(filter, self.row_count(), stats, &self.session)
     }
 
     /// Return the file's natural row splits as root-coordinate ranges.
     ///
     /// These are the ranges that the default [`SplitBy`] would use for an all-fields scan.
     pub fn splits(&self) -> VortexResult<Vec<Range<u64>>> {
+        self.splits_for(&[FieldMask::All])
+    }
+
+    /// Return the natural row splits of the fields in `field_mask` as root-coordinate ranges.
+    ///
+    /// These are the ranges that the default [`SplitBy`] would use for a scan of those fields. Only
+    /// the layouts of the selected fields are read, so this is much cheaper than [`Self::splits`]
+    /// for a scan of a few columns of a wide file.
+    pub fn splits_for(&self, field_mask: &[FieldMask]) -> VortexResult<Vec<Range<u64>>> {
         let reader = self.layout_reader()?;
         Ok(SplitBy::default()
-            .splits(reader.as_ref(), &(0..reader.row_count()), &[FieldMask::All])?
+            .splits(reader.as_ref(), &(0..reader.row_count()), field_mask)?
             .into_iter()
             .tuple_windows()
             .map(|(start, end)| start..end)

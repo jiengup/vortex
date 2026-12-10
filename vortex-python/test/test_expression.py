@@ -3,6 +3,7 @@
 
 # Tests the _schema_for_substrait workaround in vortex/arrow/expression.py
 
+from datetime import date, datetime, time
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
 import pyarrow as pa
@@ -32,6 +33,13 @@ UNSIGNED_NULL_CASES: list[UnsignedNullCase] = [
     (pa.uint16(), 16),
     (pa.uint32(), 32),
     (pa.uint64(), 64),
+]
+
+
+TEMPORAL_CASES: list[tuple[pa.DataType, object, object]] = [
+    (pa.timestamp("us"), datetime(2024, 1, 2, 3, 4, 5, 6), datetime(2024, 1, 2)),
+    (pa.date32(), date(2024, 1, 2), date(2024, 1, 3)),
+    (pa.time64("us"), time(3, 4, 5, 6), time(3, 4)),
 ]
 
 
@@ -88,19 +96,30 @@ class TestArrowToVortexWithViews:
         schema = pa.schema([("name", pa.string_view())])
         expr = pc.field("name") == "alice"
         vortex_expr = arrow_to_vortex(expr, schema)
-        assert vortex_expr is not None
+        source = vx.array(pa.Table.from_pylist([{"name": "alice"}, {"name": "bob"}, {"name": None}], schema=schema))
+        assert source.apply(vortex_expr).to_arrow_array(combine_chunks=True) == pa.array(
+            [True, False, None], type=pa.bool_()
+        )
 
     def test_binary_view_equality_expression(self) -> None:
         schema = pa.schema([("data", pa.binary_view())])
         expr = pc.field("data") == b"hello"
         vortex_expr = arrow_to_vortex(expr, schema)
-        assert vortex_expr is not None
+        source = vx.array(pa.Table.from_pylist([{"data": b"hello"}, {"data": b"other"}, {"data": None}], schema=schema))
+        assert source.apply(vortex_expr).to_arrow_array(combine_chunks=True) == pa.array(
+            [True, False, None], type=pa.bool_()
+        )
 
     def test_string_view_comparison_expression(self) -> None:
         schema = pa.schema([("name", pa.string_view())])
         expr = pc.field("name") > "bob"
         vortex_expr = arrow_to_vortex(expr, schema)
-        assert vortex_expr is not None
+        source = vx.array(
+            pa.Table.from_pylist([{"name": "alice"}, {"name": "bob"}, {"name": "carol"}, {"name": None}], schema=schema)
+        )
+        assert source.apply(vortex_expr).to_arrow_array(combine_chunks=True) == pa.array(
+            [False, False, True, None], type=pa.bool_()
+        )
 
     def test_mixed_view_and_regular_types(self) -> None:
         schema = pa.schema(
@@ -112,7 +131,20 @@ class TestArrowToVortexWithViews:
         )
         expr = (pc.field("id") > 10) & (pc.field("name") == "test")
         vortex_expr = arrow_to_vortex(expr, schema)
-        assert vortex_expr is not None
+        source = vx.array(
+            pa.Table.from_pylist(
+                [
+                    {"id": 11, "name": "test", "data": b"a"},
+                    {"id": 10, "name": "test", "data": b"b"},
+                    {"id": 11, "name": "other", "data": b"c"},
+                    {"id": 11, "name": None, "data": None},
+                ],
+                schema=schema,
+            )
+        )
+        assert source.apply(vortex_expr).to_arrow_array(combine_chunks=True) == pa.array(
+            [True, False, False, None], type=pa.bool_()
+        )
 
     @pytest.mark.parametrize(
         "view_type,value",
@@ -125,13 +157,17 @@ class TestArrowToVortexWithViews:
         schema = pa.schema([("col", view_type)])
         expr = pc.field("col") == value
         vortex_expr = arrow_to_vortex(expr, schema)
-        assert vortex_expr is not None
+        source = vx.array(pa.Table.from_pylist([{"col": value}, {"col": value + value}, {"col": None}], schema=schema))
+        assert source.apply(vortex_expr).to_arrow_array(combine_chunks=True) == pa.array(
+            [True, False, None], type=pa.bool_()
+        )
 
     def test_null_literal_expression(self) -> None:
         schema = pa.schema([("id", pa.int64())])
         expr = pc.field("id") == pa.scalar(None, type=pa.int64())
         vortex_expr = arrow_to_vortex(expr, schema)
-        assert vortex_expr is not None
+        source = vx.array(pa.Table.from_pylist([{"id": 1}, {"id": None}], schema=schema))
+        assert source.apply(vortex_expr).to_arrow_array(combine_chunks=True) == pa.array([None, None], type=pa.bool_())
 
     @pytest.mark.parametrize(("arrow_type", "width"), UNSIGNED_NULL_CASES)
     def test_unsigned_null_literal_expression(self, arrow_type: pa.DataType, width: UIntWidth) -> None:
@@ -142,6 +178,28 @@ class TestArrowToVortexWithViews:
         expected = ve.column("u") == ve.literal(vx.uint(width, nullable=True), None)
 
         assert str(actual) == str(expected)
+
+
+class TestArrowToVortexTemporal:
+    """Temporal literals are built as typed values, since Vortex does not cast integers to them."""
+
+    @pytest.mark.parametrize(("arrow_type", "value", "other"), TEMPORAL_CASES)
+    def test_equality(self, arrow_type: pa.DataType, value: object, other: object) -> None:
+        schema = pa.schema([("col", arrow_type)])
+        vortex_expr = arrow_to_vortex(pc.field("col") == pa.scalar(value, type=arrow_type), schema)
+        source = vx.array(pa.Table.from_pylist([{"col": value}, {"col": other}, {"col": None}], schema=schema))
+        assert source.apply(vortex_expr).to_arrow_array(combine_chunks=True) == pa.array(
+            [True, False, None], type=pa.bool_()
+        )
+
+    @pytest.mark.parametrize(("arrow_type", "value", "other"), TEMPORAL_CASES)
+    def test_is_in(self, arrow_type: pa.DataType, value: object, other: object) -> None:
+        schema = pa.schema([("col", arrow_type)])
+        vortex_expr = arrow_to_vortex(pc.field("col").isin(pa.array([value], type=arrow_type)), schema)
+        source = vx.array(pa.Table.from_pylist([{"col": value}, {"col": other}, {"col": None}], schema=schema))
+        assert source.apply(vortex_expr).to_arrow_array(combine_chunks=True) == pa.array(
+            [True, False, False], type=pa.bool_()
+        )
 
 
 def test_substrait_typed_null_literal() -> None:

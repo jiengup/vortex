@@ -1,19 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::any::Any;
 use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use futures::future::BoxFuture;
 use rstest::rstest;
+use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
+use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use super::finalize_kernel_output;
@@ -21,28 +28,35 @@ use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
-use crate::array_session;
 use crate::arrays::BoolArray;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
+use crate::arrays::DictArray;
 use crate::arrays::ExtensionArray;
 use crate::arrays::FixedSizeListArray;
+use crate::arrays::MaskedArray;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::ScalarFnArray;
+use crate::arrays::VarBinArray;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::varbinview::BinaryView;
 use crate::assert_arrays_eq;
 use crate::buffer::BufferHandle;
+use crate::buffer::DeviceBuffer;
 use crate::dtype::DType;
 use crate::dtype::NativePType;
 use crate::dtype::Nullability;
 use crate::dtype::extension::ExtDTypeRef;
-use crate::extension::datetime::TimeUnit;
-use crate::extension::datetime::Timestamp;
+use crate::extension::tests::extension_dtype;
 use crate::memory::test_allocator::tracking_allocator;
+use crate::optimizer::ArrayOptimizer;
+use crate::scalar::NumericOperator;
 use crate::scalar::Scalar;
 use crate::scalar_fn::EmptyOptions;
 use crate::scalar_fn::ScalarFnId;
+use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::VecExecutionArgs;
+use crate::scalar_fn::builtin::numeric::Numeric;
 use crate::scalar_fn::unstable::row::FixedSizeListSink;
 use crate::scalar_fn::unstable::row::InitializedRow;
 use crate::scalar_fn::unstable::row::InputElement;
@@ -57,6 +71,87 @@ use crate::scalar_fn::unstable::row::execute::execute_bool_dense_attempt;
 use crate::scalar_fn::unstable::row::execute_rows;
 use crate::scalar_fn::unstable::row::row_fn_return_dtype;
 use crate::validity::Validity;
+
+static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+#[derive(Clone)]
+struct FilteredBoolean;
+
+impl RowFn for FilteredBoolean {
+    type Options = EmptyOptions;
+
+    const ARG_NAMES: &'static [&'static str] = &["lhs", "rhs"];
+    const INFALLIBLE: bool = false;
+
+    fn id(&self) -> ScalarFnId {
+        static ID: CachedId = CachedId::new("test.filtered_boolean");
+        *ID
+    }
+
+    fn dispatch<V: RowVisitor>(
+        &self,
+        _options: &Self::Options,
+        _args: &[DType],
+        visitor: V,
+    ) -> VortexResult<V::VisitResult> {
+        visitor.visit_bool::<(FilterOnlyI64, i64), false>(|(lhs, rhs)| lhs > rhs)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum TestDeviceBuffer {
+    Readable(ByteBuffer),
+    Unreadable { len: usize, alignment: Alignment },
+}
+
+impl TestDeviceBuffer {
+    fn into_handle(self) -> BufferHandle {
+        BufferHandle::new_device(Arc::new(self))
+    }
+}
+
+impl DeviceBuffer for TestDeviceBuffer {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Readable(bytes) => bytes.len(),
+            Self::Unreadable { len, .. } => *len,
+        }
+    }
+
+    fn alignment(&self) -> Alignment {
+        match self {
+            Self::Readable(bytes) => bytes.alignment(),
+            Self::Unreadable { alignment, .. } => *alignment,
+        }
+    }
+
+    fn copy_to_host_sync(&self, alignment: Alignment) -> VortexResult<ByteBuffer> {
+        match self {
+            Self::Readable(bytes) => Ok(bytes.clone().aligned(alignment)),
+            Self::Unreadable { .. } => vortex_bail!("execution must not read the device buffer"),
+        }
+    }
+
+    fn copy_to_host(
+        &self,
+        _alignment: Alignment,
+    ) -> VortexResult<BoxFuture<'static, VortexResult<ByteBuffer>>> {
+        vortex_bail!("execution must not read the device buffer")
+    }
+
+    fn slice(&self, _range: Range<usize>) -> Arc<dyn DeviceBuffer> {
+        panic!("execution must not slice the device buffer")
+    }
+
+    fn aligned(self: Arc<Self>, alignment: Alignment) -> VortexResult<Arc<dyn DeviceBuffer>> {
+        assert_eq!(alignment, self.alignment());
+        Ok(self)
+    }
+}
 
 #[derive(Clone, Default)]
 struct DeferredAdd {
@@ -344,7 +439,6 @@ impl RowFn for RepeatValue {
     ) -> VortexResult<V::VisitResult> {
         vortex_ensure!(
             u32::try_from(*width).is_ok(),
-            InvalidArgument:
             "test.repeat_value width must fit in the fixed-size-list u32 list size, got {width}",
         );
 
@@ -381,7 +475,7 @@ impl RowFn for DeferredAdd {
             |&(), (lhs, rhs)| lhs.overflowing_add(rhs),
             |overflowed| {
                 if overflowed {
-                    vortex_bail!(InvalidArgument: "deferred addition overflowed");
+                    vortex_bail!("deferred addition overflowed");
                 }
 
                 Ok(())
@@ -456,7 +550,7 @@ impl RowFn for DenseRetryIncrement {
             |(value,)| value.overflowing_add(1),
             |overflowed| {
                 if overflowed {
-                    vortex_bail!(InvalidArgument: "deferred increment overflowed");
+                    vortex_bail!("deferred increment overflowed");
                 }
 
                 Ok(())
@@ -469,7 +563,7 @@ impl RowFn for FilteredRepeat {
     type Options = usize;
 
     const ARG_NAMES: &'static [&'static str] = &["value"];
-    const INFALLIBLE: bool = true;
+    const INFALLIBLE: bool = false;
 
     fn id(&self) -> ScalarFnId {
         static ID: CachedId = CachedId::new("test.filtered_repeat");
@@ -484,7 +578,6 @@ impl RowFn for FilteredRepeat {
     ) -> VortexResult<V::VisitResult> {
         vortex_ensure!(
             u32::try_from(*width).is_ok(),
-            InvalidArgument:
             "test.filtered_repeat width must fit in u32, got {width}",
         );
 
@@ -555,13 +648,12 @@ fn test_fixed_size_list_sink_uses_runtime_width(
     let row_count = input_values.len();
     let input = PrimitiveArray::new(input_values, validity.clone()).into_array();
     let args = VecExecutionArgs::new(vec![input], row_count);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(&RepeatValue, &width, &args, &mut ctx)?;
     let expected = FixedSizeListArray::new(
         PrimitiveArray::from_iter(expected_elements).into_array(),
-        u32::try_from(width)
-            .map_err(|_| vortex_err!(InvalidArgument: "test width must fit in u32, got {width}"))?,
+        u32::try_from(width).map_err(|_| vortex_err!("test width must fit in u32, got {width}"))?,
         validity,
         row_count,
     )
@@ -634,7 +726,7 @@ impl<const MULTIVERSIONED: bool> RowFn for DeferredGreaterThan<MULTIVERSIONED> {
             |(lhs, rhs)| (lhs > rhs, lhs == i64::MIN),
             |failed| {
                 if failed {
-                    vortex_bail!(InvalidArgument: "deferred comparison failed");
+                    vortex_bail!("deferred comparison failed");
                 }
 
                 Ok(())
@@ -702,9 +794,16 @@ fn test_finalize_kernel_output_rejects_nested_dtype_mismatch() -> VortexResult<(
         Arc::new(DType::Primitive(i64::PTYPE, Nullability::Nullable)),
         Nullability::NonNullable,
     );
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
-    assert!(finalize_kernel_output(*ID, &result_dtype, 2, values, &mut ctx).is_err());
+    let error = finalize_kernel_output(*ID, &result_dtype, 2, values, &mut ctx)
+        .expect_err("nested nullability mismatch must fail output validation");
+    assert!(
+        error
+            .to_string()
+            .contains("output dtype must match the result dtype except for outer nullability"),
+        "unexpected error: {error}",
+    );
     Ok(())
 }
 
@@ -712,13 +811,15 @@ fn test_finalize_kernel_output_rejects_nested_dtype_mismatch() -> VortexResult<(
 fn test_kernel_output_rejects_nulls_at_function_boundary() -> VortexResult<()> {
     let input = PrimitiveArray::new(vec![1_i64, 2], Validity::NonNullable).into_array();
     let args = VecExecutionArgs::new(vec![input], 2);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let execution = execute_rows(&InvalidKernelOutput, &EmptyOptions, &args, &mut ctx);
     let error = match execution {
         Err(error) => error,
         Ok(output) => match output.execute::<PrimitiveArray>(&mut ctx) {
             Err(error) => error,
-            Ok(_) => vortex_bail!("an invalid row kernel output passed boundary validation"),
+            Ok(_) => {
+                vortex_bail!("an invalid row kernel output passed boundary validation")
+            }
         },
     };
     let error = error.to_string();
@@ -742,7 +843,7 @@ fn test_bool_output_builds_packed_values() -> VortexResult<()> {
     )
     .into_array();
     let args = VecExecutionArgs::new(vec![input], 5);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(&PackedPositive, &EmptyOptions, &args, &mut ctx)?;
     let expected =
@@ -763,7 +864,7 @@ fn test_bool_output_word_boundaries(#[case] len: usize) -> VortexResult<()> {
     let values: Vec<_> = (0..len).map(|index| index as i64 - 32).collect();
     let input = PrimitiveArray::from_iter(values.iter().copied()).into_array();
     let args = VecExecutionArgs::new(vec![input], len);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(&PackedPositive, &EmptyOptions, &args, &mut ctx)?;
     let expected = BoolArray::from_iter(values.iter().map(|value| *value > 0)).into_array();
@@ -776,7 +877,7 @@ fn assert_bool_output_handles_partial_constants<const MULTIVERSIONED: bool>() ->
     let values: Vec<_> = (0_i64..65).collect();
     let varying = PrimitiveArray::from_iter(values.iter().copied()).into_array();
     let constant = ConstantArray::new(32_i64, values.len()).into_array();
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let function = PackedGreaterThan::<MULTIVERSIONED>;
 
     let lhs_varying = VecExecutionArgs::new(vec![varying.clone(), constant.clone()], values.len());
@@ -799,10 +900,86 @@ fn test_bool_output_handles_partial_constants() -> VortexResult<()> {
 }
 
 #[test]
+fn test_bool_output_handles_null_literal_constant() -> VortexResult<()> {
+    let varying = PrimitiveArray::from_iter(0_i64..65).into_array();
+    let null = Scalar::null(DType::Primitive(i64::PTYPE, Nullability::Nullable));
+    let constant = ConstantArray::new(null, 65).into_array();
+    let args = VecExecutionArgs::new(vec![varying, constant], 65);
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let actual = execute_rows(&PackedGreaterThan::<true>, &EmptyOptions, &args, &mut ctx)?;
+    let expected = BoolArray::from_iter(std::iter::repeat_n(None::<bool>, 65)).into_array();
+
+    assert_arrays_eq!(&actual, &expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_bool_output_handles_masked_constant() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let varying = PrimitiveArray::from_iter(0_i64..65).into_array();
+    let valid: Vec<bool> = (0..65).map(|index| index % 3 != 0).collect();
+    let constant = MaskedArray::try_new(
+        ConstantArray::new(32_i64, 65).into_array(),
+        Validity::from_iter(valid.iter().copied()),
+        &mut ctx,
+    )?
+    .into_array();
+    let args = VecExecutionArgs::new(vec![varying, constant], 65);
+
+    let actual = execute_rows(&PackedGreaterThan::<true>, &EmptyOptions, &args, &mut ctx)?;
+    let expected = BoolArray::from_iter(
+        (0_i64..65)
+            .zip(valid)
+            .map(|(value, valid)| valid.then_some(value > 32)),
+    )
+    .into_array();
+
+    assert_arrays_eq!(&actual, &expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_partially_valid_bool_output_is_canonical() -> VortexResult<()> {
+    let validity = Validity::from_iter([true, false, true, true]);
+    let lhs = PrimitiveArray::new(vec![1_i64, 3, 3, 0], validity.clone()).into_array();
+    let rhs = ConstantArray::new(2_i64, 4).into_array();
+    let args = VecExecutionArgs::new(vec![lhs, rhs], 4);
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let actual = execute_rows(&PackedGreaterThan::<false>, &EmptyOptions, &args, &mut ctx)?;
+    let expected =
+        BoolArray::new([false, true, true, false].into_iter().collect(), validity).into_array();
+
+    assert!(actual.is_canonical(), "{actual}");
+    assert_arrays_eq!(&actual, &expected, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn test_bool_output_rejects_wrong_row_count() {
+    let short = PrimitiveArray::from_iter(0_i64..64).into_array();
+    let long = PrimitiveArray::from_iter(0_i64..65).into_array();
+    let args = VecExecutionArgs::new(vec![long, short], 65);
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let error = execute_rows(&PackedGreaterThan::<true>, &EmptyOptions, &args, &mut ctx)
+        .expect_err("a short input must fail");
+
+    assert!(
+        error
+            .to_string()
+            .contains("the test.packed_greater_than input 1 has the wrong row count"),
+        "{error}",
+    );
+}
+
+#[test]
 fn test_bool_output_handles_all_constant_input() -> VortexResult<()> {
     let input = ConstantArray::new(7_i64, 65).into_array();
     let args = VecExecutionArgs::new(vec![input], 65);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(&PackedPositive, &EmptyOptions, &args, &mut ctx)?;
     let expected = BoolArray::from_iter(std::iter::repeat_n(true, 65)).into_array();
@@ -814,7 +991,7 @@ fn test_bool_output_handles_all_constant_input() -> VortexResult<()> {
 #[test]
 fn test_bool_output_handles_nullary_rows() -> VortexResult<()> {
     let args = VecExecutionArgs::new(vec![], 65);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(&NullaryTrue, &EmptyOptions, &args, &mut ctx)?;
     let expected = BoolArray::from_iter(std::iter::repeat_n(true, 65)).into_array();
@@ -831,7 +1008,7 @@ fn test_valid_only_bool_output_skips_invalid_rows() -> VortexResult<()> {
     )
     .into_array();
     let args = VecExecutionArgs::new(vec![input], 3);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(&ValidOnlyPositive, &EmptyOptions, &args, &mut ctx)?;
     let expected = BoolArray::from_iter([Some(true), None, Some(false)]).into_array();
@@ -846,7 +1023,7 @@ fn test_filtered_execution_skips_invalid_decode_payloads() -> VortexResult<()> {
     let input =
         PrimitiveArray::new(vec![i64::MIN, 10, i64::MIN, 30], validity.clone()).into_array();
     let args = VecExecutionArgs::new(vec![input], 4);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(&FilteredIdentity, &EmptyOptions, &args, &mut ctx)?;
     let expected = PrimitiveArray::new(vec![0_i64, 10, 0, 30], validity).into_array();
@@ -865,13 +1042,12 @@ fn test_filtered_execution_preserves_runtime_sink_params(
     let validity = Validity::from_iter([false, true]);
     let input = PrimitiveArray::new(vec![i64::MIN, 7], validity.clone()).into_array();
     let args = VecExecutionArgs::new(vec![input], 2);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(&FilteredRepeat, &width, &args, &mut ctx)?;
     let expected = FixedSizeListArray::new(
         PrimitiveArray::from_iter(expected_elements).into_array(),
-        u32::try_from(width)
-            .map_err(|_| vortex_err!(InvalidArgument: "test width must fit in u32, got {width}"))?,
+        u32::try_from(width).map_err(|_| vortex_err!("test width must fit in u32, got {width}"))?,
         validity,
         2,
     )
@@ -887,7 +1063,7 @@ fn test_deferred_bool_output_builds_packed_values() -> VortexResult<()> {
     let lhs = PrimitiveArray::from_iter(values.iter().copied()).into_array();
     let rhs = PrimitiveArray::from_iter(std::iter::repeat_n(32_i64, values.len())).into_array();
     let args = VecExecutionArgs::new(vec![lhs, rhs], values.len());
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(&DeferredGreaterThan::<true>, &EmptyOptions, &args, &mut ctx)?;
     let expected = BoolArray::from_iter(values.iter().map(|value| *value > 32)).into_array();
@@ -901,7 +1077,7 @@ fn test_deferred_bool_output_handles_partial_constants() -> VortexResult<()> {
     let values: Vec<_> = (0_i64..65).collect();
     let varying = PrimitiveArray::from_iter(values.iter().copied()).into_array();
     let constant = ConstantArray::new(32_i64, values.len()).into_array();
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let function = DeferredGreaterThan::<false>;
 
     let lhs_varying = VecExecutionArgs::new(vec![varying.clone(), constant.clone()], values.len());
@@ -962,7 +1138,7 @@ fn test_deferred_bool_sliced_validity_and_constants(
         BooleanInputShape::ConstantRhs => (varying, constant),
     };
     let args = VecExecutionArgs::new(vec![lhs, rhs], len);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let actual = if multiversioned {
         execute_rows(&DeferredGreaterThan::<true>, &EmptyOptions, &args, &mut ctx)?
     } else {
@@ -996,7 +1172,7 @@ fn test_deferred_bool_decode_error_is_terminal() {
     )
     .into_array();
     let args = VecExecutionArgs::new(vec![input], 1);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let result = execute_bool_dense_attempt::<(Utf8Column,), (), bool, true>(
         &args,
@@ -1016,7 +1192,7 @@ fn test_deferred_bool_output_reports_valid_row_failure() -> VortexResult<()> {
     let lhs = PrimitiveArray::from_iter([1_i64, i64::MIN, -1]).into_array();
     let rhs = ConstantArray::new(0_i64, 3).into_array();
     let args = VecExecutionArgs::new(vec![lhs, rhs], 3);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let error = match execute_rows(&DeferredGreaterThan::<true>, &EmptyOptions, &args, &mut ctx) {
         Err(error) => error.to_string(),
@@ -1035,7 +1211,7 @@ fn test_deferred_owned_execution_handles_constant_lhs() -> VortexResult<()> {
     let lhs = ConstantArray::new(10_i64, 3).into_array();
     let rhs = PrimitiveArray::from_iter([1_i64, 2, 3]).into_array();
     let args = VecExecutionArgs::new(vec![lhs, rhs], 3);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(&DeferredAdd::default(), &EmptyOptions, &args, &mut ctx)?;
     let expected = PrimitiveArray::from_iter([11_i64, 12, 13]).into_array();
@@ -1052,7 +1228,7 @@ fn test_deferred_owned_execution_retries_null_row_failure() -> VortexResult<()> 
     let rhs = ConstantArray::new(1_i64, 2).into_array();
     let args = VecExecutionArgs::new(vec![lhs, rhs], 2);
     let (allocator, tracker) = tracking_allocator();
-    let mut ctx = array_session()
+    let mut ctx = VortexSession::empty()
         .create_execution_ctx()
         .with_allocator(allocator);
 
@@ -1072,7 +1248,7 @@ fn test_dense_retry_filters_when_direct_valid_rows_are_unavailable() -> VortexRe
     let validity = Validity::from_iter([true, false, true]);
     let input = PrimitiveArray::new(vec![1_i64, i64::MAX, 3], validity.clone()).into_array();
     let args = VecExecutionArgs::new(vec![input], 3);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(&DenseRetryIncrement, &EmptyOptions, &args, &mut ctx)?;
     let expected = PrimitiveArray::new(vec![2_i64, 0, 4], validity).into_array();
@@ -1088,7 +1264,7 @@ fn test_deferred_owned_execution_does_not_retry_partially_valid_success() -> Vor
     let lhs = PrimitiveArray::new(vec![1_i64, 2], validity.clone()).into_array();
     let rhs = ConstantArray::new(1_i64, 2).into_array();
     let args = VecExecutionArgs::new(vec![lhs, rhs], 2);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(&function, &EmptyOptions, &args, &mut ctx)?;
     let expected = PrimitiveArray::new(vec![2_i64, 0], validity).into_array();
@@ -1105,7 +1281,7 @@ fn test_deferred_owned_execution_retries_and_reports_valid_row_failure() -> Vort
     let lhs = PrimitiveArray::new(vec![i64::MAX, 1], validity).into_array();
     let rhs = ConstantArray::new(1_i64, 2).into_array();
     let args = VecExecutionArgs::new(vec![lhs, rhs], 2);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let error = execute_rows(&function, &EmptyOptions, &args, &mut ctx)
         .expect_err("a valid-row overflow must remain observable");
@@ -1126,7 +1302,7 @@ fn test_deferred_owned_array_backed_all_valid_error_does_not_retry() -> VortexRe
     let lhs = PrimitiveArray::new(vec![i64::MAX, 1], validity).into_array();
     let rhs = ConstantArray::new(1_i64, 2).into_array();
     let args = VecExecutionArgs::new(vec![lhs, rhs], 2);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let error = execute_rows(&function, &EmptyOptions, &args, &mut ctx)
         .expect_err("an all-valid deferred error must remain observable");
@@ -1144,7 +1320,7 @@ fn test_deferred_owned_array_backed_all_valid_error_does_not_retry() -> VortexRe
 fn test_valid_only_empty_batch_preserves_nonnullable_dtype() -> VortexResult<()> {
     let input = PrimitiveArray::from_iter(std::iter::empty::<i64>()).into_array();
     let args = VecExecutionArgs::new(vec![input], 0);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(&ValidOnlyIdentity, &EmptyOptions, &args, &mut ctx)?;
 
@@ -1155,7 +1331,11 @@ fn test_valid_only_empty_batch_preserves_nonnullable_dtype() -> VortexResult<()>
 
 /// A timestamp extension dtype over `i64` storage of the given nullability.
 fn timestamp_ext(nullability: Nullability) -> ExtDTypeRef {
-    Timestamp::new(TimeUnit::Seconds, nullability).erased()
+    extension_dtype(
+        vec![0],
+        DType::Primitive(crate::dtype::PType::I64, nullability),
+    )
+    .expect("build foreign extension dtype")
 }
 
 /// The output dtype a declaring dispatch labels onto its `i64` storage.
@@ -1248,13 +1428,24 @@ impl RowFn for DeclaredSinkOutput {
 #[derive(Clone)]
 struct ChangingOutputDType {
     dispatches: Arc<AtomicUsize>,
+    policy: RedispatchPolicy,
+}
+
+/// The policy that [`ChangingOutputDType`] selects. Both policies make a partially valid batch
+/// dispatch twice, and the second dispatch drops the declared output dtype.
+#[derive(Clone, Copy)]
+enum RedispatchPolicy {
+    /// Use a deferred visit, which selects `RowPolicy::DenseWithRetry`.
+    DenseWithRetry,
+    /// Use a [`ValidOnlyI64`] input, which is not dense safe and so selects `RowPolicy::ValidOnly`.
+    ValidOnly,
 }
 
 impl RowFn for ChangingOutputDType {
     type Options = EmptyOptions;
 
     const ARG_NAMES: &'static [&'static str] = &["value"];
-    const INFALLIBLE: bool = true;
+    const INFALLIBLE: bool = false;
 
     fn id(&self) -> ScalarFnId {
         static ID: CachedId = CachedId::new("test.changing_output_dtype");
@@ -1273,7 +1464,12 @@ impl RowFn for ChangingOutputDType {
             visitor
         };
 
-        visitor.visit::<(i64,), i64>(|(value,)| value)
+        match self.policy {
+            RedispatchPolicy::DenseWithRetry => {
+                visitor.visit_deferred::<(i64,), i64, bool>(|(value,)| (value, false), |_| Ok(()))
+            }
+            RedispatchPolicy::ValidOnly => visitor.visit::<(ValidOnlyI64,), i64>(|(value,)| value),
+        }
     }
 }
 
@@ -1285,7 +1481,7 @@ fn test_declared_output_dtype_labels_batch(#[case] validity: Validity) -> Vortex
     let values = vec![1_i64, 2, 3];
     let input = PrimitiveArray::new(values.clone(), validity.clone()).into_array();
     let args = VecExecutionArgs::new(vec![input], 3);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(
         &DeclaredOutput::timestamps(),
@@ -1306,7 +1502,7 @@ fn test_declared_output_dtype_labels_sink_output(#[case] validity: Validity) -> 
     let values = vec![1_i64, 2, 3];
     let input = PrimitiveArray::new(values.clone(), validity.clone()).into_array();
     let args = VecExecutionArgs::new(vec![input], 3);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(&DeclaredSinkOutput, &EmptyOptions, &args, &mut ctx)?;
     let expected = expected_timestamps(values, validity)?;
@@ -1319,7 +1515,7 @@ fn test_declared_output_dtype_labels_sink_output(#[case] validity: Validity) -> 
 fn test_declared_output_dtype_labels_empty_batch() -> VortexResult<()> {
     let input = PrimitiveArray::from_iter(std::iter::empty::<i64>()).into_array();
     let args = VecExecutionArgs::new(vec![input], 0);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(
         &DeclaredOutput::timestamps(),
@@ -1338,7 +1534,7 @@ fn test_declared_output_dtype_labels_all_null_batch() -> VortexResult<()> {
     let null_i64 = Scalar::null(DType::Primitive(i64::PTYPE, Nullability::Nullable));
     let input = ConstantArray::new(null_i64, 3).into_array();
     let args = VecExecutionArgs::new(vec![input], 3);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(
         &DeclaredOutput::timestamps(),
@@ -1357,7 +1553,7 @@ fn test_declared_output_dtype_labels_all_null_batch() -> VortexResult<()> {
 fn test_declared_output_dtype_labels_constant_batch() -> VortexResult<()> {
     let input = ConstantArray::new(7_i64, 3).into_array();
     let args = VecExecutionArgs::new(vec![input], 3);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(
         &DeclaredOutput::timestamps(),
@@ -1393,7 +1589,7 @@ fn test_declared_output_dtype_rejects_bad_label(
     };
     let input = PrimitiveArray::from_iter(vec![1_i64, 2]).into_array();
     let args = VecExecutionArgs::new(vec![input], 2);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let error = execute_rows(&function, &EmptyOptions, &args, &mut ctx)
         .expect_err("an invalid output dtype must be rejected")
@@ -1437,7 +1633,7 @@ impl RowFn for MismatchedStorage {
 fn test_declared_output_dtype_rejects_mismatched_storage() -> VortexResult<()> {
     let input = PrimitiveArray::from_iter(vec![1_u64, 2]).into_array();
     let args = VecExecutionArgs::new(vec![input], 2);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let error = execute_rows(&MismatchedStorage, &EmptyOptions, &args, &mut ctx)
         .expect_err("an extension label over another storage dtype must be rejected")
@@ -1450,14 +1646,20 @@ fn test_declared_output_dtype_rejects_mismatched_storage() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn test_execution_rejects_a_changed_output_dtype() -> VortexResult<()> {
+#[rstest]
+#[case::dense_with_retry(RedispatchPolicy::DenseWithRetry)]
+#[case::valid_only(RedispatchPolicy::ValidOnly)]
+fn test_execution_rejects_a_changed_output_dtype(
+    #[case] policy: RedispatchPolicy,
+) -> VortexResult<()> {
     let function = ChangingOutputDType {
         dispatches: Arc::new(AtomicUsize::new(0)),
+        policy,
     };
-    let input = PrimitiveArray::from_iter(vec![1_i64, 2]).into_array();
+    let validity = Validity::from_iter([true, false]);
+    let input = PrimitiveArray::new(vec![1_i64, 2], validity).into_array();
     let args = VecExecutionArgs::new(vec![input], 2);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let error = execute_rows(&function, &EmptyOptions, &args, &mut ctx)
         .expect_err("an execution dispatch must declare the planned output dtype")
@@ -1476,7 +1678,7 @@ fn test_undeclared_output_dtype_keeps_the_storage_dtype() -> VortexResult<()> {
     let values = vec![1_i64, 2];
     let input = PrimitiveArray::from_iter(values.clone()).into_array();
     let args = VecExecutionArgs::new(vec![input], 2);
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let actual = execute_rows(&function, &EmptyOptions, &args, &mut ctx)?;
     let expected = PrimitiveArray::from_iter(values).into_array();
@@ -1516,7 +1718,7 @@ fn constant_output_retains_execution_allocator_payload() -> VortexResult<()> {
     let input = ConstantArray::new(1_i64, 3).into_array();
     let args = VecExecutionArgs::new(vec![input], 3);
     let (allocator, tracker) = tracking_allocator();
-    let mut ctx = array_session()
+    let mut ctx = VortexSession::empty()
         .create_execution_ctx()
         .with_allocator(allocator);
 
@@ -1527,5 +1729,202 @@ fn constant_output_retains_execution_allocator_payload() -> VortexResult<()> {
     assert_eq!(value.as_str(), "an external UTF-8 payload");
     assert_eq!(output.len(), 3);
     tracker.assert_owns(value.inner().as_slice());
+    Ok(())
+}
+
+#[test]
+fn fallible_decode_skips_unreferenced_dictionary_values() -> VortexResult<()> {
+    let codes = PrimitiveArray::from_iter([0u8, 2, 0, 2]);
+    let values = PrimitiveArray::from_iter([7i64, i64::MIN, -1]);
+    let lhs = DictArray::try_new(codes.into_array(), values.into_array())?;
+    let rhs = ConstantArray::new(0_i64, lhs.len());
+    let expr = ScalarFnArray::try_new(
+        FilteredBoolean.bind(EmptyOptions),
+        [lhs.into_array(), rhs.into_array()],
+    )?;
+
+    let result = expr.into_array().optimize_ctx(&SESSION)?;
+    let expected = BoolArray::from_iter([true, false, true, false]);
+    let mut ctx = SESSION.create_execution_ctx();
+    assert_arrays_eq!(result, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_valid_only_bool_skips_invalid_decode_payloads() -> VortexResult<()> {
+    let lhs = PrimitiveArray::new(vec![i64::MIN, 7], Validity::from_iter([false, true]));
+    let rhs = ConstantArray::new(0_i64, 2);
+    let args = VecExecutionArgs::new(vec![lhs.into_array(), rhs.into_array()], 2);
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let actual = execute_rows(&FilteredBoolean, &EmptyOptions, &args, &mut ctx)?;
+    assert_arrays_eq!(actual, BoolArray::from_iter([None, Some(true)]), &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_null_literal_skips_earlier_decode() -> VortexResult<()> {
+    let lhs = PrimitiveArray::from_iter([i64::MIN, 7]);
+    let rhs = ConstantArray::new(
+        Scalar::null(DType::Primitive(i64::PTYPE, Nullability::Nullable)),
+        2,
+    );
+    let args = VecExecutionArgs::new(vec![lhs.into_array(), rhs.into_array()], 2);
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let actual = execute_rows(&FilteredBoolean, &EmptyOptions, &args, &mut ctx)?;
+    assert_arrays_eq!(actual, BoolArray::from_iter([None::<bool>, None]), &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_null_literal_skips_lazy_input_execution() -> VortexResult<()> {
+    let lhs = Numeric::try_new(
+        PrimitiveArray::from_iter([1_i64, 2]).into_array(),
+        ConstantArray::new(0_i64, 2).into_array(),
+        NumericOperator::Div,
+    )?
+    .into_array();
+    let rhs = ConstantArray::new(
+        Scalar::null(DType::Primitive(i64::PTYPE, Nullability::Nullable)),
+        2,
+    );
+    let args = VecExecutionArgs::new(vec![lhs, rhs.into_array()], 2);
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let actual = execute_rows(&PackedGreaterThan::<false>, &EmptyOptions, &args, &mut ctx)?;
+    assert_arrays_eq!(actual, BoolArray::from_iter([None::<bool>, None]), &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_null_literal_skips_lazy_input_execution_in_scalar_fn_array() -> VortexResult<()> {
+    let lhs = Numeric::try_new(
+        PrimitiveArray::from_iter([1_i64]).into_array(),
+        ConstantArray::new(0_i64, 1).into_array(),
+        NumericOperator::Div,
+    )?
+    .into_array();
+    let rhs = ConstantArray::new(
+        Scalar::null(DType::Primitive(i64::PTYPE, Nullability::Nullable)),
+        1,
+    );
+    let array = ScalarFnArray::try_new(
+        PackedGreaterThan::<false>.bind(EmptyOptions),
+        [lhs, rhs.into_array()],
+    )?;
+    let mut ctx = SESSION.create_execution_ctx();
+
+    assert_arrays_eq!(array, BoolArray::from_iter([None::<bool>]), &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn decode_device_bool_preserves_bit_offset_and_length() -> VortexResult<()> {
+    let bits = TestDeviceBuffer::Readable(ByteBuffer::copy_from([0b0110_1000])).into_handle();
+    let array = BoolArray::try_new_from_handle(bits, 3, 4, Validity::NonNullable)?;
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let decoded = bool::decode(array.into_array(), &mut ctx)?;
+    assert_eq!(
+        decoded.iter().collect::<Vec<_>>(),
+        [true, false, true, true]
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::offset_storage(b"axb")]
+#[case::view_storage(b"a\xffb")]
+fn decode_utf8_with_device_offsets(#[case] bytes: &[u8]) -> VortexResult<()> {
+    let offsets = TestDeviceBuffer::Readable(Buffer::from(vec![0i64, 1, 2, 3]).into_byte_buffer());
+    let offsets = PrimitiveArray::from_buffer_handle(
+        offsets.into_handle(),
+        i64::PTYPE,
+        Validity::NonNullable,
+    );
+    let mut ctx = SESSION.create_execution_ctx();
+    let array = VarBinArray::try_new(
+        offsets.into_array(),
+        ByteBuffer::copy_from(bytes),
+        DType::Utf8(Nullability::Nullable),
+        Validity::from_iter([true, false, true]),
+        &mut ctx,
+    )?;
+
+    let decoded = Utf8Column::decode(array.into_array(), &mut ctx)?;
+    assert_eq!(Utf8Column::get(&decoded, 0), "a");
+    assert_eq!(Utf8Column::get(&decoded, 2), "b");
+    Ok(())
+}
+
+#[test]
+fn primitive_row_execution_propagates_device_copy_error() {
+    let buffer = TestDeviceBuffer::Unreadable {
+        len: 2 * size_of::<i64>(),
+        alignment: Alignment::of::<i64>(),
+    };
+    let input =
+        PrimitiveArray::from_buffer_handle(buffer.into_handle(), i64::PTYPE, Validity::NonNullable);
+    let args = VecExecutionArgs::new(vec![input.into_array()], 2);
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let error = execute_rows(&PackedPositive, &EmptyOptions, &args, &mut ctx)
+        .expect_err("the device copy must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("execution must not read the device buffer")
+    );
+}
+
+#[test]
+fn test_device_validity_stays_lazy() -> VortexResult<()> {
+    let validity = BoolArray::try_new_from_handle(
+        TestDeviceBuffer::Unreadable {
+            len: 1,
+            alignment: Alignment::of::<u8>(),
+        }
+        .into_handle(),
+        0,
+        2,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let lhs = PrimitiveArray::new(vec![1_i64, 2], Validity::Array(validity.clone()));
+    let rhs = PrimitiveArray::new(vec![3_i64, 4], Validity::Array(validity));
+    let args = VecExecutionArgs::new(vec![lhs.into_array(), rhs.into_array()], 2);
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let actual = execute_rows(&DeferredAdd::default(), &EmptyOptions, &args, &mut ctx)?;
+    assert_eq!(actual.len(), 2);
+    assert_eq!(
+        actual.dtype(),
+        &DType::Primitive(i64::PTYPE, Nullability::Nullable)
+    );
+    assert!(matches!(actual.validity()?, Validity::Array(_)));
+    Ok(())
+}
+
+#[test]
+fn test_null_literal_skips_device_input_transfer() -> VortexResult<()> {
+    let input = PrimitiveArray::from_buffer_handle(
+        TestDeviceBuffer::Unreadable {
+            len: 2 * size_of::<i64>(),
+            alignment: Alignment::of::<i64>(),
+        }
+        .into_handle(),
+        i64::PTYPE,
+        Validity::NonNullable,
+    );
+    let null = ConstantArray::new(
+        Scalar::null(DType::Primitive(i64::PTYPE, Nullability::Nullable)),
+        2,
+    );
+    let args = VecExecutionArgs::new(vec![input.into_array(), null.into_array()], 2);
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let actual = execute_rows(&PackedGreaterThan::<false>, &EmptyOptions, &args, &mut ctx)?;
+    assert_arrays_eq!(actual, BoolArray::from_iter([None::<bool>, None]), &mut ctx);
     Ok(())
 }

@@ -22,6 +22,7 @@ use crate::scalar::ScalarValue;
 struct TestI32Ext;
 impl ExtVTable for TestI32Ext {
     type Metadata = EmptyMetadata;
+    type StoredMetadata = Self::Metadata;
     type NativeValue<'a> = &'a str;
 
     #[expect(clippy::disallowed_methods, reason = "test-only id")]
@@ -33,12 +34,20 @@ impl ExtVTable for TestI32Ext {
         Ok(vec![])
     }
 
-    fn deserialize_metadata(&self, _data: &[u8]) -> VortexResult<Self::Metadata> {
+    fn deserialize_metadata(&self, _data: &[u8]) -> VortexResult<Self::StoredMetadata> {
         Ok(EmptyMetadata)
     }
 
-    fn validate_dtype(_ext_dtype: &ExtDType<Self>) -> VortexResult<()> {
-        Ok(())
+    fn metadata_from_storage(
+        &self,
+        stored_metadata: Self::StoredMetadata,
+        _storage_dtype: &DType,
+    ) -> VortexResult<Self::Metadata> {
+        Ok(stored_metadata)
+    }
+
+    fn storage_dtype(_metadata: &Self::Metadata) -> DType {
+        DType::Primitive(PType::I32, Nullability::NonNullable)
     }
 
     fn unpack_native<'a>(
@@ -51,11 +60,7 @@ impl ExtVTable for TestI32Ext {
 
 impl TestI32Ext {
     fn new_non_nullable() -> ExtDType<TestI32Ext> {
-        ExtDType::try_new(
-            EmptyMetadata,
-            DType::Primitive(PType::I32, Nullability::NonNullable),
-        )
-        .unwrap()
+        ExtDType::try_new(EmptyMetadata, Nullability::NonNullable).unwrap()
     }
 }
 
@@ -106,6 +111,7 @@ fn test_ext_scalar_partial_ord_different_types() {
     struct TestExt2;
     impl ExtVTable for TestExt2 {
         type Metadata = EmptyMetadata;
+        type StoredMetadata = Self::Metadata;
         type NativeValue<'a> = &'a str;
 
         #[expect(clippy::disallowed_methods, reason = "test-only id")]
@@ -117,12 +123,20 @@ fn test_ext_scalar_partial_ord_different_types() {
             Ok(vec![])
         }
 
-        fn deserialize_metadata(&self, _data: &[u8]) -> VortexResult<Self::Metadata> {
+        fn deserialize_metadata(&self, _data: &[u8]) -> VortexResult<Self::StoredMetadata> {
             Ok(EmptyMetadata)
         }
 
-        fn validate_dtype(_ext_dtype: &ExtDType<Self>) -> VortexResult<()> {
-            Ok(())
+        fn metadata_from_storage(
+            &self,
+            stored_metadata: Self::StoredMetadata,
+            _storage_dtype: &DType,
+        ) -> VortexResult<Self::Metadata> {
+            Ok(stored_metadata)
+        }
+
+        fn storage_dtype(_metadata: &Self::Metadata) -> DType {
+            DType::Primitive(PType::I32, Nullability::NonNullable)
         }
 
         fn unpack_native<'a>(
@@ -206,7 +220,9 @@ fn test_ext_scalar_storage() {
     let ext_scalar = Scalar::extension::<TestI32Ext>(EmptyMetadata, storage_scalar.clone());
 
     let ext = ext_scalar.as_extension();
-    assert_eq!(ext.to_storage_scalar(), storage_scalar);
+    let storage = ext.to_storage_scalar();
+    assert_eq!(storage.dtype(), storage_scalar.dtype());
+    assert_eq!(storage, storage_scalar);
 }
 
 #[test]
@@ -223,35 +239,21 @@ fn test_ext_scalar_ext_dtype() {
 }
 
 #[test]
-fn test_ext_scalar_cast_to_storage() {
+fn test_ext_scalar_rejects_storage_cast() {
     let scalar = Scalar::extension::<TestI32Ext>(
         EmptyMetadata,
         Scalar::primitive(42i32, Nullability::NonNullable),
     );
 
-    let ext = scalar.as_extension();
-
-    // Cast to storage type
-    let casted = ext
-        .cast(&DType::Primitive(PType::I32, Nullability::NonNullable))
-        .unwrap();
-    assert_eq!(
-        casted.dtype(),
-        &DType::Primitive(PType::I32, Nullability::NonNullable)
+    assert!(
+        scalar
+            .cast(&DType::Primitive(PType::I32, Nullability::NonNullable))
+            .is_err()
     );
-    assert_eq!(casted.as_primitive().typed_value::<i32>(), Some(42));
-
-    // Cast to nullable storage type
-    let casted_nullable = ext
-        .cast(&DType::Primitive(PType::I32, Nullability::Nullable))
-        .unwrap();
-    assert_eq!(
-        casted_nullable.dtype(),
-        &DType::Primitive(PType::I32, Nullability::Nullable)
-    );
-    assert_eq!(
-        casted_nullable.as_primitive().typed_value::<i32>(),
-        Some(42)
+    assert!(
+        scalar
+            .cast(&DType::Primitive(PType::I32, Nullability::Nullable))
+            .is_err()
     );
 }
 
@@ -264,17 +266,18 @@ fn test_ext_scalar_cast_to_self() {
         Scalar::primitive(42i32, Nullability::NonNullable),
     );
 
-    let ext = scalar.as_extension();
     let ext_dtype = ext_dtype.erased();
 
     // Cast to same extension type
-    let casted = ext.cast(&DType::Extension(ext_dtype.clone())).unwrap();
+    let casted = scalar.cast(&DType::Extension(ext_dtype.clone())).unwrap();
     assert_eq!(casted.dtype(), &DType::Extension(ext_dtype.clone()));
+    assert_eq!(casted.value(), scalar.value());
 
     // Cast to nullable version of same extension type
     let nullable_ext = DType::Extension(ext_dtype).as_nullable();
-    let casted_nullable = ext.cast(&nullable_ext).unwrap();
+    let casted_nullable = scalar.cast(&nullable_ext).unwrap();
     assert_eq!(casted_nullable.dtype(), &nullable_ext);
+    assert_eq!(casted_nullable.value(), scalar.value());
 }
 
 #[test]
@@ -284,10 +287,8 @@ fn test_ext_scalar_cast_incompatible() {
         Scalar::primitive(42i32, Nullability::NonNullable),
     );
 
-    let ext = scalar.as_extension();
-
     // Cast to incompatible type should fail
-    let result = ext.cast(&DType::Utf8(Nullability::NonNullable));
+    let result = scalar.cast(&DType::Utf8(Nullability::NonNullable));
     assert!(result.is_err());
 }
 
@@ -298,10 +299,8 @@ fn test_ext_scalar_cast_null_to_non_nullable() {
         Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
     );
 
-    let ext = scalar.as_extension();
-
     // Cast null to non-nullable should fail
-    let result = ext.cast(&DType::Primitive(PType::I32, Nullability::NonNullable));
+    let result = scalar.cast(&DType::Primitive(PType::I32, Nullability::NonNullable));
     assert!(result.is_err());
 }
 
@@ -311,6 +310,7 @@ fn test_ext_scalar_with_metadata() {
     struct TestExtMetadata;
     impl ExtVTable for TestExtMetadata {
         type Metadata = usize;
+        type StoredMetadata = Self::Metadata;
         type NativeValue<'a> = &'a str;
 
         #[expect(clippy::disallowed_methods, reason = "test-only id")]
@@ -322,12 +322,20 @@ fn test_ext_scalar_with_metadata() {
             vortex_bail!("not implemented")
         }
 
-        fn deserialize_metadata(&self, _data: &[u8]) -> VortexResult<Self::Metadata> {
+        fn deserialize_metadata(&self, _data: &[u8]) -> VortexResult<Self::StoredMetadata> {
             vortex_bail!("not implemented")
         }
 
-        fn validate_dtype(_ext_dtype: &ExtDType<Self>) -> VortexResult<()> {
-            Ok(())
+        fn metadata_from_storage(
+            &self,
+            stored_metadata: Self::StoredMetadata,
+            _storage_dtype: &DType,
+        ) -> VortexResult<Self::Metadata> {
+            Ok(stored_metadata)
+        }
+
+        fn storage_dtype(_metadata: &Self::Metadata) -> DType {
+            DType::Primitive(PType::I32, Nullability::NonNullable)
         }
 
         fn unpack_native<'a>(

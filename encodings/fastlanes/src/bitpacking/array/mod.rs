@@ -93,17 +93,37 @@ pub(crate) fn validate_block_offsets(
         num_blocks + 1,
         offsets.len()
     );
-    if cfg!(debug_assertions)
-        && let Some(primitive) = offsets.as_opt::<Primitive>()
-        && primitive.buffer_handle().is_on_host()
-    {
-        let max_bit_width = ptype.bit_width() as u64;
-        match_each_unsigned_integer_ptype!(primitive.ptype(), |T| {
-            validate_primitive_offsets(primitive.as_slice::<T>(), max_bit_width, packed_len)
-                .vortex_expect("invalid BitPacked block offsets")
-        })
+    if cfg!(debug_assertions) {
+        validate_host_block_offsets(offsets, ptype, packed_len)
+            .vortex_expect("invalid BitPacked block offsets");
     }
     Ok(())
+}
+
+/// Check that host-resident primitive block `offsets` span `packed_len` bytes, each block a whole
+/// number of 128-byte rows with a bit width supported by `ptype`.
+///
+/// Other offsets are not checked, so decoders must bounds-check them.
+pub(crate) fn validate_host_block_offsets(
+    offsets: &ArrayRef,
+    ptype: PType,
+    packed_len: usize,
+) -> VortexResult<()> {
+    let Some(primitive) = offsets.as_opt::<Primitive>() else {
+        return Ok(());
+    };
+    if !primitive.buffer_handle().is_on_host() {
+        return Ok(());
+    }
+    vortex_ensure!(
+        primitive.ptype().is_unsigned_int(),
+        "Expected unsigned integer block offsets, got {}",
+        primitive.ptype()
+    );
+    let max_bit_width = ptype.bit_width() as u64;
+    match_each_unsigned_integer_ptype!(primitive.ptype(), |T| {
+        validate_primitive_offsets(primitive.as_slice::<T>(), max_bit_width, packed_len)
+    })
 }
 
 /// Check that each block between `boundaries` is a whole number of 128-byte rows of at most
@@ -330,7 +350,11 @@ impl BitPackedData {
         length: usize,
         offset: u16,
     ) -> VortexResult<()> {
-        vortex_ensure!(ptype.is_int(), MismatchedTypes: "integer", ptype);
+        vortex_ensure!(
+            ptype.is_int(),
+            "expected type: integer but instead got {}",
+            ptype
+        );
 
         if let Some(validity_len) = validity.maybe_len() {
             vortex_ensure_eq!(
@@ -437,10 +461,12 @@ impl BitPackedData {
         bit_width: u8,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<BitPackedArray> {
-        let parray: PrimitiveArray = array
-            .clone()
-            .try_downcast::<Primitive>()
-            .map_err(|a| vortex_err!(InvalidArgument: "Bitpacking can only encode primitive arrays, got {}", a.encoding_id()))?;
+        let parray: PrimitiveArray = array.clone().try_downcast::<Primitive>().map_err(|a| {
+            vortex_err!(
+                "Bitpacking can only encode primitive arrays, got {}",
+                a.encoding_id()
+            )
+        })?;
         bitpack_encode(&parray, bit_width, None, ctx)
     }
 
@@ -460,15 +486,17 @@ impl BitPackedData {
         bit_widths: &[u8],
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<BitPackedArray> {
-        let parray: PrimitiveArray = array
-            .clone()
-            .try_downcast::<Primitive>()
-            .map_err(|a| vortex_err!(InvalidArgument: "Bitpacking can only encode primitive arrays, got {}", a.encoding_id()))?;
+        let parray: PrimitiveArray = array.clone().try_downcast::<Primitive>().map_err(|a| {
+            vortex_err!(
+                "Bitpacking can only encode primitive arrays, got {}",
+                a.encoding_id()
+            )
+        })?;
         bitpack_encode_blocked(&parray, bit_widths, None, ctx)
     }
 }
 
-pub trait BitPackedArrayExt: BitPackedArraySlotsExt {
+pub trait BitPackedArrayExt: TypedArrayRef<crate::BitPacked> {
     #[inline]
     fn packed(&self) -> &BufferHandle {
         BitPackedData::packed(self)
@@ -538,7 +566,7 @@ mod test {
     use crate::bitpacking::array::BitPackedArrayExt;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        let session = vortex_array::array_session();
+        let session = VortexSession::empty();
         crate::initialize(&session);
         session
     });
@@ -558,12 +586,7 @@ mod test {
         let uncompressed = PrimitiveArray::from_option_iter(values);
         let packed = BitPackedData::encode(&uncompressed.into_array(), 1, &mut ctx).unwrap();
         let expected = PrimitiveArray::from_option_iter(values);
-        let packed_primitive = packed
-            .as_array()
-            .clone()
-            .execute::<PrimitiveArray>(&mut ctx)
-            .unwrap();
-        assert_arrays_eq!(packed_primitive, expected, &mut ctx);
+        assert_arrays_eq!(packed, expected, &mut ctx);
     }
 
     #[test]
@@ -585,13 +608,8 @@ mod test {
 
         let packed_with_patches = BitPackedData::encode(&parray, 9, &mut ctx).unwrap();
         assert!(packed_with_patches.patches().is_some());
-        let packed_primitive = packed_with_patches
-            .as_array()
-            .clone()
-            .execute::<PrimitiveArray>(&mut ctx)
-            .unwrap();
         assert_arrays_eq!(
-            packed_primitive,
+            packed_with_patches,
             PrimitiveArray::new(values, vortex_array::validity::Validity::NonNullable),
             &mut ctx
         );

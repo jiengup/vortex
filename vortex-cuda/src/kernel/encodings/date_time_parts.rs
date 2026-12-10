@@ -4,15 +4,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cudarc::driver::DeviceRepr;
-use cudarc::driver::PushKernelArg;
 use tracing::instrument;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
 use vortex::array::IntoArray;
 use vortex::array::arrays::ConstantArray;
 use vortex::array::arrays::PrimitiveArray;
-use vortex::array::arrays::TemporalArray;
 use vortex::array::arrays::primitive::PrimitiveDataParts;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::match_each_integer_ptype;
@@ -29,6 +26,9 @@ use vortex::error::vortex_err;
 use vortex::extension::datetime::TimeUnit;
 use vortex::extension::datetime::Timestamp;
 use vortex::scalar::Scalar;
+use vortex::temporal::arrays::TemporalArray;
+use vortex_cuda_driver::DeviceRepr;
+use vortex_cuda_driver::PushKernelArg;
 
 use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
@@ -93,7 +93,9 @@ impl CudaExecute for DateTimePartsExecutor {
             TimeUnit::Microseconds => 1_000_000,
             TimeUnit::Milliseconds => 1_000,
             TimeUnit::Seconds => 1,
-            TimeUnit::Days => vortex_bail!("Cannot decode DateTimeParts with TimeUnit::Days"),
+            TimeUnit::Days => {
+                vortex_bail!("Cannot decode DateTimeParts with TimeUnit::Days")
+            }
         };
 
         let days_canonical = array.days().clone().execute_cuda(ctx).await?;
@@ -162,9 +164,9 @@ where
     } = subseconds.into_data_parts();
 
     // Move buffers to device if not already there
-    let days_device = ctx.ensure_on_device(days_buffer).await?;
-    let seconds_device = ctx.ensure_on_device(seconds_buffer).await?;
-    let subseconds_device = ctx.ensure_on_device(subseconds_buffer).await?;
+    let days_device = ctx.ensure_on_device(days_buffer)?;
+    let seconds_device = ctx.ensure_on_device(seconds_buffer)?;
+    let subseconds_device = ctx.ensure_on_device(subseconds_buffer)?;
 
     // Allocate output buffer
     let mut output_slice = ctx.device_alloc::<i64>(output_len)?;
@@ -189,7 +191,7 @@ where
             .arg(&array_len_u64);
     })?;
 
-    let output_device = CudaDeviceBuffer::new(output_slice);
+    let output_device = CudaDeviceBuffer::new(output_slice)?;
     let output_buffer = BufferHandle::new_device(Arc::new(output_device));
     let output_primitive = PrimitiveArray::from_buffer_handle(output_buffer, PType::I64, validity);
 
@@ -200,10 +202,11 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use rstest::rstest;
     use vortex::array::IntoArray;
     use vortex::array::arrays::PrimitiveArray;
-    use vortex::array::arrays::TemporalArray;
     use vortex::array::assert_arrays_eq;
     use vortex::array::validity::Validity;
     use vortex::buffer::Buffer;
@@ -213,11 +216,19 @@ mod tests {
     use vortex::error::VortexExpect;
     use vortex::error::VortexResult;
     use vortex::extension::datetime::TimeUnit;
+    use vortex::session::VortexSession;
+    use vortex::temporal::arrays::TemporalArray;
     use vortex_array::VortexSessionExecute;
 
     use super::*;
     use crate::CanonicalCudaExt;
     use crate::session::CudaSession;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex::temporal::initialize(&session);
+        session
+    });
 
     fn make_datetimeparts_array(
         days: Vec<i32>,
@@ -279,7 +290,7 @@ mod tests {
         #[case] subseconds: Vec<i64>,
         #[case] time_unit: TimeUnit,
     ) -> VortexResult<()> {
-        let mut ctx = vortex_array::array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
 
@@ -288,7 +299,7 @@ mod tests {
             .execute(dtp_array.clone().into_array(), &mut cuda_ctx)
             .await
             .vortex_expect("GPU decompression failed")
-            .into_host()
+            .into_host(cuda_ctx.execution_ctx())
             .await?
             .into_array();
 
@@ -302,7 +313,7 @@ mod tests {
     /// entirely unsigned components, which is what panicked on `taxi`.
     #[crate::test]
     async fn test_cuda_datetimeparts_unsigned_components() -> VortexResult<()> {
-        let mut ctx = vortex_array::array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
 
@@ -329,7 +340,7 @@ mod tests {
             .execute(dtp_array.clone().into_array(), &mut cuda_ctx)
             .await
             .vortex_expect("GPU decompression failed")
-            .into_host()
+            .into_host(cuda_ctx.execution_ctx())
             .await?
             .into_array();
 
@@ -343,7 +354,7 @@ mod tests {
     /// seconds, which is only decoded correctly if each component keeps its own signedness.
     #[crate::test]
     async fn test_cuda_datetimeparts_mixed_signedness() -> VortexResult<()> {
-        let mut ctx = vortex_array::array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
 
@@ -370,7 +381,7 @@ mod tests {
             .execute(dtp_array.clone().into_array(), &mut cuda_ctx)
             .await
             .vortex_expect("GPU decompression failed")
-            .into_host()
+            .into_host(cuda_ctx.execution_ctx())
             .await?
             .into_array();
 
@@ -381,7 +392,7 @@ mod tests {
 
     #[crate::test]
     async fn test_cuda_datetimeparts_large_array() -> VortexResult<()> {
-        let mut ctx = vortex_array::array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
 
@@ -395,7 +406,7 @@ mod tests {
             .execute(dtp_array.clone().into_array(), &mut cuda_ctx)
             .await
             .vortex_expect("GPU decompression failed")
-            .into_host()
+            .into_host(cuda_ctx.execution_ctx())
             .await?
             .into_array();
 
@@ -406,7 +417,7 @@ mod tests {
 
     #[crate::test]
     async fn test_cuda_datetimeparts_with_nulls() -> VortexResult<()> {
-        let mut ctx = vortex_array::array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
 
@@ -442,7 +453,7 @@ mod tests {
             .execute(dtp_array.clone().into_array(), &mut cuda_ctx)
             .await
             .vortex_expect("GPU decompression failed")
-            .into_host()
+            .into_host(cuda_ctx.execution_ctx())
             .await?
             .into_array();
 

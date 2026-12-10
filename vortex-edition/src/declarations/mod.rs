@@ -13,12 +13,21 @@
 
 pub mod core;
 pub mod preview;
+pub mod unstable;
 
 use crate::EditionDeclaration;
 use crate::EditionFamily;
+use crate::EditionId;
+
+/// The `core` edition enabled for writing by the default Vortex session.
+pub const DEFAULT_CORE_EDITION: EditionId = core::CORE_2026_08_3;
+
+/// The newest `preview` edition. The default Vortex session registers it but does not enable it.
+pub const DEFAULT_PREVIEW_EDITION: EditionId = preview::PREVIEW_2026_11_0;
 
 /// The first-party edition families. Every family must be declared before its editions.
-pub static EDITION_FAMILIES: &[&EditionFamily] = &[&core::FAMILY, &preview::FAMILY];
+pub static EDITION_FAMILIES: &[&EditionFamily] =
+    &[&core::FAMILY, &preview::FAMILY, &unstable::FAMILY];
 
 /// The first-party Vortex edition declarations.
 pub static EDITION_DECLARATIONS: &[&EditionDeclaration] = &[
@@ -30,4 +39,6 @@ pub static EDITION_DECLARATIONS: &[&EditionDeclaration] = &[
     &core::v2026_08_2::DECLARATION,
     &core::v2026_08_3::DECLARATION,
     &preview::v2026_08::DECLARATION,
+    &preview::v2026_11::DECLARATION,
+    &unstable::DECLARATION,
 ];

@@ -32,10 +32,13 @@ pub use typed::*;
 mod erased;
 pub use erased::*;
 
+mod storage_pushdown;
+pub use storage_pushdown::*;
+
 mod options;
 pub use options::*;
 
-pub mod combined;
+pub mod definedness;
 pub mod fns;
 pub mod kernels;
 pub mod proto;

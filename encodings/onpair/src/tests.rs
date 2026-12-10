@@ -5,7 +5,10 @@ use std::sync::LazyLock;
 
 use onpair::CompactDictionaryView;
 use prost::Message;
+use rstest::rstest;
+use vortex_array::ArrayContext;
 use vortex_array::IntoArray;
+use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Constant;
@@ -20,16 +23,24 @@ use vortex_array::assert_arrays_eq;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builders::VarBinBuilder;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::compute::conformance::consistency::test_array_consistency;
+use vortex_array::compute::conformance::filter::test_filter_conformance;
 use vortex_array::compute::conformance::take::test_take_conformance;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::match_each_integer_ptype;
-use vortex_array::scalar_fn::fns::operators::Operator;
+use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_array::serde::SerializeOptions;
+use vortex_array::serde::SerializedArray;
 use vortex_array::test_harness::check_metadata;
 use vortex_array::validity::Validity;
 use vortex_buffer::BufferMut;
+use vortex_buffer::ByteBufferMut;
 use vortex_session::VortexSession;
+use vortex_session::registry::ReadContext;
 
 use crate::DEFAULT_CONFIG;
 use crate::OnPair;
@@ -38,7 +49,12 @@ use crate::OnPairArraySlotsExt;
 use crate::OnPairMetadata;
 use crate::compress::onpair_compress;
 
-static SESSION: LazyLock<VortexSession> = LazyLock::new(vortex_array::array_session);
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    crate::initialize(&session);
+    vortex_aggregates::initialize(&session);
+    session
+});
 
 fn compress_onpair(
     array: &vortex_array::ArrayRef,
@@ -166,26 +182,10 @@ fn test_onpair_roundtrip() -> vortex_error::VortexResult<()> {
     let input = sample_input();
 
     let mut ctx = SESSION.create_execution_ctx();
-    let compressed = onpair_compress(&input.into_array(), DEFAULT_CONFIG, &mut ctx)?;
+    let compressed = onpair_compress(&input.clone().into_array(), DEFAULT_CONFIG, &mut ctx)?;
     assert!(compressed.clone().into_array().is::<OnPair>());
 
-    let decoded = compressed
-        .into_array()
-        .execute::<VarBinViewArray>(&mut ctx)?;
-
-    let mask = decoded.validity()?.execute_mask(decoded.len(), &mut ctx)?;
-    let got: Vec<Option<Vec<u8>>> = (0..decoded.len())
-        .map(|i| mask.value(i).then(|| decoded.bytes_at(i).to_vec()))
-        .collect();
-    assert_eq!(got.len(), 5);
-    assert_eq!(
-        got[0].as_deref(),
-        Some(b"https://www.example.com/page".as_ref())
-    );
-    assert_eq!(
-        got[3].as_deref(),
-        Some(b"ftp://files.example.com/x".as_ref())
-    );
+    assert_arrays_eq!(compressed, input, &mut ctx);
     Ok(())
 }
 
@@ -224,20 +224,15 @@ fn test_onpair_u64_codes_offsets() -> vortex_error::VortexResult<()> {
         &DType::Primitive(PType::U64, Nullability::NonNullable)
     );
 
-    // Canonical decode is byte-identical across the two widths.
-    let narrow_decoded = narrow.into_array().execute::<VarBinViewArray>(&mut ctx)?;
-    let wide_decoded = wide
-        .clone()
-        .into_array()
-        .execute::<VarBinViewArray>(&mut ctx)?;
-    assert_arrays_eq!(&wide_decoded, &narrow_decoded, &mut ctx);
+    // Both widths must decode to the original input.
+    assert_arrays_eq!(wide, sample_input(), &mut ctx);
+    assert_arrays_eq!(narrow, sample_input(), &mut ctx);
 
     // Equality compare drives CodesWindow over the u64 codes_offsets.
     let needle = ConstantArray::new("https://www.example.com/page", wide.len()).into_array();
     let eq = wide
         .into_array()
-        .binary(needle, Operator::Eq)?
-        .execute::<BoolArray>(&mut ctx)?;
+        .compare(needle, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
     assert_arrays_eq!(
         &eq,
         &BoolArray::from_iter([true, false, false, false, true]),
@@ -254,17 +249,8 @@ fn test_onpair_nullable_canonicalize() -> vortex_error::VortexResult<()> {
         DType::Utf8(Nullability::Nullable),
     );
     let mut ctx = SESSION.create_execution_ctx();
-    let arr = onpair_compress(&input.into_array(), DEFAULT_CONFIG, &mut ctx)?;
-    let canonical = arr.into_array().execute::<VarBinViewArray>(&mut ctx)?;
-    let mask = canonical
-        .validity()?
-        .execute_mask(canonical.len(), &mut ctx)?;
-    let got: Vec<Option<Vec<u8>>> = (0..canonical.len())
-        .map(|i| mask.value(i).then(|| canonical.bytes_at(i).to_vec()))
-        .collect();
-    assert_eq!(got[1], None);
-    assert_eq!(got[3], None);
-    assert_eq!(got[4].as_deref(), Some(b"ccccc".as_ref()));
+    let arr = onpair_compress(&input.clone().into_array(), DEFAULT_CONFIG, &mut ctx)?;
+    assert_arrays_eq!(arr, input, &mut ctx);
     Ok(())
 }
 
@@ -312,7 +298,7 @@ fn test_onpair_scalar_at_window() -> vortex_error::VortexResult<()> {
     // Sliced array: `codes_offsets` is narrowed (first boundary > 0), so the
     // point lookup must resolve indices relative to the slice.
     let (start, end) = (700usize, 1300usize);
-    let sliced = arr.slice(start..end)?;
+    let sliced = arr.slice(start..end)?.optimize_ctx(&SESSION)?;
     assert!(sliced.is::<OnPair>(), "slice dropped OnPair encoding");
     for &j in &[0usize, 1, 300, end - start - 1] {
         let got = sliced.execute_scalar(j, &mut ctx)?;
@@ -348,17 +334,7 @@ fn test_onpair_unroll_tail_boundaries(#[case] n: usize) -> vortex_error::VortexR
     );
     let mut ctx = SESSION.create_execution_ctx();
     let arr = onpair_compress(&input.into_array(), DEFAULT_CONFIG, &mut ctx)?;
-    let canonical = arr.into_array().execute::<VarBinViewArray>(&mut ctx)?;
-    let mask = canonical
-        .validity()?
-        .execute_mask(canonical.len(), &mut ctx)?;
-    let got: Vec<Option<Vec<u8>>> = (0..canonical.len())
-        .map(|i| mask.value(i).then(|| canonical.bytes_at(i).to_vec()))
-        .collect();
-    assert_eq!(got.len(), n);
-    for (i, expected) in strings.iter().enumerate() {
-        assert_eq!(got[i].as_deref(), Some(expected.as_bytes()), "n={n}, i={i}");
-    }
+    assert_arrays_eq!(arr, VarBinViewArray::from_iter_str(&strings), &mut ctx);
     Ok(())
 }
 
@@ -371,10 +347,8 @@ fn test_onpair_empty() -> vortex_error::VortexResult<()> {
         DType::Utf8(Nullability::NonNullable),
     );
     let mut ctx = SESSION.create_execution_ctx();
-    let arr = onpair_compress(&input.into_array(), DEFAULT_CONFIG, &mut ctx)?;
-    assert_eq!(arr.len(), 0);
-    let canonical = arr.into_array().execute::<VarBinViewArray>(&mut ctx)?;
-    assert_eq!(canonical.len(), 0);
+    let arr = onpair_compress(&input.clone().into_array(), DEFAULT_CONFIG, &mut ctx)?;
+    assert_arrays_eq!(arr, input, &mut ctx);
     Ok(())
 }
 
@@ -411,8 +385,6 @@ fn test_onpair_filter_shares_dict() -> vortex_error::VortexResult<()> {
     );
     let mut ctx = SESSION.create_execution_ctx();
     let arr = compress_onpair(&varbin.into_array(), &mut ctx)?;
-    let dict_bytes_before = arr.dict_bytes().clone();
-    let dict_offsets_len_before = arr.dict_offsets().len();
 
     // Keep every 7th row.
     let keep: Vec<bool> = (0..n).map(|i| i % 7 == 0).collect();
@@ -434,22 +406,12 @@ fn test_onpair_filter_shares_dict() -> vortex_error::VortexResult<()> {
     let typed = filtered
         .try_downcast::<OnPair>()
         .map_err(|_| vortex_error::vortex_err!("filter result was not OnPair"))?;
-    // Dict must be byte-identical with the input — no retrain, no copy.
-    assert_eq!(typed.dict_bytes().as_slice(), dict_bytes_before.as_slice());
-    assert_eq!(typed.dict_offsets().len(), dict_offsets_len_before);
+    assert_eq!(typed.dict_bytes().as_ptr(), arr.dict_bytes().as_ptr());
+    assert_eq!(typed.dict_bytes().as_slice(), arr.dict_bytes().as_slice());
+    assert_eq!(typed.dict_offsets().len(), arr.dict_offsets().len());
     assert_eq!(typed.len(), expected.len());
 
-    let canonical = typed.into_array().execute::<VarBinViewArray>(&mut ctx)?;
-    let mask = canonical
-        .validity()?
-        .execute_mask(canonical.len(), &mut ctx)?;
-    let got: Vec<Option<Vec<u8>>> = (0..canonical.len())
-        .map(|i| mask.value(i).then(|| canonical.bytes_at(i).to_vec()))
-        .collect();
-    assert_eq!(got.len(), expected.len());
-    for (i, want) in expected.iter().enumerate() {
-        assert_eq!(got[i].as_deref(), Some(want.as_bytes()), "row {i}");
-    }
+    assert_arrays_eq!(typed, VarBinViewArray::from_iter_str(&expected), &mut ctx);
     Ok(())
 }
 
@@ -542,17 +504,7 @@ fn test_onpair_filter_with_narrowed_codes_offsets_u16() -> vortex_error::VortexR
         .map_err(|_| vortex_error::vortex_err!("filter result was not OnPair"))?;
     assert_eq!(typed.len(), expected.len());
 
-    let canonical = typed.into_array().execute::<VarBinViewArray>(&mut ctx)?;
-    let mask = canonical
-        .validity()?
-        .execute_mask(canonical.len(), &mut ctx)?;
-    let got: Vec<Option<Vec<u8>>> = (0..canonical.len())
-        .map(|i| mask.value(i).then(|| canonical.bytes_at(i).to_vec()))
-        .collect();
-    assert_eq!(got.len(), expected.len());
-    for (i, want) in expected.iter().enumerate() {
-        assert_eq!(got[i].as_deref(), Some(want.as_bytes()), "row {i}");
-    }
+    assert_arrays_eq!(typed, VarBinViewArray::from_iter_str(&expected), &mut ctx);
     Ok(())
 }
 
@@ -578,7 +530,11 @@ fn test_onpair_filter_with_narrowed_codes_offsets_u8() -> vortex_error::VortexRe
     let mut filter_ctx = SESSION.create_execution_ctx();
     let filtered = <OnPair as FilterKernel>::filter(arr.as_view(), &mask, &mut filter_ctx)?
         .expect("OnPair filter must return Some");
-    assert_eq!(filtered.len(), n / 2);
+    assert_arrays_eq!(
+        filtered,
+        VarBinViewArray::from_iter_str(strings.iter().step_by(2)),
+        &mut ctx
+    );
     Ok(())
 }
 
@@ -607,7 +563,7 @@ fn test_onpair_slice_canonicalize() -> vortex_error::VortexResult<()> {
     // interior (start>0, end<n), LIMIT-like (start=0, end<n), tail (start>0,
     // end=n), and a near-full window.
     for (start, end) in [(1234usize, 1240usize), (0, 7), (4993, n), (1, n - 1)] {
-        let sliced = arr.clone().slice(start..end)?;
+        let sliced = arr.clone().slice(start..end)?.optimize_ctx(&SESSION)?;
         assert_eq!(sliced.len(), end - start);
         assert!(
             sliced.is::<OnPair>(),
@@ -615,21 +571,11 @@ fn test_onpair_slice_canonicalize() -> vortex_error::VortexResult<()> {
             sliced.encoding_id()
         );
 
-        let canonical = sliced.execute::<VarBinViewArray>(&mut ctx)?;
-        let mask = canonical
-            .validity()?
-            .execute_mask(canonical.len(), &mut ctx)?;
-        let got: Vec<Option<Vec<u8>>> = (0..canonical.len())
-            .map(|i| mask.value(i).then(|| canonical.bytes_at(i).to_vec()))
-            .collect();
-        assert_eq!(got.len(), end - start, "window {start}..{end} length");
-        for (i, want) in strings[start..end].iter().enumerate() {
-            assert_eq!(
-                got[i].as_deref(),
-                Some(want.as_bytes()),
-                "window {start}..{end} row {i}"
-            );
-        }
+        assert_arrays_eq!(
+            sliced,
+            VarBinViewArray::from_iter_str(&strings[start..end]),
+            &mut ctx
+        );
     }
     Ok(())
 }
@@ -677,6 +623,80 @@ fn test_onpair_take_conformance() -> vortex_error::VortexResult<()> {
     Ok(())
 }
 
+/// A repeated probe reads each row's codes boundaries and decoded length through the children's
+/// own probes, so it must match the input in any order, also from a slice.
+#[test]
+fn test_onpair_probe_consistency() -> vortex_error::VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = take_input().into_array();
+    let encoded = compress_onpair(&input, &mut ctx)?.into_array();
+
+    for (array, expected) in [
+        (encoded.clone(), input.clone()),
+        (
+            encoded.slice(7..1_500)?.optimize_ctx(&SESSION)?,
+            input.slice(7..1_500)?,
+        ),
+    ] {
+        assert!(array.is::<OnPair>());
+
+        let mut probe = array.repeated_probe();
+        let order = (0..array.len()).rev().chain((0..array.len()).step_by(13));
+        for index in order {
+            assert_eq!(
+                probe.execute_scalar(index, &mut ctx)?,
+                expected.execute_scalar(index, &mut ctx)?,
+                "row {index}"
+            );
+        }
+
+        test_array_consistency(&array, &mut ctx);
+        test_filter_conformance(&array, &mut ctx);
+    }
+
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::utf8(sample_input())]
+#[case::utf8_nullable(VarBinArray::from_iter(
+    [Some("hello"), None, Some("world"), Some("test"), None],
+    DType::Utf8(Nullability::Nullable),
+))]
+#[case::binary(VarBinArray::from_iter(
+    [b"alpha".as_slice(), b"beta", b"gamma", b"delta", b"epsilon"].map(Some),
+    DType::Binary(Nullability::NonNullable),
+))]
+#[case::binary_nullable(VarBinArray::from_iter(
+    [Some(b"foo".as_slice()), None, Some(b"bar"), None, Some(b"baz")],
+    DType::Binary(Nullability::Nullable),
+))]
+#[case::single(VarBinArray::from_iter(
+    ["single element"].map(Some),
+    DType::Utf8(Nullability::NonNullable),
+))]
+#[case::empty_strings(VarBinArray::from_iter(
+    ["", "test", "", "hello", ""].map(Some),
+    DType::Utf8(Nullability::NonNullable),
+))]
+fn test_onpair_consistency_and_filter_conformance(
+    #[case] varbin: VarBinArray,
+) -> vortex_error::VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let encoded = compress_onpair(&varbin.into_array(), &mut ctx)?.into_array();
+    test_array_consistency(&encoded, &mut ctx);
+    test_filter_conformance(&encoded, &mut ctx);
+    if encoded.len() > 2 {
+        let sliced = encoded
+            .slice(1..encoded.len() - 1)?
+            .optimize_ctx(&SESSION)?;
+        assert!(sliced.is::<OnPair>());
+        test_array_consistency(&sliced, &mut ctx);
+        test_filter_conformance(&sliced, &mut ctx);
+    }
+    Ok(())
+}
+
 /// Take gathers token runs without decoding, retraining or copying the pair dictionary.
 #[test]
 fn test_onpair_take_shares_dict() -> vortex_error::VortexResult<()> {
@@ -700,12 +720,73 @@ fn test_onpair_take_shares_dict() -> vortex_error::VortexResult<()> {
     Ok(())
 }
 
+/// The take kernel ignores null indices, so their values may be anything, even out of bounds.
+#[rstest]
+#[case::gather(300, 2_000, 1)]
+#[case::prefix(1_500, 40, 1)]
+#[case::scattered(1_500, 40, 47)]
+#[case::decode_all(1_500, 2_000, 1)]
+fn test_dict_over_onpair_null_indices_out_of_bounds(
+    #[case] len: u32,
+    #[case] range: u32,
+    #[case] stride: u32,
+) -> vortex_error::VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let input = take_input();
+    let arr = compress_onpair(&input.clone().into_array(), &mut ctx)?;
+    let valid = (0..len).map(|i| i % 3 != 0).collect::<Vec<_>>();
+    let selected = (0..len).map(|i| (i % range) * stride);
+    let values = selected
+        .clone()
+        .zip(&valid)
+        .map(|(row, &valid)| if valid { row } else { u32::MAX })
+        .collect::<BufferMut<u32>>();
+    let indices = PrimitiveArray::new(values.freeze(), Validity::from_iter(valid.iter().copied()))
+        .into_array();
+    let dict = DictArray::try_new(indices, arr.into_array())?.into_array();
+
+    let in_bounds = selected
+        .zip(&valid)
+        .map(|(row, &valid)| valid.then_some(row));
+    let expected = input
+        .into_array()
+        .take(PrimitiveArray::from_option_iter(in_bounds).into_array())?;
+    assert_arrays_eq!(dict, expected, &mut ctx);
+    Ok(())
+}
+
+/// A periodic sample can see a single row even when the full take spans the dictionary.
+#[test]
+fn test_dict_over_onpair_with_periodic_indices() -> vortex_error::VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let rows = 16_385u32;
+    let input = VarBinArray::from_iter(
+        (0..rows).map(|row| Some(format!("https://example.com/items/{row}"))),
+        DType::Utf8(Nullability::NonNullable),
+    )
+    .into_array();
+    let encoded = compress_onpair(&input, &mut ctx)?.into_array();
+
+    for range in [41, rows] {
+        let codes = PrimitiveArray::from_iter((0..rows).map(|i| {
+            if i.is_multiple_of(16) {
+                rows - 1
+            } else {
+                (i % range) * 151 % rows
+            }
+        }))
+        .into_array();
+        let dict = DictArray::try_new(codes.clone(), encoded.clone())?.into_array();
+        assert_arrays_eq!(dict, input.take(codes)?, &mut ctx);
+    }
+    Ok(())
+}
+
 /// A dictionary whose values are OnPair takes through the kernel instead of decoding every value.
 #[test]
 fn test_dict_over_onpair_uses_take_kernel() -> vortex_error::VortexResult<()> {
-    let session = vortex_array::array_session();
-    crate::initialize(&session);
-    let mut ctx = session.create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     let values = take_input();
     let onpair = compress_onpair(&values.clone().into_array(), &mut ctx)?;
@@ -714,5 +795,112 @@ fn test_dict_over_onpair_uses_take_kernel() -> vortex_error::VortexResult<()> {
 
     let expected = values.into_array().take(codes)?;
     assert_arrays_eq!(dict, expected, &mut ctx);
+    Ok(())
+}
+
+/// A sparse dictionary over OnPair values appends through the take kernel, with null and repeated
+/// codes, after the values already in the builder.
+#[test]
+fn test_sparse_dict_over_onpair_appends_to_builder() -> vortex_error::VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = take_input();
+    let onpair = compress_onpair(&values.clone().into_array(), &mut ctx)?;
+    let codes =
+        PrimitiveArray::from_option_iter([Some(1999u32), None, Some(0), Some(7), Some(1999)])
+            .into_array();
+    let dict = DictArray::try_new(codes.clone(), onpair.into_array())?.into_array();
+
+    let mut builder =
+        VarBinBuilder::<i32>::new_in(DType::Utf8(Nullability::Nullable), ctx.allocator());
+    builder.append_value("prefix");
+    dict.append_to_builder(&mut builder, &mut ctx)?;
+
+    let mut expected =
+        VarBinBuilder::<i32>::new_in(DType::Utf8(Nullability::Nullable), ctx.allocator());
+    expected.append_value("prefix");
+    values
+        .into_array()
+        .take(codes)?
+        .append_to_builder(&mut expected, &mut ctx)?;
+    assert_arrays_eq!(
+        builder.finish_into_varbin(),
+        expected.finish_into_varbin(),
+        &mut ctx
+    );
+    Ok(())
+}
+
+/// Regression for #11420: the `onpair` crate grows the codes from empty, and the compressed array
+/// must not keep the spare capacity of their last growth.
+#[rstest::rstest]
+#[case::str_len_64(64)]
+#[case::str_len_80(80)]
+#[case::str_len_160(160)]
+fn codes_buffer_has_little_spare_capacity(
+    #[case] str_len: usize,
+) -> vortex_error::VortexResult<()> {
+    let mut x: u64 = 1;
+    let strings: Vec<String> = (0..8192)
+        .map(|_| {
+            (0..str_len / 16)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    format!("{x:016x}")
+                })
+                .collect()
+        })
+        .collect();
+    let array = VarBinViewArray::from_iter_str(strings.iter().map(String::as_str)).into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+    let onpair = compress_onpair(&array, &mut ctx)?;
+
+    let codes = onpair
+        .as_view()
+        .codes()
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?
+        .into_buffer::<u16>();
+    drop(onpair);
+    let codes = codes
+        .try_into_mut()
+        .map_err(|_| vortex_error::vortex_err!("codes buffer is still shared"))?;
+    let spare = codes.capacity() - codes.len();
+    assert!(
+        spare <= codes.len() / 4,
+        "{} codes have {spare} codes of spare capacity",
+        codes.len()
+    );
+    Ok(())
+}
+
+/// A corrupt array tree can hold an OnPair node without children (issue
+/// #12682). Decoding it must return an error rather than panic.
+#[test]
+fn test_onpair_decode_rejects_missing_children() -> vortex_error::VortexResult<()> {
+    let array_ctx = ArrayContext::empty();
+    let primitive = PrimitiveArray::from_iter([1u8, 2, 3]).into_array();
+    let mut bytes = ByteBufferMut::empty();
+    for buffer in primitive.serialize(&array_ctx, &SESSION, &SerializeOptions::default())? {
+        bytes.extend_from_slice(&buffer);
+    }
+    let serialized = SerializedArray::try_from(bytes.freeze())?;
+    assert_eq!(serialized.nchildren(), 0);
+
+    // Resolve the node's encoding index to OnPair instead of Primitive.
+    let err = serialized
+        .decode(
+            &DType::Utf8(Nullability::NonNullable),
+            3,
+            &ReadContext::new([VTable::id(&OnPair)]),
+            &SESSION,
+        )
+        .err()
+        .ok_or_else(|| vortex_error::vortex_err!("decoding without children must fail"))?;
+    assert!(
+        err.to_string().contains("Expected 4 or 5 children, got 0"),
+        "unexpected error: {err}"
+    );
     Ok(())
 }

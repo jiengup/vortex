@@ -12,9 +12,10 @@ pub use self::vtable::Variant;
 pub use self::vtable::VariantArray;
 
 pub(crate) fn initialize(session: &vortex_session::VortexSession) {
-    vtable::initialize(session);
+    compute::rules::register_parent_rules(session);
 }
 
+pub use self::vtable::merge_typed_scalar_as_variant;
 use crate::ArrayRef;
 use crate::array::Array;
 use crate::array::ArrayParts;
@@ -76,32 +77,32 @@ impl Array<Variant> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
     use vortex_mask::Mask;
+    use vortex_session::VortexSession;
 
     use crate::ArrayRef;
     use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
-    use crate::array_session;
     use crate::arrays::BoolArray;
     use crate::arrays::ChunkedArray;
     use crate::arrays::ConstantArray;
     use crate::arrays::PrimitiveArray;
-    use crate::arrays::StructArray;
     use crate::arrays::VariantArray;
     use crate::arrays::variant::VariantArraySlotsExt;
     use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
+    use crate::compute::conformance::consistency::test_scalar_probe_consistency;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
-    use crate::dtype::PType;
-    use crate::expr::root;
-    use crate::expr::variant_get;
     use crate::scalar::Scalar;
-    use crate::scalar_fn::fns::variant_get::VariantPath;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     fn core_storage(len: usize) -> ArrayRef {
         ConstantArray::new(
@@ -136,7 +137,7 @@ mod tests {
     }
 
     fn execute_variant(array: ArrayRef) -> VortexResult<VariantArray> {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let Canonical::Variant(variant) = array.execute::<Canonical>(&mut ctx)? else {
             return Err(vortex_err!("expected canonical variant array"));
         };
@@ -154,8 +155,7 @@ mod tests {
         let shredded = array
             .shredded()
             .ok_or_else(|| vortex_err!("expected shredded child"))?;
-        let mut ctx = array_session().create_execution_ctx();
-        let shredded = shredded.clone().execute::<PrimitiveArray>(&mut ctx)?;
+        let mut ctx = SESSION.create_execution_ctx();
         let expected_shredded_array = if let Some(values) = expected_shredded
             .iter()
             .copied()
@@ -176,7 +176,7 @@ mod tests {
     ) -> VortexResult<()> {
         assert_eq!(array.len(), expected_core.len());
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         for (idx, expected) in expected_core.iter().enumerate() {
             let scalar = array.core_storage().execute_scalar(idx, &mut ctx)?;
             let variant = scalar.as_variant();
@@ -204,6 +204,7 @@ mod tests {
         assert_eq!(variant.len(), 2);
         assert_eq!(variant.core_storage().dtype(), core_storage.dtype());
         assert!(variant.shredded().is_none());
+        assert_variant_core_rows(&variant, &[Some(1), Some(1)])?;
 
         Ok(())
     }
@@ -229,6 +230,7 @@ mod tests {
         );
         assert_eq!(variant.as_ref().slot_name(0), "core_storage");
         assert_eq!(variant.as_ref().slot_name(1), "shredded");
+        assert_variant_rows(&variant, &[Some(1); 3], &[Some(10), Some(20), Some(30)])?;
 
         Ok(())
     }
@@ -268,7 +270,7 @@ mod tests {
         let shredded = PrimitiveArray::from_option_iter([Some(10i32), Some(20), None]).into_array();
         let variant = VariantArray::try_new(core_storage, Some(shredded))?;
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         for (idx, expected) in [Some(10i32), None, Some(3)].into_iter().enumerate() {
             let scalar = variant.execute_scalar(idx, &mut ctx)?;
             let variant = scalar.as_variant();
@@ -283,6 +285,15 @@ mod tests {
             }
         }
 
+        test_scalar_probe_consistency(&variant.into_array(), &mut ctx);
+
+        Ok(())
+    }
+
+    #[test]
+    fn scalar_probe_without_shredded_storage() -> VortexResult<()> {
+        let variant = VariantArray::try_new(core_storage(5), None)?.into_array();
+        test_scalar_probe_consistency(&variant, &mut SESSION.create_execution_ctx());
         Ok(())
     }
 
@@ -370,82 +381,5 @@ mod tests {
         let masked = execute_variant(variant.into_array().mask(mask)?)?;
 
         assert_variant_core_rows(&masked, &[Some(1), None, None, Some(4)])
-    }
-
-    #[test]
-    fn variant_get_keeps_valid_shredded_rows_for_matching_dtype() -> VortexResult<()> {
-        let mut ctx = array_session().create_execution_ctx();
-        let core_storage = row_storage([1, 2, 3])?;
-        let shredded = StructArray::try_from_iter([(
-            "a",
-            PrimitiveArray::from_iter([10i32, 20, 30]).into_array(),
-        )])?;
-        let variant = VariantArray::try_new(core_storage, Some(shredded.into_array()))?;
-        let expr = variant_get(
-            root(),
-            VariantPath::field("a"),
-            Some(DType::Primitive(PType::I32, Nullability::NonNullable)),
-        );
-
-        let result = variant
-            .into_array()
-            .apply(&expr)?
-            .execute::<PrimitiveArray>(&mut array_session().create_execution_ctx())?;
-
-        assert_arrays_eq!(
-            result,
-            PrimitiveArray::from_option_iter([Some(10i32), Some(20), Some(30)]),
-            &mut ctx
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn variant_get_treats_value_and_typed_value_as_logical_field_names() -> VortexResult<()> {
-        let mut ctx = array_session().create_execution_ctx();
-        let core_storage = row_storage([1, 2, 3])?;
-        let shredded = StructArray::try_from_iter([
-            (
-                "value",
-                PrimitiveArray::from_iter([10i32, 20, 30]).into_array(),
-            ),
-            (
-                "typed_value",
-                PrimitiveArray::from_iter([40i32, 50, 60]).into_array(),
-            ),
-        ])?;
-        let variant = VariantArray::try_new(core_storage, Some(shredded.into_array()))?;
-
-        let value_expr = variant_get(
-            root(),
-            VariantPath::field("value"),
-            Some(DType::Primitive(PType::I32, Nullability::NonNullable)),
-        );
-        let value_result = variant
-            .clone()
-            .into_array()
-            .apply(&value_expr)?
-            .execute::<PrimitiveArray>(&mut array_session().create_execution_ctx())?;
-        assert_arrays_eq!(
-            value_result,
-            PrimitiveArray::from_option_iter([Some(10i32), Some(20), Some(30)]),
-            &mut ctx
-        );
-
-        let typed_value_expr = variant_get(
-            root(),
-            VariantPath::field("typed_value"),
-            Some(DType::Primitive(PType::I32, Nullability::NonNullable)),
-        );
-        let typed_value_result = variant
-            .into_array()
-            .apply(&typed_value_expr)?
-            .execute::<PrimitiveArray>(&mut array_session().create_execution_ctx())?;
-        assert_arrays_eq!(
-            typed_value_result,
-            PrimitiveArray::from_option_iter([Some(40i32), Some(50), Some(60)]),
-            &mut ctx
-        );
-        Ok(())
     }
 }

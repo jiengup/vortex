@@ -6,61 +6,17 @@ use std::ops::Range;
 use vortex_error::VortexResult;
 
 use crate::ExecutionCtx;
-use crate::IntoArray;
 use crate::arrays::PrimitiveArray;
-use crate::dtype::IntegerPType;
+use crate::arrays::fixed_width;
 use crate::dtype::NativePType;
 use crate::dtype::UnsignedPType;
-use crate::match_each_integer_ptype;
-use crate::match_each_native_ptype;
 use crate::patches::PATCH_CHUNK_SIZE;
 use crate::patches::Patches;
-use crate::validity::Validity;
 
 impl PrimitiveArray {
+    /// Replaces the values and validity at the patch indices.
     pub fn patch(self, patches: &Patches, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
-        let patch_indices = patches.indices().clone().execute::<PrimitiveArray>(ctx)?;
-        let patch_values = patches.values().clone().execute::<PrimitiveArray>(ctx)?;
-
-        let patch_validity = patch_values.validity()?;
-        let patched_validity = self.validity()?.patch(
-            self.len(),
-            patches.offset(),
-            &patch_indices.clone().into_array(),
-            &patch_validity,
-            ctx,
-        )?;
-        Ok(match_each_integer_ptype!(patch_indices.ptype(), |I| {
-            match_each_native_ptype!(self.ptype(), |T| {
-                self.patch_typed::<T, I>(
-                    patch_indices,
-                    patches.offset(),
-                    patch_values,
-                    patched_validity,
-                )
-            })
-        }))
-    }
-
-    fn patch_typed<T, I>(
-        self,
-        patch_indices: PrimitiveArray,
-        patch_indices_offset: usize,
-        patch_values: PrimitiveArray,
-        patched_validity: Validity,
-    ) -> Self
-    where
-        T: NativePType,
-        I: IntegerPType,
-    {
-        let mut own_values = self.into_buffer_mut::<T>();
-
-        let patch_indices = patch_indices.as_slice::<I>();
-        let patch_values = patch_values.as_slice::<T>();
-        for (idx, value) in itertools::zip_eq(patch_indices, patch_values) {
-            own_values[idx.as_() - patch_indices_offset] = *value;
-        }
-        Self::new(own_values, patched_validity)
+        fixed_width::patch(self, patches, ctx)
     }
 }
 
@@ -132,13 +88,17 @@ pub fn patch_chunk<T, I, C>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use vortex_buffer::buffer;
+    use vortex_session::VortexSession;
 
     use super::*;
     use crate::VortexSessionExecute;
-    use crate::array_session;
     use crate::assert_arrays_eq;
     use crate::validity::Validity;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     /// Regression: patch_chunk must not OOB when chunk_offsets (chunk granularity)
     /// reference more patches than patches_indices (element granularity) contains.
@@ -164,21 +124,27 @@ mod tests {
             3,
         );
 
-        // Spot-check: patch index 4 (first in range) should be applied.
-        assert_ne!(
-            decoded_values[usize::try_from(patches_indices[4]).unwrap() - PATCH_CHUNK_SIZE],
-            0.0
-        );
+        let mut expected = vec![0.0; PATCH_CHUNK_SIZE];
+        for (index, value) in [
+            (40, 500.0),
+            (50, 600.0),
+            (60, 700.0),
+            (70, 800.0),
+            (80, 900.0),
+            (90, 1_000.0),
+        ] {
+            expected[index] = value;
+        }
+        assert_eq!(decoded_values, expected);
     }
 
     #[test]
     fn patch_sliced() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let input = PrimitiveArray::new(buffer![2u32; 10], Validity::AllValid);
         let sliced = input.slice(2..8).unwrap();
-        let sliced_primitive = sliced.execute::<PrimitiveArray>(&mut ctx).unwrap();
         assert_arrays_eq!(
-            sliced_primitive,
+            sliced,
             PrimitiveArray::new(buffer![2u32; 6], Validity::AllValid),
             &mut ctx
         );

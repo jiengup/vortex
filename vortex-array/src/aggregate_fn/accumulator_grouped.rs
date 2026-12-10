@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::mem;
+
 use arrow_buffer::ArrowNativeType;
 use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
@@ -21,7 +23,6 @@ use crate::aggregate_fn::AggregateFn;
 use crate::aggregate_fn::AggregateFnRef;
 use crate::aggregate_fn::AggregateFnVTable;
 use crate::aggregate_fn::DynAccumulator;
-use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::arrays::ChunkedArray;
 use crate::arrays::FixedSizeListArray;
 use crate::arrays::ListViewArray;
@@ -32,7 +33,7 @@ use crate::builders::builder_with_capacity_in;
 use crate::builtins::ArrayBuiltins;
 use crate::columnar::AnyColumnar;
 use crate::dtype::DType;
-use crate::executor::max_iterations;
+use crate::dtype::NativePType;
 use crate::match_each_integer_ptype;
 
 /// Reference-counted type-erased grouped accumulator.
@@ -254,16 +255,22 @@ impl<V: AggregateFnVTable> DynGroupedAccumulator for GroupedAccumulator<V> {
         match canonical {
             Canonical::List(groups) => self.accumulate_grouped_array(groups.into(), ctx),
             Canonical::FixedSizeList(groups) => self.accumulate_grouped_array(groups.into(), ctx),
-            _ => vortex_panic!("We checked the DType above, so this should never happen"),
+            _ => {
+                vortex_panic!("We checked the DType above, so this should never happen")
+            }
         }
     }
 
     fn flush(&mut self) -> VortexResult<ArrayRef> {
-        let mut states = std::mem::take(&mut self.partials);
-        if states.len() == 1 {
-            return Ok(states.pop().vortex_expect("checked one partial"));
+        if self.partials.len() == 1 {
+            return Ok(self.partials.pop().vortex_expect("checked one partial"));
         }
-        Ok(ChunkedArray::try_new(states, self.dtypes.partial_dtype.clone())?.into_array())
+        // Pass the `Vec` itself so that this shares the `try_new` instance of other callers.
+        Ok(ChunkedArray::try_new(
+            mem::take(&mut self.partials),
+            self.dtypes.partial_dtype.clone(),
+        )?
+        .into_array())
     }
 
     fn finish(&mut self) -> VortexResult<ArrayRef> {
@@ -289,12 +296,10 @@ impl<V: AggregateFnVTable> GroupedAccumulator<V> {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
         let mut elements = groups.elements().clone();
-        let session = ctx.session().clone();
-
-        for _ in 0..max_iterations() {
+        for _ in 0..ctx.max_iterations() {
             // Try a registered grouped kernel for the current element encoding.
-            if let Some(kernel) = session
-                .aggregate_fns()
+            if let Some(kernel) = ctx
+                .aggregate_kernels()
                 .find_grouped_encoding_kernel(elements.encoding_id(), self.aggregate_fn.id())
             {
                 // SAFETY: we assume that elements execution is safe
@@ -307,8 +312,8 @@ impl<V: AggregateFnVTable> GroupedAccumulator<V> {
             }
 
             // Try a grouped kernel for the current aggregate regardless of element encoding.
-            if let Some(kernel) = session
-                .aggregate_fns()
+            if let Some(kernel) = ctx
+                .aggregate_kernels()
                 .find_grouped_kernel(self.aggregate_fn.id())
             {
                 // SAFETY: we preserve the grouped shape and validity while replacing the
@@ -358,8 +363,13 @@ impl<V: AggregateFnVTable> GroupedAccumulator<V> {
                 let group = grouped.elements().slice(offset..offset + size)?;
                 accumulator.accumulate(&group, ctx)?;
                 states.append_scalar(&accumulator.flush()?)?;
-            } else {
+            } else if self.dtypes.partial_dtype.is_nullable() {
                 states.append_null()
+            } else {
+                // Non-nullable partial dtypes (such as `Count` and `NullCount`) cannot hold a null
+                // entry, so flush the empty accumulator state instead (e.g. `Count` = 0, matching
+                // an empty list).
+                states.append_scalar(&accumulator.flush()?)?;
             }
         }
 
@@ -384,22 +394,33 @@ fn list_view_group_ranges(
     let sizes = groups.sizes().cast(offsets.dtype().clone())?;
 
     let ranges = match_each_integer_ptype!(offsets.dtype().as_ptype(), |O| {
-        let offsets = offsets.clone().execute::<Buffer<O>>(ctx)?;
-        let sizes = sizes.execute::<Buffer<O>>(ctx)?;
-        offsets
-            .as_ref()
-            .iter()
-            .zip(sizes.as_ref().iter())
-            .map(|(offset, size)| {
-                (
-                    offset.to_usize().vortex_expect("Offset value is not usize"),
-                    size.to_usize().vortex_expect("Size value is not usize"),
-                )
-            })
-            .collect::<Vec<_>>()
-    });
+        execute_group_ranges::<O>(offsets, sizes, ctx)
+    })?;
 
     Ok(GroupRanges::ListView { ranges })
+}
+
+fn execute_group_ranges<O: NativePType + ArrowNativeType>(
+    offsets: &ArrayRef,
+    sizes: ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Vec<(usize, usize)>> {
+    let offsets = offsets.clone().execute::<Buffer<O>>(ctx)?;
+    let sizes = sizes.execute::<Buffer<O>>(ctx)?;
+    Ok(collect_group_ranges(&offsets, &sizes))
+}
+
+fn collect_group_ranges<O: ArrowNativeType>(offsets: &[O], sizes: &[O]) -> Vec<(usize, usize)> {
+    offsets
+        .iter()
+        .zip(sizes)
+        .map(|(offset, size)| {
+            (
+                offset.to_usize().vortex_expect("Offset value is not usize"),
+                size.to_usize().vortex_expect("Size value is not usize"),
+            )
+        })
+        .collect()
 }
 
 fn fixed_size_list_group_ranges(groups: &FixedSizeListArray) -> GroupRanges {
@@ -411,24 +432,135 @@ fn fixed_size_list_group_ranges(groups: &FixedSizeListArray) -> GroupRanges {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+    use vortex_session::registry::CachedId;
 
     use crate::ArrayRef;
+    use crate::Columnar;
+    use crate::ExecutionCtx;
     use crate::IntoArray;
+    use crate::VortexSessionExecute;
+    use crate::aggregate_fn::AggregateArgs;
+    use crate::aggregate_fn::AggregateFnId;
+    use crate::aggregate_fn::AggregateFnVTable;
     use crate::aggregate_fn::DynGroupedAccumulator;
+    use crate::aggregate_fn::EmptyOptions;
     use crate::aggregate_fn::GroupedAccumulator;
-    use crate::aggregate_fn::NumericalAggregateOpts;
-    use crate::aggregate_fn::fns::count::Count;
     use crate::arrays::Chunked;
     use crate::arrays::PrimitiveArray;
+    use crate::assert_arrays_eq;
     use crate::dtype::DType;
     use crate::dtype::Nullability::NonNullable;
     use crate::dtype::PType;
+    use crate::scalar::Scalar;
 
-    fn accumulator() -> VortexResult<GroupedAccumulator<Count>> {
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    static ROW_COUNT_ID: CachedId = CachedId::new("test.row_count");
+
+    /// A minimal aggregate counting rows, so these tests need no concrete aggregate function.
+    #[derive(Clone, Debug)]
+    struct RowCount;
+
+    impl AggregateFnVTable for RowCount {
+        type Options = EmptyOptions;
+        type Partial = u64;
+
+        fn id(&self) -> AggregateFnId {
+            *ROW_COUNT_ID
+        }
+
+        fn deserialize(
+            &self,
+            _metadata: &[u8],
+            _session: &VortexSession,
+        ) -> VortexResult<Self::Options> {
+            Ok(EmptyOptions)
+        }
+
+        fn return_dtype(&self, _options: &Self::Options, _input_dtype: &DType) -> Option<DType> {
+            Some(DType::Primitive(PType::U64, NonNullable))
+        }
+
+        fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
+            self.return_dtype(options, input_dtype)
+        }
+
+        fn empty_partial(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+        ) -> VortexResult<Self::Partial> {
+            Ok(0)
+        }
+
+        fn partial_from_scalar(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            scalar: &Scalar,
+        ) -> VortexResult<Self::Partial> {
+            Ok(scalar.as_primitive().typed_value::<u64>().unwrap_or(0))
+        }
+
+        fn merge_partials(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            first: Self::Partial,
+            second: Self::Partial,
+        ) -> VortexResult<Self::Partial> {
+            Ok(first + second)
+        }
+
+        fn to_scalar(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            partial: &Self::Partial,
+        ) -> VortexResult<Scalar> {
+            Ok(Scalar::primitive(*partial, NonNullable))
+        }
+
+        fn is_saturated(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            _partial: &Self::Partial,
+        ) -> bool {
+            false
+        }
+
+        fn accumulate(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            partial: &mut Self::Partial,
+            batch: &Columnar,
+            _ctx: &mut ExecutionCtx,
+        ) -> VortexResult<()> {
+            *partial += batch.len() as u64;
+            Ok(())
+        }
+
+        fn finalize(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            partials: ArrayRef,
+        ) -> VortexResult<ArrayRef> {
+            Ok(partials)
+        }
+
+        fn finalize_scalar(
+            &self,
+            args: AggregateArgs<'_, Self::Options>,
+            partial: &Self::Partial,
+        ) -> VortexResult<Scalar> {
+            self.to_scalar(args, partial)
+        }
+    }
+
+    fn accumulator() -> VortexResult<GroupedAccumulator<RowCount>> {
         GroupedAccumulator::try_new(
-            Count,
-            NumericalAggregateOpts::default(),
+            RowCount,
+            EmptyOptions,
             DType::Primitive(PType::I32, NonNullable),
         )
     }
@@ -459,6 +591,12 @@ mod tests {
 
         assert!(flushed.is::<Chunked>());
         assert_eq!(flushed.len(), 4);
+        assert_arrays_eq!(
+            &flushed,
+            &state([1, 2, 3, 4]),
+            &mut SESSION.create_execution_ctx()
+        );
+        assert!(accumulator.flush()?.is_empty());
         Ok(())
     }
 
@@ -470,6 +608,7 @@ mod tests {
 
         assert!(flushed.is::<Chunked>());
         assert!(flushed.is_empty());
+        assert_eq!(flushed.dtype(), &DType::Primitive(PType::U64, NonNullable));
         Ok(())
     }
 }

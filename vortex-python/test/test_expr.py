@@ -3,6 +3,7 @@
 
 """Coverage for the expression builders exposed by :mod:`vortex.expr`."""
 
+import datetime
 import pickle
 from collections.abc import Callable
 from typing import cast
@@ -84,8 +85,11 @@ BUILDERS: dict[str, Callable[[], Expr]] = {
     "merge": lambda: ve.merge([ve.select(["name"]), ve.select(["age"])]),
     "merge_rightmost": lambda: ve.merge([ve.select(["name"]), ve.select(["name"])], duplicate_handling="rightmost"),
     "list_contains": lambda: ve.list_contains(ve.column("scores"), 5),
+    "in_list": lambda: ve.in_list(ve.column("age"), [25, 30]),
     "list_length": lambda: ve.list_length(ve.column("scores")),
     "list_sum": lambda: ve.list_sum(ve.column("scores")),
+    "change_time_unit": lambda: ve.change_time_unit(ve.column("ts"), "ms"),
+    "date_at_time": lambda: ve.date_at_time(ve.column("date"), ve.column("time"), "ms"),
     "list_sum_nans": lambda: ve.list_sum(ve.column("scores"), skip_nans=False),
     "case_when": lambda: ve.case_when([(ve.gt(ve.column("age"), 30), "old")], else_value="young"),
     "case_when_no_else": lambda: ve.case_when([(ve.gt(ve.column("age"), 30), "old")]),
@@ -102,21 +106,10 @@ def test_builder_returns_expr(name: str) -> None:
     assert isinstance(BUILDERS[name](), Expr)
 
 
-# `CaseWhen::serialize` is deliberately disabled in vortex-array pending a stable wire format, so
-# `case_when` expressions cannot cross a process boundary yet.
-NOT_SERIALIZABLE = {"case_when", "case_when_no_else"}
-
-
-@pytest.mark.parametrize("name", sorted(set(BUILDERS) - NOT_SERIALIZABLE))
+@pytest.mark.parametrize("name", sorted(BUILDERS))
 def test_builder_round_trips_through_proto(name: str) -> None:
     expr = BUILDERS[name]()
     assert str(ve.deserialize(expr.serialize())) == str(expr)
-
-
-@pytest.mark.parametrize("name", sorted(NOT_SERIALIZABLE))
-def test_unserializable_builder_reports_clearly(name: str) -> None:
-    with pytest.raises(RuntimeError, match="serial"):
-        _ = BUILDERS[name]().serialize()
 
 
 def test_variant_get_paths() -> None:
@@ -132,8 +125,58 @@ def test_variant_get_rejects_bad_path() -> None:
         _ = ve.variant_get(ve.column("payload"), [1.5])  # ty: ignore[invalid-argument-type]
 
 
+def test_temporal_expressions_reject_unknown_options() -> None:
+    date, time = ve.column("date"), ve.column("time")
+    with pytest.raises(ValueError, match="unit"):
+        ve.date_at_time(date, time, "fortnight")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="unit"):
+        ve.date_at_time(date, time, "days")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="rounding"):
+        ve.change_time_unit(ve.column("ts"), "ms", rounding="nearest")  # ty: ignore[invalid-argument-type]
+
+
+def test_date_at_time_combines_temporal_columns() -> None:
+    dates = pa.array([-1, 0, None, 2], type=pa.date32())
+    times = pa.array([1_500_000, 0, 0, None], type=pa.time64("us"))
+    rows = vx.array(pa.StructArray.from_arrays([dates, times], names=["date", "time"]))
+
+    expr = ve.date_at_time(ve.column("date"), ve.column("time"), "ms")
+    timestamps = rows.apply(expr).to_arrow_array()
+    assert timestamps.type == pa.timestamp("ms")
+    assert timestamps.cast(pa.int64()).to_pylist() == [-86_398_500, 0, None, None]
+
+
+def test_date_at_time_accepts_time_literals() -> None:
+    dates = vx.array(pa.array([0, 86_400_000, None], type=pa.date64()))
+    time = datetime.time(9, 30, 0, 125_000)
+    timestamps = dates.apply(ve.date_at_time(ve.root(), time, "ms")).to_arrow_array()
+    assert timestamps.cast(pa.int64()).to_pylist() == [34_200_125, 120_600_125, None]
+
+
+def test_temporal_expression_execution() -> None:
+    seconds = vx.array(pa.array([1, -2], type=pa.timestamp("s")))
+    milliseconds = seconds.apply(ve.change_time_unit(ve.root(), "ms", rounding="exact")).to_arrow_array()
+    assert milliseconds.type == pa.timestamp("ms")
+    assert milliseconds.cast(pa.int64()).to_pylist() == [1000, -2000]
+
+    nanoseconds = vx.array(pa.array([1_500_000_000, -1_500_000_000], type=pa.timestamp("ns")))
+    rounded = nanoseconds.apply(ve.change_time_unit(ve.root(), "s", rounding="floor")).to_arrow_array()
+    assert rounded.type == pa.timestamp("s")
+    assert rounded.cast(pa.int64()).to_pylist() == [1, -2]
+
+
+def test_temporal_literal_uses_scalar_conversion() -> None:
+    literal = ve.literal(vx.timestamp("ms"), datetime.date(1970, 1, 2))
+    timestamp = vx.array([0]).apply(literal).to_arrow_array()
+    assert timestamp.type == pa.timestamp("ms")
+    assert timestamp.cast(pa.int64()).to_pylist() == [86_400_000]
+
+
 def test_ext_storage_returns_expr() -> None:
-    assert isinstance(ve.ext_storage(ve.column("ts")), Expr)
+    expr = ve.ext_storage(ve.column("ts"))
+    assert isinstance(expr, Expr)
+    source = vx.array(pa.table({"ts": pa.array([42, None, -1], type=pa.timestamp("us"))}))
+    assert source.apply(expr).to_arrow_array(combine_chunks=True) == pa.array([42, None, -1], type=pa.int64())
 
 
 def test_merge_rejects_unknown_duplicate_handling() -> None:
@@ -209,14 +252,61 @@ def test_arithmetic_and_list_functions(people: vx.VortexFile) -> None:
     assert column_values(people, ve.get_item("city", ve.column("nested"))) == ["Paris", "Berlin", "Paris", "Lima"]
 
 
-def test_case_when_semantics(people: vx.VortexFile) -> None:
-    expr = ve.case_when([(ve.gt(ve.column("age"), 40), "senior"), (ve.gt(ve.column("age"), 26), "mid")], "junior")
-    assert column_values(people, expr) == ["mid", "junior", "junior", "senior"]
+@pytest.mark.parametrize(
+    "values,default,sql",
+    [
+        ([30, 57], [True, False, None, True], [True, False, None, True]),
+        ([30, None], [True, False, None, False], [True, None, None, None]),
+        ([None, 30], [True, False, None, False], [True, None, None, None]),
+        ([None], [False, False, None, False], [None, None, None, None]),
+        ([], [False, False, False, False], [False, False, None, False]),
+        (None, [None, None, None, None], [None, None, None, None]),
+    ],
+)
+def test_list_membership_null_semantics(
+    people: vx.VortexFile,
+    values: list[int | None] | None,
+    default: list[bool | None],
+    sql: list[bool | None],
+):
+    members = ve.literal(vx.list_(vx.int_(64, nullable=True), nullable=True), values)
+    age = ve.column("age")
+    assert column_values(people, ve.list_contains(members, age)) == default
+    expr = ve.in_list(age, members)
+    assert column_values(people, expr) == sql
+    assert column_values(people, ve.deserialize(expr.serialize())) == sql
+    assert column_values(people, ~expr) == [None if value is None else not value for value in sql]
+
+
+@pytest.mark.parametrize("members", [[30, None], [None, 30]])
+def test_in_list_python_list_filter(people: vx.VortexFile, members: list[int | None]):
+    expr = ve.in_list(ve.column("age"), members)
+    assert names(people, expr) == ["Alice"]
+    assert names(people, ~expr) == []
+    assert names(people, ~ve.in_list(ve.column("age"), [30])) == ["Bob", "Charlie"]
+
+
+def test_in_list_large_set_and_strings(people: vx.VortexFile):
+    assert names(people, ve.in_list(ve.column("age"), list(range(1000)))) == ["Alice", "Bob", "Charlie"]
+    assert names(people, ve.in_list(ve.column("name"), ["Alice", "Charlie"])) == ["Alice", "Charlie"]
+
+
+@pytest.mark.parametrize("else_value", ["junior", None])
+def test_case_when_semantics(people: vx.VortexFile, else_value: str | None) -> None:
+    expr = ve.case_when([(ve.gt(ve.column("age"), 40), "senior"), (ve.gt(ve.column("age"), 26), "mid")], else_value)
+    for restored in (expr, ve.deserialize(expr.serialize()), cast(Expr, pickle.loads(pickle.dumps(expr)))):
+        assert column_values(people, restored) == ["mid", else_value, else_value, "senior"]
 
 
 def test_select_exclude(people: vx.VortexFile) -> None:
     table = people.scan(ve.select_exclude(["scores", "nested"])).read_all().to_arrow_table()
     assert table.column_names == ["name", "age"]
+    assert table.to_pylist() == [
+        {"name": "Alice", "age": 30},
+        {"name": "Bob", "age": 25},
+        {"name": "alfred", "age": None},
+        {"name": "Charlie", "age": 57},
+    ]
 
 
 # --------------------------------------------------------------------------------------
@@ -265,8 +355,8 @@ def test_serialize_is_stable() -> None:
 @pytest.mark.parametrize("value", [1_705_320_000_000_000_123, None])
 @pytest.mark.parametrize(("target", "offset_seconds"), [("America/New_York", 18_000), ("+05:30", -19_800)])
 def test_replace_time_zone_constant(value, target, offset_seconds):
-    dtype = vx.timestamp("ns", nullable=value is None)
-    expression = ve.replace_time_zone(ve.literal(dtype, value), target)
+    timestamp = vx.array(pa.array([value], type=pa.timestamp("ns")))
+    expression = ve.replace_time_zone(ve.literal(timestamp.dtype, timestamp.scalar_at(0)), target)
     expected_value = None if value is None else value + offset_seconds * 1_000_000_000
     expected = pa.array([expected_value] * 3, type=pa.timestamp("ns", tz=target))
     actual = vx.array(pa.array([0, 1, 2])).apply(expression).to_arrow_array()

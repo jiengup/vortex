@@ -12,8 +12,9 @@ use crate::array::ArrayView;
 use crate::arrays::VarBinView;
 use crate::arrays::VarBinViewArray;
 use crate::dtype::DType;
-use crate::scalar_fn::fns::cast::CastKernel;
-use crate::scalar_fn::fns::cast::CastReduce;
+use crate::kernel::SupportsFn;
+use crate::scalar_fn::builtin::cast::CastKernel;
+use crate::scalar_fn::builtin::cast::CastReduce;
 use crate::validity::Validity;
 
 fn build_with_validity(
@@ -52,6 +53,11 @@ impl CastReduce for VarBinView {
 }
 
 impl CastKernel for VarBinView {
+    fn supports(_supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
+        // Only a change of nullability: Utf8 and Binary do not convert into each other.
+        (source.is_utf8() || source.is_binary()) && source.eq_ignore_nullability(target)
+    }
+
     fn cast(
         array: ArrayView<'_, VarBinView>,
         dtype: &DType,
@@ -81,12 +87,13 @@ mod tests {
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::VarBinViewArray;
+    use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::compute::conformance::cast::test_cast_conformance;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(crate::array_session);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[rstest]
     #[case(
@@ -109,7 +116,11 @@ mod tests {
         let varbin = VarBinViewArray::from_iter(vec![Some("a"), Some("b"), Some("c")], source);
 
         let res = varbin.into_array().cast(target.clone());
-        assert_eq!(res.unwrap().dtype(), &target);
+        assert_arrays_eq!(
+            res.unwrap(),
+            VarBinViewArray::from_iter([Some("a"), Some("b"), Some("c")], target),
+            &mut SESSION.create_execution_ctx()
+        );
     }
 
     #[rstest]

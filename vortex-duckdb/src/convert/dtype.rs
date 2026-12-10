@@ -24,6 +24,8 @@
 //! | `Struct` | `STRUCT` |
 //! | `Decimal` | `DECIMAL` |
 //! | `List` | `LIST` |
+//! | `FixedSizeList` | `ARRAY` |
+//! | `Map` | `MAP` |
 //! | `Date` | `DATE` |
 //! | `Time` | `TIME` |
 //! | `Timestamp` | `TIMESTAMP` |
@@ -86,7 +88,9 @@ impl FromLogicalType for DType {
         nullability: Nullability,
     ) -> VortexResult<DType> {
         Ok(match logical_type.as_type_id() {
-            DUCKDB_TYPE::DUCKDB_TYPE_INVALID => vortex_bail!("invalid duckdb type"),
+            DUCKDB_TYPE::DUCKDB_TYPE_INVALID => {
+                vortex_bail!("invalid duckdb type")
+            }
             DUCKDB_TYPE::DUCKDB_TYPE_SQLNULL => DType::Null,
             DUCKDB_TYPE::DUCKDB_TYPE_BOOLEAN => DType::Bool(nullability),
             DUCKDB_TYPE::DUCKDB_TYPE_TINYINT => DType::Primitive(I8, nullability),
@@ -97,8 +101,12 @@ impl FromLogicalType for DType {
             DUCKDB_TYPE::DUCKDB_TYPE_USMALLINT => DType::Primitive(U16, nullability),
             DUCKDB_TYPE::DUCKDB_TYPE_UINTEGER => DType::Primitive(U32, nullability),
             DUCKDB_TYPE::DUCKDB_TYPE_UBIGINT => DType::Primitive(U64, nullability),
-            DUCKDB_TYPE::DUCKDB_TYPE_HUGEINT => vortex_bail!("I128 is not in Vortex type system"),
-            DUCKDB_TYPE::DUCKDB_TYPE_UHUGEINT => vortex_bail!("U128 is not in Vortex type system"),
+            DUCKDB_TYPE::DUCKDB_TYPE_HUGEINT => {
+                vortex_bail!("I128 is not in Vortex type system")
+            }
+            DUCKDB_TYPE::DUCKDB_TYPE_UHUGEINT => {
+                vortex_bail!("U128 is not in Vortex type system")
+            }
             DUCKDB_TYPE::DUCKDB_TYPE_FLOAT => DType::Primitive(F32, nullability),
             DUCKDB_TYPE::DUCKDB_TYPE_DOUBLE => DType::Primitive(F64, nullability),
             DUCKDB_TYPE::DUCKDB_TYPE_VARCHAR => DType::Utf8(nullability),
@@ -137,6 +145,10 @@ impl FromLogicalType for DType {
             DUCKDB_TYPE::DUCKDB_TYPE_TIMESTAMP_NS => {
                 DType::Extension(Timestamp::new(TimeUnit::Nanoseconds, nullability).erased())
             }
+            DUCKDB_TYPE::DUCKDB_TYPE_TIMESTAMP_TZ_NS => DType::Extension(
+                Timestamp::new_with_tz(TimeUnit::Nanoseconds, Some("UTC".into()), nullability)
+                    .erased(),
+            ),
             DUCKDB_TYPE::DUCKDB_TYPE_ARRAY => {
                 let child_type = logical_type.array_child_type();
                 DType::FixedSizeList(
@@ -174,21 +186,14 @@ impl FromLogicalType for DType {
             DUCKDB_TYPE::DUCKDB_TYPE_GEOMETRY => {
                 let crs = logical_type.geometry_crs().map(|crs| crs.to_string());
                 DType::Extension(
-                    ExtDType::<WellKnownBinary>::try_new(
-                        SpatialMetadata { crs },
-                        DType::Binary(nullability),
-                    )?
-                    .erased(),
+                    ExtDType::<WellKnownBinary>::try_new(SpatialMetadata::new(crs), nullability)?
+                        .erased(),
                 )
             }
             DUCKDB_TYPE::DUCKDB_TYPE_VARIANT => DType::Variant(nullability),
             DUCKDB_TYPE::DUCKDB_TYPE_UUID => DType::Extension(
-                ExtDType::<Uuid>::try_with_vtable(
-                    Uuid,
-                    UuidMetadata::default(),
-                    uuid_storage_dtype(nullability),
-                )?
-                .erased(),
+                ExtDType::<Uuid>::try_with_vtable(Uuid, UuidMetadata::default(), nullability)?
+                    .erased(),
             ),
             other @ (DUCKDB_TYPE::DUCKDB_TYPE_TIME_TZ
             | DUCKDB_TYPE::DUCKDB_TYPE_INTERVAL
@@ -242,6 +247,9 @@ impl TryFrom<&DType> for LogicalType {
             }
             DType::Utf8(_) => DUCKDB_TYPE::DUCKDB_TYPE_VARCHAR,
             DType::Binary(_) => DUCKDB_TYPE::DUCKDB_TYPE_BLOB,
+            DType::FixedSizeBinary(..) => {
+                vortex_bail!("Vortex FixedSizeBinary isn't supported yet")
+            }
             DType::List(element_dtype, _) => {
                 let element_logical_type = LogicalType::try_from(element_dtype.as_ref())?;
                 return LogicalType::list_type(element_logical_type);
@@ -253,10 +261,16 @@ impl TryFrom<&DType> for LogicalType {
             DType::Struct(struct_type, _) => {
                 return LogicalType::try_from(struct_type);
             }
-            DType::Map(..) => vortex_bail!("Vortex Map isn't supported"),
+            DType::Map(map_dtype, _) => {
+                let key_logical_type = LogicalType::try_from(&map_dtype.key_dtype())?;
+                let value_logical_type = LogicalType::try_from(&map_dtype.value_dtype())?;
+                return LogicalType::map_type(&key_logical_type, &value_logical_type);
+            }
             // TODO(connor): Union
             DType::Union(..) => vortex_bail!("Vortex Union isn't supported"),
-            DType::Variant(_) => vortex_bail!("Vortex Variant array aren't supported"),
+            DType::Variant(_) => {
+                vortex_bail!("Vortex Variant array aren't supported")
+            }
             DType::Extension(ext_dtype) => {
                 // Handle first-party extension types that have DuckDB equivalents.
                 if let Some(temporal) = ext_dtype.metadata_opt::<AnyTemporal>() {
@@ -277,7 +291,7 @@ impl TryFrom<&DType> for LogicalType {
                     .or_else(|| ext_dtype.metadata_opt::<MultiPolygon>())
                     .or_else(|| ext_dtype.metadata_opt::<WellKnownBinary>())
                 {
-                    return LogicalType::geometry_type(spatial_metadata.crs.as_deref());
+                    return LogicalType::geometry_type(spatial_metadata.get_crs());
                 }
 
                 vortex_bail!("Unsupported extension type \"{}\"", ext_dtype.id());
@@ -286,14 +300,6 @@ impl TryFrom<&DType> for LogicalType {
 
         Ok(LogicalType::new(duckdb_type))
     }
-}
-
-fn uuid_storage_dtype(nullability: Nullability) -> DType {
-    DType::FixedSizeList(
-        Arc::new(DType::Primitive(U8, Nullability::NonNullable)),
-        16,
-        nullability,
-    )
 }
 
 fn temporal_to_duckdb(temporal: TemporalMetadata) -> VortexResult<LogicalType> {
@@ -305,17 +311,17 @@ fn temporal_to_duckdb(temporal: TemporalMetadata) -> VortexResult<LogicalType> {
             TimeUnit::Seconds => DUCKDB_TYPE::DUCKDB_TYPE_TIMESTAMP_S,
             _ => vortex_bail!("Invalid TimeUnit {} for timestamp", unit),
         },
-        // TIMESTAMP_TZ's timezone is a display unit, time is stored in UTC
-        // microseconds
-        TemporalMetadata::Timestamp(unit, Some(_)) => {
-            if unit != &TimeUnit::Microseconds {
-                vortex_bail!(
-                    "Invalid TimeUnit {} for timestamp_tz, must be Microseconds",
-                    unit
-                );
-            }
-            DUCKDB_TYPE::DUCKDB_TYPE_TIMESTAMP_TZ
-        }
+        // DuckDB's `TIMESTAMP_TZ` and `TIMESTAMP_TZ_NS` carry no per-column time zone, so export
+        // keeps the UTC instant and drops the zone. Pushed filters mirror this via
+        // `normalize_time_zone`.
+        TemporalMetadata::Timestamp(unit, Some(_)) => match unit {
+            TimeUnit::Nanoseconds => DUCKDB_TYPE::DUCKDB_TYPE_TIMESTAMP_TZ_NS,
+            TimeUnit::Microseconds => DUCKDB_TYPE::DUCKDB_TYPE_TIMESTAMP_TZ,
+            _ => vortex_bail!(
+                "Invalid TimeUnit {} for timestamp_tz, must be Microseconds or Nanoseconds",
+                unit
+            ),
+        },
         TemporalMetadata::Date(unit) => match unit {
             TimeUnit::Days => DUCKDB_TYPE::DUCKDB_TYPE_DATE,
             _ => vortex_bail!("Invalid TimeUnit {} for date", unit),
@@ -325,6 +331,9 @@ fn temporal_to_duckdb(temporal: TemporalMetadata) -> VortexResult<LogicalType> {
             TimeUnit::Nanoseconds => DUCKDB_TYPE::DUCKDB_TYPE_TIME_NS,
             _ => vortex_bail!("Invalid TimeUnit {} for time", unit),
         },
+        TemporalMetadata::Duration(_) => {
+            vortex_bail!("DuckDB does not support Duration extension type")
+        }
     };
 
     Ok(LogicalType::new(duckdb_type))
@@ -379,7 +388,9 @@ impl TryFrom<PType> for LogicalType {
             U64 => LogicalType::new(DUCKDB_TYPE::DUCKDB_TYPE_UBIGINT),
             F32 => LogicalType::new(DUCKDB_TYPE::DUCKDB_TYPE_FLOAT),
             F64 => LogicalType::new(DUCKDB_TYPE::DUCKDB_TYPE_DOUBLE),
-            PType::F16 => return Err(vortex_err!("F16 type not supported in DuckDB")),
+            PType::F16 => {
+                return Err(vortex_err!("F16 type not supported in DuckDB"));
+            }
         })
     }
 }
@@ -490,6 +501,17 @@ mod tests {
             logical_type.as_type_id(),
             cpp::DUCKDB_TYPE::DUCKDB_TYPE_STRUCT
         );
+        assert_eq!(logical_type.struct_type_child_count(), 2);
+        assert_eq!(logical_type.struct_child_name(0).to_string(), "field1");
+        assert_eq!(logical_type.struct_child_name(1).to_string(), "field2");
+        assert_eq!(
+            logical_type.struct_child_type(0).as_type_id(),
+            cpp::DUCKDB_TYPE::DUCKDB_TYPE_INTEGER
+        );
+        assert_eq!(
+            logical_type.struct_child_type(1).as_type_id(),
+            cpp::DUCKDB_TYPE::DUCKDB_TYPE_VARCHAR
+        );
     }
 
     #[test]
@@ -513,6 +535,7 @@ mod tests {
             logical_type.as_type_id(),
             cpp::DUCKDB_TYPE::DUCKDB_TYPE_STRUCT
         );
+        assert_eq!(logical_type.struct_type_child_count(), 0);
     }
 
     #[test]
@@ -526,6 +549,7 @@ mod tests {
             logical_type.as_type_id(),
             cpp::DUCKDB_TYPE::DUCKDB_TYPE_DECIMAL
         );
+        assert_eq!(logical_type.as_decimal(), (18, 4));
     }
 
     #[test]
@@ -537,6 +561,10 @@ mod tests {
         assert_eq!(
             logical_type.as_type_id(),
             cpp::DUCKDB_TYPE::DUCKDB_TYPE_LIST
+        );
+        assert_eq!(
+            logical_type.list_child_type().as_type_id(),
+            cpp::DUCKDB_TYPE::DUCKDB_TYPE_INTEGER
         );
     }
 
@@ -597,25 +625,6 @@ mod tests {
     }
 
     #[test]
-    fn test_timestamp_with_timezone() {
-        use vortex::extension::datetime::TimeUnit;
-
-        let dtype = DType::Extension(
-            Timestamp::new_with_tz(
-                TimeUnit::Microseconds,
-                Some("UTC".into()),
-                Nullability::NonNullable,
-            )
-            .erased(),
-        );
-
-        assert_eq!(
-            LogicalType::try_from(&dtype).unwrap().as_type_id(),
-            cpp::DUCKDB_TYPE::DUCKDB_TYPE_TIMESTAMP_TZ
-        );
-    }
-
-    #[test]
     fn test_temporal_extension_invalid_time_units() {
         use vortex::extension::datetime::TimeUnit;
 
@@ -628,16 +637,25 @@ mod tests {
         let dtype =
             DType::Extension(Time::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased());
         assert!(LogicalType::try_from(&dtype).is_err());
+
+        // Invalid zoned TIMESTAMP time unit
+        let dtype = DType::Extension(
+            Timestamp::new_with_tz(
+                TimeUnit::Milliseconds,
+                Some("UTC".into()),
+                Nullability::NonNullable,
+            )
+            .erased(),
+        );
+        assert!(LogicalType::try_from(&dtype).is_err());
     }
 
     #[test]
     fn test_geometry_roundtrip() -> VortexResult<()> {
         let vortex_geometry = DType::Extension(
             ExtDType::<WellKnownBinary>::try_new(
-                SpatialMetadata {
-                    crs: Some("EPSG:4326".to_string()),
-                },
-                DType::Binary(Nullability::NonNullable),
+                SpatialMetadata::new(Some("EPSG:4326".to_string())),
+                Nullability::NonNullable,
             )?
             .erased(),
         );
@@ -665,13 +683,8 @@ mod tests {
         use vortex::encodings::uuid::Uuid;
         use vortex::encodings::uuid::UuidMetadata;
 
-        let storage = DType::FixedSizeList(
-            Arc::new(DType::Primitive(PType::U8, Nullability::NonNullable)),
-            16,
-            nullability,
-        );
         let vortex_uuid = DType::Extension(
-            ExtDType::<Uuid>::try_with_vtable(Uuid, UuidMetadata::default(), storage)?.erased(),
+            ExtDType::<Uuid>::try_with_vtable(Uuid, UuidMetadata::default(), nullability)?.erased(),
         );
 
         let duckdb_uuid = LogicalType::try_from(&vortex_uuid)?;
@@ -689,6 +702,7 @@ mod tests {
         struct TestExt;
         impl ExtVTable for TestExt {
             type Metadata = EmptyMetadata;
+            type StoredMetadata = Self::Metadata;
             type NativeValue<'a> = &'a str;
 
             #[expect(clippy::disallowed_methods, reason = "test-only id")]
@@ -700,12 +714,20 @@ mod tests {
                 Ok(vec![])
             }
 
-            fn deserialize_metadata(&self, _data: &[u8]) -> VortexResult<Self::Metadata> {
+            fn deserialize_metadata(&self, _data: &[u8]) -> VortexResult<Self::StoredMetadata> {
                 Ok(EmptyMetadata)
             }
 
-            fn validate_dtype(_ext_dtype: &ExtDType<Self>) -> VortexResult<()> {
-                Ok(())
+            fn metadata_from_storage(
+                &self,
+                stored_metadata: Self::StoredMetadata,
+                _storage_dtype: &DType,
+            ) -> VortexResult<Self::Metadata> {
+                Ok(stored_metadata)
+            }
+
+            fn storage_dtype(_metadata: &Self::Metadata) -> DType {
+                DType::Primitive(PType::I32, Nullability::NonNullable)
             }
 
             fn unpack_native<'a>(
@@ -716,12 +738,9 @@ mod tests {
             }
         }
 
-        let ext_dtype = ExtDType::<TestExt>::try_new(
-            EmptyMetadata,
-            DType::Primitive(PType::I32, Nullability::NonNullable),
-        )
-        .unwrap()
-        .erased();
+        let ext_dtype = ExtDType::<TestExt>::try_new(EmptyMetadata, Nullability::NonNullable)
+            .unwrap()
+            .erased();
         let dtype = DType::Extension(ext_dtype);
 
         assert!(LogicalType::try_from(&dtype).is_err());

@@ -10,8 +10,11 @@ use arrow_array::RecordBatch;
 use arrow_select::concat::concat_batches;
 use futures::StreamExt;
 use futures::TryStreamExt;
+use itertools::Itertools;
 use parquet::arrow::AsyncArrowWriter;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
+use parquet::arrow::arrow_reader::ArrowReaderMetadata;
+use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::ParquetRecordBatchStream;
 use parquet::file::metadata::KeyValue;
 use parquet::file::metadata::ParquetMetaData;
@@ -21,6 +24,7 @@ use tokio::fs::OpenOptions;
 use tokio::fs::create_dir_all;
 use tokio::io::AsyncWriteExt;
 use tracing::Instrument;
+use tracing::debug;
 use tracing::info;
 use tracing::trace;
 use vortex::VortexSessionDefault;
@@ -40,6 +44,7 @@ use vortex::array::stream::ArrayStreamExt;
 use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::dtype::DType;
 use vortex::dtype::FieldPath;
+use vortex::dtype::Nullability;
 use vortex::dtype::StructFields;
 use vortex::dtype::extension::ExtDType;
 use vortex::dtype::extension::ExtDTypeRef;
@@ -67,6 +72,10 @@ use crate::CompactionStrategy;
 use crate::Format;
 use crate::SESSION;
 use crate::utils::file::idempotent_async;
+use crate::utils::parquet::LOCAL_ROW_GROUP_ROWS;
+use crate::utils::parquet::has_current_layout;
+use crate::utils::parquet::is_zstd;
+use crate::utils::parquet::parquet_writer_properties;
 
 /// Memory budget per concurrent conversion stream in GB. This is somewhat arbitary.
 const MEMORY_PER_STREAM_GB: u64 = 4;
@@ -85,7 +94,7 @@ fn calculate_concurrency() -> usize {
     let max_concurrency = get_available_parallelism().unwrap_or(1) as u64;
     let concurrency = (available_gb / MEMORY_PER_STREAM_GB).clamp(MIN_CONCURRENCY, max_concurrency);
 
-    info!(
+    debug!(
         "Available memory: {}GB, maximum concurrency is: {}",
         available_gb, concurrency
     );
@@ -141,13 +150,16 @@ pub async fn parquet_to_vortex_chunks_with_batch_size(
         .ok_or_else(|| anyhow::anyhow!("cannot convert an empty Parquet file"))?;
     let combined = concat_batches(&schema, &batches)?;
 
-    let mut chunks = Vec::with_capacity(combined.num_rows().div_ceil(batch_size));
-    for start in (0..combined.num_rows()).step_by(batch_size) {
+    let dtype = SESSION.arrow().from_arrow_schema(schema.as_ref())?;
+    let chunks = (0..combined.num_rows()).step_by(batch_size).map(|start| {
         let len = batch_size.min(combined.num_rows() - start);
-        chunks.push(record_batch_to_vortex(combined.slice(start, len))?);
-    }
-
-    Ok(ChunkedArray::from_iter(chunks))
+        record_batch_to_vortex(combined.slice(start, len))
+    });
+    let expected_nchunks = combined.num_rows().div_ceil(batch_size);
+    Ok(chunks.process_results(|chunks| {
+        // SAFETY: every batch is a slice of `combined` and is converted using the same schema.
+        unsafe { ChunkedArray::new_unchecked_sized(chunks, dtype, expected_nchunks) }
+    })?)
 }
 
 /// Convert one Arrow [`RecordBatch`] into a canonical Vortex array.
@@ -177,27 +189,94 @@ pub fn parquet_to_vortex_stream(
     })
 }
 
+/// How many row groups of one Parquet file to decode concurrently.
+///
+/// Each in-flight row group is held fully decoded, so the count is bounded by the per-stream
+/// memory budget ([`MEMORY_PER_STREAM_GB`]) divided by the largest row group's uncompressed size,
+/// and by the available parallelism. Files with row groups too large to decode two at a time
+/// return 1 and keep the batch-at-a-time streaming path.
+fn row_group_decode_concurrency(metadata: &ParquetMetaData) -> usize {
+    let largest_row_group = metadata
+        .row_groups()
+        .iter()
+        .map(|row_group| u64::try_from(row_group.total_byte_size()).unwrap_or(u64::MAX))
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let budget = MEMORY_PER_STREAM_GB * 1024 * 1024 * 1024;
+    let fits = usize::try_from(budget / largest_row_group).unwrap_or(usize::MAX);
+    fits.min(get_available_parallelism().unwrap_or(1))
+        .min(metadata.num_row_groups())
+        .max(1)
+}
+
+/// Decode a Parquet file's row groups concurrently, yielding canonical Vortex chunks in file order.
+///
+/// A single [`ParquetRecordBatchStream`] decodes on one thread, so a large fact table would
+/// otherwise convert at the speed of one core while the parallel compressor waits for input.
+/// Each row group gets its own reader over the shared footer `metadata`, and at most
+/// `concurrency` decoded row groups are held in memory at once.
+fn parquet_row_groups_to_vortex_stream(
+    parquet_path: PathBuf,
+    metadata: ArrowReaderMetadata,
+    concurrency: usize,
+) -> impl futures::Stream<Item = VortexResult<ArrayRef>> {
+    let num_row_groups = metadata.metadata().num_row_groups();
+    futures::stream::iter(0..num_row_groups)
+        .map(move |row_group| {
+            let parquet_path = parquet_path.clone();
+            let metadata = metadata.clone();
+            tokio::spawn(async move {
+                let file = File::open(parquet_path)
+                    .await
+                    .map_err(|e| vortex_err!(External: e))?;
+                let reader = ParquetRecordBatchStreamBuilder::new_with_metadata(file, metadata)
+                    .with_row_groups(vec![row_group])
+                    .build()
+                    .map_err(|e| vortex_err!(External: e))?;
+                parquet_to_vortex_stream(reader)
+                    .try_collect::<Vec<_>>()
+                    .await
+            })
+        })
+        .buffered(concurrency)
+        .map(|joined| joined.map_err(|e| vortex_err!(External: e))?)
+        .map_ok(|chunks| futures::stream::iter(chunks.into_iter().map(Ok)))
+        .try_flatten()
+}
+
 /// Convert a single Parquet file to Vortex format using streaming.
 ///
 /// Streams data directly from Parquet to Vortex without loading the entire file into memory.
+/// Row groups are decoded in parallel, within the per-stream memory budget.
 pub async fn convert_parquet_file_to_vortex(
     parquet_path: &Path,
     output_path: &Path,
     compaction: CompactionStrategy,
 ) -> anyhow::Result<()> {
-    let file = File::open(parquet_path).await?;
-    let builder = ParquetRecordBatchStreamBuilder::new(file).await?;
+    let mut file = File::open(parquet_path).await?;
+    let metadata = ArrowReaderMetadata::load_async(&mut file, ArrowReaderOptions::new()).await?;
 
     // GeoParquet geometry tagging.
-    let spatial_columns = geoparquet_columns(builder.metadata());
+    let spatial_columns = geoparquet_columns(metadata.metadata());
     let dtype = tag_spatial_dtype(
         SESSION
             .arrow()
-            .from_arrow_schema(builder.schema().as_ref())?,
+            .from_arrow_schema(metadata.schema().as_ref())?,
         &spatial_columns,
     )?;
-    let stream = parquet_to_vortex_stream(builder.build()?)
-        .map(move |chunk| chunk.and_then(|chunk| tag_spatial_array(chunk, &spatial_columns)));
+    let concurrency = row_group_decode_concurrency(metadata.metadata());
+    let stream = if concurrency > 1 {
+        StreamExt::boxed(parquet_row_groups_to_vortex_stream(
+            parquet_path.to_path_buf(),
+            metadata,
+            concurrency,
+        ))
+    } else {
+        let reader = ParquetRecordBatchStreamBuilder::new_with_metadata(file, metadata).build()?;
+        StreamExt::boxed(parquet_to_vortex_stream(reader))
+    }
+    .map(move |chunk| chunk.and_then(|chunk| tag_spatial_array(chunk, &spatial_columns)));
 
     let mut output_file = OpenOptions::new()
         .write(true)
@@ -352,17 +431,25 @@ pub async fn write_parquet_as_vortex(
 }
 
 /// Add GeoParquet `geo` file metadata to externally-sourced parquet we don't generate (e.g. SpatialBench `zone`).
+///
+/// The file is rewritten with the shared Parquet settings, in local row groups, unless it already
+/// has the metadata, zstd, no row group larger than a local one, and the current layout version.
+/// So a file tagged before a change of the shared settings is written again too.
 pub async fn add_geoparquet_metadata(
     parquet_path: &Path,
     geoparquet_json: &str,
 ) -> anyhow::Result<()> {
     let builder = ParquetRecordBatchStreamBuilder::new(File::open(parquet_path).await?).await?;
-    let already_tagged = builder
-        .metadata()
+    let metadata = builder.metadata();
+    let already_tagged = metadata
         .file_metadata()
         .key_value_metadata()
         .is_some_and(|kvs| kvs.iter().any(|kv| kv.key == "geo"));
-    if already_tagged {
+    let local_row_groups = metadata
+        .row_groups()
+        .iter()
+        .all(|row_group| row_group.num_rows() <= LOCAL_ROW_GROUP_ROWS as i64);
+    if already_tagged && is_zstd(metadata) && local_row_groups && has_current_layout(metadata) {
         return Ok(());
     }
 
@@ -370,7 +457,12 @@ pub async fn add_geoparquet_metadata(
     let mut reader = builder.build()?;
 
     let tmp_path = parquet_path.with_extension("parquet.tmp");
-    let mut writer = AsyncArrowWriter::try_new(File::create(&tmp_path).await?, schema, None)?;
+    // The settings every benchmark writes, not parquet-rs's defaults (no compression).
+    let props = parquet_writer_properties()
+        .set_max_row_group_row_count(Some(LOCAL_ROW_GROUP_ROWS))
+        .build();
+    let mut writer =
+        AsyncArrowWriter::try_new(File::create(&tmp_path).await?, schema, Some(props))?;
     while let Some(batch) = reader.try_next().await? {
         writer.write(&batch).await?;
     }
@@ -400,12 +492,9 @@ fn geoparquet_columns(metadata: &ParquetMetaData) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-/// The erased `vortex.st.wkb` extension dtype over a binary `storage` dtype.
-fn wkb_ext_dtype(storage: &DType) -> VortexResult<ExtDTypeRef> {
-    Ok(
-        ExtDType::<WellKnownBinary>::try_new(SpatialMetadata { crs: None }, storage.clone())?
-            .erased(),
-    )
+/// The erased `vortex.st.wkb` extension dtype with `nullability`.
+fn wkb_ext_dtype(nullability: Nullability) -> VortexResult<ExtDTypeRef> {
+    Ok(ExtDType::<WellKnownBinary>::try_new(SpatialMetadata::default(), nullability)?.erased())
 }
 
 /// Re-type the named binary columns of a struct `dtype` as `vortex.st.wkb`, so the column
@@ -423,7 +512,7 @@ fn tag_spatial_dtype(dtype: DType, spatial_columns: &HashSet<String>) -> VortexR
         .zip(fields.fields())
         .map(|(name, field)| {
             if spatial_columns.contains(name.as_ref()) && field.is_binary() {
-                Ok(DType::Extension(wkb_ext_dtype(&field)?))
+                Ok(DType::Extension(wkb_ext_dtype(field.nullability())?))
             } else {
                 Ok(field)
             }
@@ -451,7 +540,7 @@ fn tag_spatial_array(chunk: ArrayRef, spatial_columns: &HashSet<String>) -> Vort
     let mut tagged = Vec::with_capacity(names.len());
     for (name, field) in names.iter().zip(struct_array.iter_unmasked_fields()) {
         if spatial_columns.contains(name.as_ref()) && field.dtype().is_binary() {
-            let ext = wkb_ext_dtype(field.dtype())?;
+            let ext = wkb_ext_dtype(field.dtype().nullability())?;
             let little_endian = wkb_field_to_little_endian(field, &mut ctx)?;
             tagged.push(ExtensionArray::try_new(ext, little_endian)?.into_array());
         } else {
@@ -494,4 +583,144 @@ fn wkb_field_to_little_endian(field: &ArrayRef, ctx: &mut ExecutionCtx) -> Vorte
         })
         .collect::<VortexResult<_>>()?;
     Ok(VarBinViewArray::from_iter_nullable_bin(little_endian).into_array())
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::Int64Array;
+    use arrow_schema::DataType;
+    use arrow_schema::Field;
+    use arrow_schema::Schema;
+    use parquet::arrow::ArrowWriter;
+    use parquet::basic::Compression;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::reader::FileReader as _;
+    use parquet::file::reader::SerializedFileReader;
+
+    use super::*;
+    use crate::utils::parquet::LAYOUT_KEY;
+    use crate::utils::parquet::LAYOUT_VERSION;
+
+    #[tokio::test]
+    async fn geoparquet_tagging_rewrites_an_uncompressed_file_with_zstd() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("zone.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(0..1000))],
+        )?;
+        let mut writer = ArrowWriter::try_new(fs::File::create(&path)?, schema, None)?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        add_geoparquet_metadata(&path, "{}").await?;
+
+        let reader = SerializedFileReader::new(fs::File::open(&path)?)?;
+        let metadata = reader.metadata();
+        assert!(matches!(
+            metadata.row_group(0).column(0).compression(),
+            Compression::ZSTD(_)
+        ));
+        assert_eq!(metadata.file_metadata().num_rows(), 1000);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn geoparquet_tagging_rewrites_large_row_groups_as_local_ones() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("zone.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(0..200_000))],
+        )?;
+        // Tagged, zstd, and in the current layout, but in one row group larger than a local one.
+        let props = parquet_writer_properties()
+            .set_max_row_group_row_count(Some(1024 * 1024))
+            .set_key_value_metadata(Some(vec![
+                KeyValue::new("geo".to_string(), Some("{}".to_string())),
+                KeyValue::new(LAYOUT_KEY.to_string(), LAYOUT_VERSION.to_string()),
+            ]))
+            .build();
+        let mut writer = ArrowWriter::try_new(fs::File::create(&path)?, schema, Some(props))?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        add_geoparquet_metadata(&path, "{}").await?;
+
+        let reader = SerializedFileReader::new(fs::File::open(&path)?)?;
+        let rows: Vec<i64> = reader
+            .metadata()
+            .row_groups()
+            .iter()
+            .map(|row_group| row_group.num_rows())
+            .collect();
+        assert_eq!(rows, vec![122_880, 200_000 - 122_880]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn geoparquet_tagging_rewrites_a_file_in_an_old_layout() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("zone.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(0..1000))],
+        )?;
+        // Tagged, zstd, and in local row groups, but with no layout version.
+        let props = parquet_writer_properties()
+            .set_max_row_group_row_count(Some(LOCAL_ROW_GROUP_ROWS))
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                "geo".to_string(),
+                Some("{}".to_string()),
+            )]))
+            .build();
+        let mut writer = ArrowWriter::try_new(fs::File::create(&path)?, schema, Some(props))?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        add_geoparquet_metadata(&path, "{}").await?;
+
+        let reader = SerializedFileReader::new(fs::File::open(&path)?)?;
+        assert!(has_current_layout(reader.metadata()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn geoparquet_tagging_recompresses_a_tagged_uncompressed_file() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("zone.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(0..1000))],
+        )?;
+        // A file the previous implementation left: tagged, but uncompressed.
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                "geo".to_string(),
+                Some("{}".to_string()),
+            )]))
+            .build();
+        let mut writer = ArrowWriter::try_new(fs::File::create(&path)?, schema, Some(props))?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        add_geoparquet_metadata(&path, "{}").await?;
+
+        let reader = SerializedFileReader::new(fs::File::open(&path)?)?;
+        let metadata = reader.metadata();
+        assert!(matches!(
+            metadata.row_group(0).column(0).compression(),
+            Compression::ZSTD(_)
+        ));
+        let geo_keys = metadata
+            .file_metadata()
+            .key_value_metadata()
+            .map_or(0, |kvs| kvs.iter().filter(|kv| kv.key == "geo").count());
+        assert_eq!(geo_keys, 1);
+        Ok(())
+    }
 }

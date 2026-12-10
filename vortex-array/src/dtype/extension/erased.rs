@@ -13,6 +13,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
+use crate::dtype::Claims;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::extension::ExtDType;
@@ -47,6 +48,10 @@ impl ExtDTypeRef {
         self.0.storage_dtype()
     }
 
+    pub(crate) fn claims(&self) -> Claims {
+        self.0.claims()
+    }
+
     /// Returns the nullability of the storage dtype.
     pub fn nullability(&self) -> Nullability {
         self.storage_dtype().nullability()
@@ -55,6 +60,11 @@ impl ExtDTypeRef {
     /// Returns true if the storage dtype is nullable.
     pub fn is_nullable(&self) -> bool {
         self.nullability().is_nullable()
+    }
+
+    /// Whether the dtype is already non-nullable or can be narrowed.
+    pub(crate) fn has_non_nullable_form(&self) -> bool {
+        self.0.has_non_nullable_form()
     }
 
     /// Returns a new [`ExtDTypeRef`] with the given nullability.
@@ -180,11 +190,9 @@ impl Hash for ExtDTypeRef {
 
 impl fmt::Debug for ExtDTypeRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let metadata = self.0.metadata_debug(f);
-
         f.debug_struct("ExtDType")
             .field("id", &self.id())
-            .field("metadata", &metadata)
+            .field("metadata", &MetadataDebug(self.0.as_ref()))
             .field("storage_dtype", &self.storage_dtype())
             .finish()
     }
@@ -205,6 +213,14 @@ impl fmt::Display for ExtDTypeRef {
 }
 
 // Private formatting helpers for Display and Debug impls.
+
+struct MetadataDebug<'a>(&'a dyn DynExtDType);
+
+impl fmt::Debug for MetadataDebug<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.metadata_debug(f)
+    }
+}
 
 struct MetadataDisplay<'a>(&'a dyn DynExtDType);
 impl fmt::Display for MetadataDisplay<'_> {

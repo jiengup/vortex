@@ -4,6 +4,7 @@
 use std::ffi::CStr;
 use std::ffi::c_void;
 use std::ops::Range;
+use std::ptr;
 
 use bitvec::slice::BitSlice;
 use bitvec::view::BitView;
@@ -13,6 +14,7 @@ use vortex::buffer::BitBuffer;
 use vortex::buffer::Buffer;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
+use vortex::error::vortex_ensure;
 use vortex::mask::Mask;
 
 use crate::cpp;
@@ -24,6 +26,7 @@ use crate::duckdb::Value;
 use crate::duckdb::ValueRef;
 use crate::duckdb::VectorBuffer;
 use crate::duckdb::VectorBufferRef;
+use crate::duckdb::check_vx_error;
 use crate::lifetime_wrapper;
 
 /// External validity data for zero-copy export of validity masks to DuckDB.
@@ -63,14 +66,15 @@ impl Vector {
 
     /// Create a new vector that references other's element range.
     /// Both vectors share the same buffer.
-    pub fn slice(other: &VectorRef, range: Range<u64>) -> Self {
-        unsafe {
-            Self::own(cpp::duckdb_vx_vector_slice(
-                other.as_ptr(),
-                range.start,
-                range.end,
-            ))
-        }
+    pub fn slice(other: &VectorRef, range: Range<u64>) -> VortexResult<Self> {
+        let mut err: cpp::duckdb_vx_error = ptr::null_mut();
+        let ptr = unsafe {
+            cpp::duckdb_vx_vector_slice(other.as_ptr(), range.start, range.end, &raw mut err)
+        };
+        // SAFETY: `err` was initialized to null and populated by `duckdb_vx_vector_slice`.
+        unsafe { check_vx_error(err)? };
+        vortex_ensure!(!ptr.is_null(), "Failed to slice vector");
+        Ok(unsafe { Self::own(ptr) })
     }
 }
 
@@ -100,25 +104,65 @@ impl VectorRef {
         dictionary_size: usize,
         sel_vec: &SelectionVectorRef,
         count: usize,
-    ) {
-        unsafe {
+    ) -> VortexResult<()> {
+        let mut err: cpp::duckdb_vx_error = ptr::null_mut();
+        let state = unsafe {
             cpp::duckdb_vx_vector_dictionary(
                 self.as_ptr(),
                 dict.as_ptr(),
                 dictionary_size as _,
                 sel_vec.as_ptr(),
                 count as _,
+                &raw mut err,
             )
-        }
+        };
+        // SAFETY: `err` was initialized to null and populated by `duckdb_vx_vector_dictionary`.
+        unsafe { check_vx_error(err)? };
+        vortex_ensure!(
+            state == cpp::duckdb_state::DuckDBSuccess,
+            "Failed to create dictionary vector"
+        );
+        Ok(())
     }
 
-    pub fn to_sequence(&mut self, start: i64, stop: i64, capacity: u64) {
-        unsafe { cpp::duckdb_vx_sequence_vector(self.as_ptr(), start, stop, capacity) }
+    /// Converts the vector into a sequence vector starting at `start`, incrementing by `step`,
+    /// with `capacity` elements.
+    pub fn to_sequence(&mut self, start: i64, step: i64, capacity: u64) -> VortexResult<()> {
+        let mut err: cpp::duckdb_vx_error = ptr::null_mut();
+        let state = unsafe {
+            cpp::duckdb_vx_sequence_vector(self.as_ptr(), start, step, capacity, &raw mut err)
+        };
+        // SAFETY: `err` was initialized to null and populated by `duckdb_vx_sequence_vector`.
+        unsafe { check_vx_error(err)? };
+        vortex_ensure!(
+            state == cpp::duckdb_state::DuckDBSuccess,
+            "Failed to create sequence vector"
+        );
+        Ok(())
     }
 
     /// Converts a vector into a flat uncompressed vector vortex call this `canonicalize`.
-    pub fn flatten(&self, length: u64) {
-        unsafe { cpp::duckdb_vector_flatten(self.as_ptr(), length) }
+    pub fn flatten(&self) {
+        unsafe { cpp::duckdb_vector_flatten(self.as_ptr()) }
+    }
+
+    /// Sets the logical element count of the vector (and any nested struct/array children) via
+    /// `VectorBuffer::SetVectorSize`.
+    ///
+    /// # Safety
+    ///
+    /// - The vector buffer must not be null.
+    pub(crate) unsafe fn set_size(&mut self, size: usize) -> VortexResult<()> {
+        let mut err: cpp::duckdb_vx_error = ptr::null_mut();
+        let state =
+            unsafe { cpp::duckdb_vx_vector_set_size(self.as_ptr(), size as idx_t, &raw mut err) };
+        // SAFETY: `err` was initialized to null and populated by `duckdb_vx_vector_set_size`.
+        unsafe { check_vx_error(err)? };
+        vortex_ensure!(
+            state == cpp::duckdb_state::DuckDBSuccess,
+            "Failed to set vector size"
+        );
+        Ok(())
     }
 
     // NOTE(ngates): vector doesn't hold its own length. Which makes writing a safe
@@ -151,19 +195,27 @@ impl VectorRef {
         !is_valid
     }
 
-    pub unsafe fn set_vector_buffer(&mut self, buffer: &VectorBufferRef) {
-        unsafe { cpp::duckdb_vx_vector_set_vector_data_buffer(self.as_ptr(), buffer.as_ptr()) }
+    pub unsafe fn set_vector_buffer<T>(
+        &mut self,
+        buffer: &VectorBufferRef,
+        data_ptr: *const T,
+        capacity: usize,
+    ) {
+        unsafe {
+            cpp::duckdb_vx_vector_set_vector_data_buffer(
+                self.as_ptr(),
+                buffer.as_ptr(),
+                data_ptr as *mut c_void,
+                capacity as _,
+                size_of::<T>() as _,
+            )
+        }
     }
 
     pub fn add_string_vector_buffer(&mut self, buffer: &VectorBufferRef) {
         unsafe {
             cpp::duckdb_vx_string_vector_add_vector_data_buffer(self.as_ptr(), buffer.as_ptr())
         }
-    }
-
-    /// Sets the data pointer for the vector. This is the start of the values array in the vector.
-    pub unsafe fn set_data_ptr<T>(&mut self, ptr: *mut T) {
-        unsafe { cpp::duckdb_vx_vector_set_data_ptr(self.as_ptr(), ptr as *mut c_void) }
     }
 
     /// Sets the validity data for the vector from a [`ValidityData`]. The buffer is
@@ -327,6 +379,7 @@ impl VectorRef {
         }
     }
 
+    /// Returns the value at `idx`, or `None` if `idx >= len` or if DuckDB fails to read the value.
     pub fn get_value(&self, idx: u64, len: u64) -> Option<Value> {
         if idx >= len {
             return None;
@@ -334,7 +387,7 @@ impl VectorRef {
 
         unsafe {
             let value_ptr = cpp::duckdb_vx_vector_get_value(self.as_ptr(), idx as idx_t);
-            Some(Value::own(value_ptr))
+            (!value_ptr.is_null()).then(|| Value::own(value_ptr))
         }
     }
 }
@@ -377,13 +430,18 @@ impl ValidityRef<'_> {
 
 #[cfg(test)]
 mod tests {
-    use vortex::array::array_session;
+    use std::sync::LazyLock;
+
     use vortex::mask::Mask;
+    use vortex::session::VortexSession;
     use vortex_array::VortexSessionExecute;
 
     use super::*;
     use crate::cpp::DUCKDB_TYPE;
+    use crate::duckdb::ReusableDict;
     use crate::duckdb::SelectionVector;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[test]
     fn test_create_validity_all_valid() {
@@ -414,7 +472,7 @@ mod tests {
         let validity = validity.to_validity();
         assert_eq!(validity.maybe_len(), Some(len));
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         assert_eq!(
             validity.execute_mask(len, &mut ctx).unwrap(),
             Mask::from_indices(len, vec![0, 2, 4, 5, 6, 8, 9])
@@ -434,7 +492,7 @@ mod tests {
         let validity = validity.to_validity();
         assert!(
             validity
-                .execute_is_null(0, &mut array_session().create_execution_ctx())
+                .execute_is_null(0, &mut SESSION.create_execution_ctx())
                 .unwrap()
         );
     }
@@ -451,7 +509,7 @@ mod tests {
         let validity = validity.to_validity();
         assert!(
             validity
-                .execute_is_valid(0, &mut array_session().create_execution_ctx())
+                .execute_is_valid(0, &mut SESSION.create_execution_ctx())
                 .unwrap()
         );
     }
@@ -587,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dictionary() {
+    fn test_dictionary() -> VortexResult<()> {
         let logical_type = LogicalType::new(DUCKDB_TYPE::DUCKDB_TYPE_INTEGER);
 
         let mut dict = Vector::with_capacity(&logical_type, 2);
@@ -603,9 +661,47 @@ mod tests {
         sel_slice[1] = 1;
         sel_slice[2] = 0;
 
-        vector.dictionary(&dict, 2, &sel_vec, 3);
-        vector.flatten(3);
+        vector.dictionary(&dict, 2, &sel_vec, 3)?;
+        drop(dict);
+        drop(sel_vec);
+        vector.flatten();
 
         assert_eq!(vector.as_slice_with_len::<i32>(3), &[100, 200, 100]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_struct_dictionary_returns_error_instead_of_unwinding() -> VortexResult<()> {
+        let struct_type = LogicalType::struct_type([LogicalType::int32()], [c"a".to_owned()])?;
+        let dict = Vector::with_capacity(&struct_type, 2);
+        let reusable = ReusableDict::new(
+            LogicalType::struct_type([LogicalType::int32()], [c"a".to_owned()])?,
+            2,
+        )?;
+        let mut vector = Vector::with_capacity(&struct_type, 2);
+
+        let mut sel_vec = SelectionVector::with_capacity(2);
+        let sel_slice = unsafe { sel_vec.as_slice_mut(2) };
+        sel_slice[0] = 0;
+        sel_slice[1] = 1;
+
+        let err = vector
+            .reuse_dictionary(&reusable, &sel_vec, 2)
+            .expect_err("struct reusable dictionary should return an error");
+        assert!(
+            err.to_string()
+                .contains("Struct vectors cannot be dictionaries"),
+            "unexpected error: {err}"
+        );
+
+        let err = vector
+            .dictionary(&dict, 10, &sel_vec, 2)
+            .expect_err("out-of-range dictionary size should return an error");
+        assert!(
+            err.to_string().contains("out of range"),
+            "unexpected error: {err}"
+        );
+
+        Ok(())
     }
 }

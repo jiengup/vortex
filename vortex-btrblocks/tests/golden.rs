@@ -37,8 +37,8 @@ use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::TemporalArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::assert_arrays_eq;
 use vortex_array::display::EncodingSummaryExtractor;
 use vortex_array::display::MetadataExtractor;
 use vortex_array::display::TreeContext;
@@ -46,9 +46,7 @@ use vortex_array::display::TreeExtractor;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
-use vortex_array::extension::datetime::TimeUnit;
-#[cfg(feature = "pco")]
-use vortex_array::session::ArraySessionExt;
+use vortex_array::dtype::i256;
 use vortex_array::validity::Validity;
 use vortex_btrblocks::BtrBlocksCompressor;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
@@ -61,8 +59,15 @@ use vortex_edition::EditionSessionExt;
 use vortex_edition::declarations::core::CORE_2026_08_3;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
+use vortex_temporal::arrays::TemporalArray;
+use vortex_temporal::datetime::TimeUnit;
 
-static SESSION: LazyLock<VortexSession> = LazyLock::new(vortex_array::array_session);
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    vortex_aggregates::initialize(&session);
+    vortex_temporal::initialize(&session);
+    session
+});
 
 /// Number of values in each numeric corpus entry: comfortably above the 1024-value sampling
 /// threshold so scheme selection runs on sampled estimates, as it does for real file chunks.
@@ -114,13 +119,15 @@ fn golden_snapshots(
     entries: Vec<(&'static str, ArrayRef)>,
 ) -> VortexResult<()> {
     for (name, array) in entries {
-        let rendered = {
+        let (rendered, compressed) = {
             let mut exec_ctx = SESSION.create_execution_ctx();
-            render(&array, &compressor.compress(&array, &mut exec_ctx)?)
+            let compressed = compressor.compress(&array, &mut exec_ctx)?;
+            (render(&array, &compressed), compressed)
         };
-        let rendered_again = {
+        let (rendered_again, compressed_again) = {
             let mut exec_ctx = SESSION.create_execution_ctx();
-            render(&array, &compressor.compress(&array, &mut exec_ctx)?)
+            let compressed = compressor.compress(&array, &mut exec_ctx)?;
+            (render(&array, &compressed), compressed)
         };
         assert_eq!(
             rendered, rendered_again,
@@ -128,6 +135,9 @@ fn golden_snapshots(
         );
 
         insta::assert_snapshot!(format!("{variant}__{name}"), rendered);
+        let mut exec_ctx = SESSION.create_execution_ctx();
+        assert_arrays_eq!(&compressed, &array, &mut exec_ctx);
+        assert_arrays_eq!(&compressed_again, &array, &mut exec_ctx);
     }
     Ok(())
 }
@@ -155,6 +165,9 @@ fn corpus() -> VortexResult<Vec<(&'static str, ArrayRef)>> {
         ("string_low_cardinality", string_low_cardinality()),
         ("binary_low_cardinality", binary_low_cardinality()),
         ("decimal_prices", decimal_prices()),
+        ("decimal_negative", decimal_negative()),
+        ("decimal_wide_p40", decimal_wide_p40()),
+        ("decimal_null_slot_values", decimal_null_slot_values()),
         ("temporal_timestamp_micros", temporal_timestamp_micros()),
         ("bool_random", bool_random()),
         ("struct_mixed", struct_mixed()?),
@@ -364,7 +377,70 @@ fn binary_low_cardinality() -> ArrayRef {
 fn decimal_prices() -> ArrayRef {
     let mut rng = StdRng::seed_from_u64(115);
     let values: Buffer<i64> = (0..N).map(|_| rng.random_range(0..10_000_000i64)).collect();
-    DecimalArray::new(values, DecimalDType::new(12, 2), Validity::NonNullable).into_array()
+    DecimalArray::new(
+        values,
+        DecimalDType::new(12, 2),
+        Validity::NonNullable,
+        &mut SESSION.create_execution_ctx(),
+    )
+    .into_array()
+}
+
+/// Prices like [`decimal_prices`], with a tenth of the rows null, whose null slots hold values
+/// from 2^40 to 2^48, above `i32`: the snapshot shows whether null slots take part in choosing the
+/// stored MSP width.
+fn decimal_null_slot_values() -> ArrayRef {
+    let mut rng = StdRng::seed_from_u64(123);
+    let mut validity: Vec<bool> = Vec::with_capacity(N);
+    let values: Buffer<i64> = (0..N)
+        .map(|_| {
+            let valid = rng.random_range(0..10) != 0;
+            validity.push(valid);
+            if valid {
+                rng.random_range(0..10_000_000i64)
+            } else {
+                rng.random_range((1i64 << 40)..(1i64 << 48))
+            }
+        })
+        .collect();
+    DecimalArray::new(
+        values,
+        DecimalDType::new(12, 2),
+        Validity::Array(BoolArray::from_iter(validity).into_array()),
+        &mut SESSION.create_execution_ctx(),
+    )
+    .into_array()
+}
+
+/// Decimals of mixed sign: the most significant part stays signed.
+fn decimal_negative() -> ArrayRef {
+    let mut rng = StdRng::seed_from_u64(121);
+    let values: Buffer<i64> = (0..N)
+        .map(|_| rng.random_range(-100_000..=100_000i64))
+        .collect();
+    DecimalArray::new(
+        values,
+        DecimalDType::new(10, 2),
+        Validity::NonNullable,
+        &mut SESSION.create_execution_ctx(),
+    )
+    .into_array()
+}
+
+/// Decimals at a precision whose canonical width is `i256`, with values from 2^64 to 2^100: they
+/// need more than 64 bits but fit `i128`.
+fn decimal_wide_p40() -> ArrayRef {
+    let mut rng = StdRng::seed_from_u64(122);
+    let values: Buffer<i256> = (0..N)
+        .map(|_| i256::from_i128(rng.random_range(1i128 << 64..1i128 << 100)))
+        .collect();
+    DecimalArray::new(
+        values,
+        DecimalDType::new(40, 2),
+        Validity::NonNullable,
+        &mut SESSION.create_execution_ctx(),
+    )
+    .into_array()
 }
 
 /// Near-monotone microsecond timestamps: TemporalScheme (datetime-parts) habitat.
@@ -403,6 +479,7 @@ fn struct_mixed() -> VortexResult<ArrayRef> {
 
 /// Variable-length lists of run-heavy ints: pins the list offsets/elements path.
 fn list_of_int_runs() -> VortexResult<ArrayRef> {
+    let mut ctx = SESSION.create_execution_ctx();
     let mut rng = StdRng::seed_from_u64(118);
     let elements = int_runs();
     let mut offsets: Vec<i32> = Vec::with_capacity(N / 4 + 1);
@@ -413,7 +490,13 @@ fn list_of_int_runs() -> VortexResult<ArrayRef> {
         offsets.push(offset);
     }
     let offsets = PrimitiveArray::new(Buffer::copy_from(&offsets), Validity::NonNullable);
-    Ok(ListArray::try_new(elements, offsets.into_array(), Validity::NonNullable)?.into_array())
+    Ok(ListArray::try_new(
+        elements,
+        offsets.into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array())
 }
 
 /// Excludes OnPair from the `regular` and `compact` variants: it beats FSST on
@@ -423,11 +506,11 @@ fn without_onpair(builder: BtrBlocksCompressorBuilder) -> BtrBlocksCompressorBui
     use vortex_btrblocks::SchemeExt;
     use vortex_btrblocks::schemes::string::OnPairScheme;
 
-    builder.exclude_schemes([OnPairScheme.id()])
+    builder.exclude_schemes([OnPairScheme::default().id()])
 }
 
 fn edition_session(editions: &[EditionId]) -> VortexResult<VortexSession> {
-    let session = vortex_array::array_session().with::<EditionSession>();
+    let session = VortexSession::empty().with::<EditionSession>();
     // The compressor only produces encodings registered on the session.
     vortex_alp::initialize(&session);
     vortex_datetime_parts::initialize(&session);
@@ -435,12 +518,11 @@ fn edition_session(editions: &[EditionId]) -> VortexResult<VortexSession> {
     vortex_fastlanes::initialize(&session);
     vortex_fsst::initialize(&session);
     vortex_onpair::initialize(&session);
-    vortex_runend::initialize(&session);
     vortex_sequence::initialize(&session);
     vortex_sparse::initialize(&session);
     vortex_zigzag::initialize(&session);
     #[cfg(feature = "pco")]
-    session.arrays().register(vortex_pco::Pco);
+    vortex_pco::initialize(&session);
     for family in EDITION_FAMILIES {
         session.editions().declare_family(family)?;
     }

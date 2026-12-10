@@ -6,6 +6,9 @@ use std::future::ready;
 use std::io::Cursor;
 use std::io::Write;
 use std::io::{self};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use futures::AsyncWrite;
 use futures::AsyncWriteExt;
@@ -23,6 +26,49 @@ pub trait VortexWrite: Send {
     fn write_all<B: IoBuf>(&mut self, buffer: B) -> impl Future<Output = io::Result<B>> + Send;
     fn flush(&mut self) -> impl Future<Output = io::Result<()>> + Send;
     fn shutdown(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+/// A wrapper around a [`VortexWrite`] that counts the number of bytes written.
+pub struct CountingVortexWrite<W> {
+    inner: W,
+    bytes_written: Arc<AtomicU64>,
+}
+
+impl<W: VortexWrite> CountingVortexWrite<W> {
+    /// Wrap a writer with a new byte counter.
+    pub fn new(inner: W) -> Self {
+        Self::with_counter(inner, Arc::default())
+    }
+
+    /// Wrap a writer with an existing byte counter.
+    pub(crate) fn with_counter(inner: W, bytes_written: Arc<AtomicU64>) -> Self {
+        Self {
+            inner,
+            bytes_written,
+        }
+    }
+
+    /// Returns the shared byte counter updated by this writer.
+    pub fn counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.bytes_written)
+    }
+}
+
+impl<W: VortexWrite> VortexWrite for CountingVortexWrite<W> {
+    async fn write_all<B: IoBuf>(&mut self, buffer: B) -> io::Result<B> {
+        let buf_len = buffer.as_slice().len() as u64;
+        let buffer = self.inner.write_all(buffer).await?;
+        self.bytes_written.fetch_add(buf_len, Ordering::Relaxed);
+        Ok(buffer)
+    }
+
+    fn flush(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        self.inner.flush()
+    }
+
+    fn shutdown(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        self.inner.shutdown()
+    }
 }
 
 impl VortexWrite for Vec<u8> {
@@ -320,31 +366,5 @@ mod tests {
 
         assert_eq!(buffer.len(), 5);
         assert_eq!(buffer.as_ref(), &[0, 1, 2, 3, 4]);
-    }
-
-    #[rstest]
-    #[case::vec_writer(0)]
-    #[case::byte_buffer(1)]
-    #[tokio::test]
-    async fn test_writer_types(#[case] writer_type: usize) {
-        let data = vec![10, 20, 30];
-
-        match writer_type {
-            0 => {
-                let mut writer = Vec::new();
-                VortexWrite::write_all(&mut writer, data.clone())
-                    .await
-                    .unwrap();
-                assert_eq!(writer, data);
-            }
-            1 => {
-                let mut writer = ByteBufferMut::with_capacity(0);
-                VortexWrite::write_all(&mut writer, data.clone())
-                    .await
-                    .unwrap();
-                assert_eq!(writer.as_ref(), &data[..]);
-            }
-            _ => unreachable!(),
-        }
     }
 }

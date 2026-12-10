@@ -123,7 +123,7 @@ impl DecimalValue {
     ///
     /// This preserves the represented numeric value exactly. Reducing scale fails if doing so
     /// would discard non-zero fractional digits.
-    pub(crate) fn rescale_i256(value: i256, from_scale: i8, to_scale: i8) -> VortexResult<i256> {
+    pub fn rescale_i256(value: i256, from_scale: i8, to_scale: i8) -> VortexResult<i256> {
         if from_scale == to_scale || value == i256::ZERO {
             return Ok(value);
         }
@@ -170,7 +170,7 @@ impl DecimalValue {
 
     /// Converts an untyped stored decimal integer into the physical value type selected by
     /// `decimal_dtype`, after enforcing the dtype precision.
-    pub(crate) fn try_from_i256(value: i256, decimal_dtype: DecimalDType) -> VortexResult<Self> {
+    pub fn try_from_i256(value: i256, decimal_dtype: DecimalDType) -> VortexResult<Self> {
         let decimal_value = Self::I256(value);
         decimal_value.normalize(decimal_dtype).ok_or_else(|| {
             vortex_err!(
@@ -183,9 +183,7 @@ impl DecimalValue {
 
     /// Returns the 0 value given the [`DecimalType`].
     pub fn zero(decimal_type: &DecimalDType) -> Self {
-        let smallest_type = DecimalType::smallest_decimal_value_type(decimal_type);
-
-        match smallest_type {
+        match decimal_type.canonical_values_type() {
             DecimalType::I8 => DecimalValue::I8(0),
             DecimalType::I16 => DecimalValue::I16(0),
             DecimalType::I32 => DecimalValue::I32(0),
@@ -205,8 +203,8 @@ impl DecimalValue {
     }
 
     /// Checks the dtype precision and returns the value in the dtype's native storage width.
-    pub(crate) fn normalize(&self, decimal_type: DecimalDType) -> Option<Self> {
-        let value_type = DecimalType::smallest_decimal_value_type(&decimal_type);
+    pub fn normalize(&self, decimal_type: DecimalDType) -> Option<Self> {
+        let value_type = decimal_type.canonical_values_type();
         match_each_decimal_value_type!(value_type, |T| {
             let value = self.cast::<T>()?;
             // `T` is the narrowest type covering `precision`, so both tables index in bounds.

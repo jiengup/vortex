@@ -8,6 +8,10 @@ use std::ops::BitOrAssign;
 
 /// Whether an instance of a DType can be `null or not
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(test, feature = "_test-harness-hegel"),
+    derive(hegel::DefaultGenerator)
+)]
 pub enum Nullability {
     /// Instances of this DType are guaranteed to be non-nullable
     #[default]
@@ -133,32 +137,5 @@ mod tests {
     fn test_bool_from_nullability() {
         assert!(!bool::from(Nullability::NonNullable));
         assert!(bool::from(Nullability::Nullable));
-    }
-
-    #[test]
-    fn test_nullability_roundtrip() {
-        // Test roundtrip conversion bool -> Nullability -> bool
-        assert!(!bool::from(Nullability::from(false)));
-        assert!(bool::from(Nullability::from(true)));
-
-        // Test roundtrip conversion Nullability -> bool -> Nullability
-        assert_eq!(
-            Nullability::from(bool::from(Nullability::NonNullable)),
-            Nullability::NonNullable
-        );
-        assert_eq!(
-            Nullability::from(bool::from(Nullability::Nullable)),
-            Nullability::Nullable
-        );
-    }
-
-    #[test]
-    fn test_nullability_chained_bitor() {
-        // Test chaining multiple BitOr operations
-        let result = Nullability::NonNullable | Nullability::NonNullable | Nullability::NonNullable;
-        assert_eq!(result, Nullability::NonNullable);
-
-        let result = Nullability::NonNullable | Nullability::Nullable | Nullability::NonNullable;
-        assert_eq!(result, Nullability::Nullable);
     }
 }

@@ -34,10 +34,10 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
     use vortex_array::scalar::Scalar;
     use vortex_error::VortexResult;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
 
     use crate::layouts::zoned::aggregates::bloom_filter::BloomOptions;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomPartial;
@@ -57,7 +57,8 @@ mod tests {
             )
             .is_ok(),
             "expected to return Ok() for null scalars"
-        )
+        );
+        assert!(zone_partial == BloomPartial::from(&BloomOptions::default()));
     }
 
     #[test]

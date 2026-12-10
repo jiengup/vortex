@@ -71,11 +71,11 @@ impl ArrayBuilder for NullBuilder {
     fn reserve_exact(&mut self, _additional: usize) {}
 
     fn finish(&mut self) -> ArrayRef {
-        NullArray::new(self.length).into_array()
+        NullArray::new(std::mem::take(&mut self.length)).into_array()
     }
 
     fn finish_into_canonical(&mut self, _ctx: &mut ExecutionCtx) -> Canonical {
-        Canonical::Null(NullArray::new(self.length))
+        Canonical::Null(NullArray::new(std::mem::take(&mut self.length)))
     }
 }
 
@@ -106,5 +106,6 @@ mod tests {
         let mut builder = NullBuilder::new();
         let wrong_scalar = Scalar::from(42i32);
         assert!(builder.append_scalar(&wrong_scalar).is_err());
+        assert_eq!(array.dtype(), &DType::Null);
     }
 }

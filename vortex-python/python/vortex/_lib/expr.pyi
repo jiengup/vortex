@@ -3,16 +3,15 @@
 
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime, time
-from decimal import Decimal
-from typing import Literal, TypeAlias, final
+from typing import Any, Literal, TypeAlias, final
 from uuid import UUID
 
 from typing_extensions import override
 
 from .dtype import DType
-from .scalar import ScalarPyType
+from .scalar import Scalar, ScalarPyType
 
-IntoExpr: TypeAlias = Expr | bool | int | float | str | bytes | Decimal | date | datetime | time | UUID | None
+IntoExpr: TypeAlias = Expr | Scalar | ScalarPyType | list[Any] | dict[str, Any] | bool | date | datetime | time | UUID
 """A value accepted anywhere an expression is expected. Non-``Expr`` values become literals."""
 
 VariantPath: TypeAlias = str | int | Sequence[str | int]
@@ -20,9 +19,9 @@ VariantPath: TypeAlias = str | int | Sequence[str | int]
 @final
 class Expr:
     @override
-    def __eq__(self, other: IntoExpr) -> Expr: ...  # ty: ignore[invalid-method-override]
+    def __eq__(self, other: IntoExpr) -> Expr: ...  # ty: ignore[incompatible-method-override]
     @override
-    def __ne__(self, other: IntoExpr) -> Expr: ...  # ty: ignore[invalid-method-override]
+    def __ne__(self, other: IntoExpr) -> Expr: ...  # ty: ignore[incompatible-method-override]
     def __lt__(self, other: IntoExpr) -> Expr: ...
     def __le__(self, other: IntoExpr) -> Expr: ...
     def __gt__(self, other: IntoExpr) -> Expr: ...
@@ -48,7 +47,7 @@ class Expr:
 # Leaves and scope
 def root() -> Expr: ...
 def column(name: str) -> Expr: ...
-def literal(dtype: DType, value: ScalarPyType) -> Expr: ...
+def literal(dtype: DType, value: object) -> Expr: ...
 def get_item(field: str, child: IntoExpr | None = None) -> Expr: ...
 
 # Boolean logic
@@ -69,6 +68,13 @@ def add(left: IntoExpr, right: IntoExpr) -> Expr: ...
 def sub(left: IntoExpr, right: IntoExpr) -> Expr: ...
 def mul(left: IntoExpr, right: IntoExpr) -> Expr: ...
 def div(left: IntoExpr, right: IntoExpr) -> Expr: ...
+def compare(
+    operator: Literal["eq", "not_eq", "gt", "gt_eq", "lt", "lt_eq"],
+    left: IntoExpr,
+    right: IntoExpr,
+    *,
+    float_order: Literal["total_order", "zeros_equal", "canonical", "ieee754"] = "total_order",
+) -> Expr: ...
 def between(
     child: IntoExpr,
     lower: IntoExpr,
@@ -105,9 +111,35 @@ def merge(
 ) -> Expr: ...
 
 # Lists
-def list_contains(child: IntoExpr, value: IntoExpr) -> Expr: ...
+def list_contains(
+    child: IntoExpr,
+    value: IntoExpr,
+    *,
+    float_order: Literal["total_order", "zeros_equal", "canonical", "ieee754"] = "total_order",
+) -> Expr: ...
+def in_list(
+    value: IntoExpr,
+    list: IntoExpr,
+    *,
+    float_order: Literal["total_order", "zeros_equal", "canonical", "ieee754"] = "total_order",
+) -> Expr: ...
 def list_length(child: IntoExpr) -> Expr: ...
 def list_sum(child: IntoExpr, *, skip_nans: bool = True) -> Expr: ...
+
+# Temporal
+def change_time_unit(
+    child: IntoExpr,
+    unit: Literal["ns", "us", "ms", "s", "days"],
+    rounding: Literal["exact", "toward_zero", "floor", "nearest_ties_away_from_zero"] = "exact",
+) -> Expr: ...
+def date_at_time(date: IntoExpr, time: IntoExpr, unit: Literal["ns", "us", "ms", "s"]) -> Expr: ...
+def replace_time_zone(
+    child: IntoExpr,
+    time_zone: str | None,
+    *,
+    ambiguous: IntoExpr = "raise",
+    non_existent: Literal["raise", "null"] = "raise",
+) -> Expr: ...
 
 # Conditionals and misc
 def case_when(
@@ -122,10 +154,3 @@ def variant_get(child: IntoExpr, path: VariantPath, dtype: DType | None = None) 
 
 # Serialization
 def deserialize(data: bytes) -> Expr: ...
-def replace_time_zone(
-    child: IntoExpr,
-    time_zone: str | None,
-    *,
-    ambiguous: IntoExpr = "raise",
-    non_existent: Literal["raise", "null"] = "raise",
-) -> Expr: ...

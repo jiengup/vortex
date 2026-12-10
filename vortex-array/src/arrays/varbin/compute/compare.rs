@@ -19,8 +19,8 @@ use crate::arrays::varbin::VarBinArraySlotsExt;
 use crate::dtype::DType;
 use crate::dtype::IntegerPType;
 use crate::match_each_integer_ptype;
-use crate::scalar_fn::fns::binary::CompareKernel;
-use crate::scalar_fn::fns::operators::CompareOperator;
+use crate::scalar_fn::builtin::compare::CompareKernel;
+use crate::scalar_fn::builtin::operators::CompareOperator;
 
 // This implementation exists so we can compare against a constant in encoded space, without
 // canonicalizing the VarBin array to VarBinView.
@@ -173,63 +173,57 @@ fn value_cmp(bytes: &[u8], start: usize, end: usize, constant: &[u8]) -> Orderin
 
 #[cfg(test)]
 mod test {
-    use vortex_buffer::BitBuffer;
+    use std::sync::LazyLock;
+
     use vortex_buffer::ByteBuffer;
+    use vortex_session::VortexSession;
 
     use crate::IntoArray;
     use crate::VortexSessionExecute;
-    use crate::array_session;
     use crate::arrays::BoolArray;
     use crate::arrays::ConstantArray;
     use crate::arrays::VarBinArray;
     use crate::arrays::VarBinViewArray;
-    use crate::arrays::bool::BoolArrayExt;
+    use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::scalar::Scalar;
-    use crate::scalar_fn::fns::operators::Operator;
+    use crate::scalar_fn::builtin::operators::CompareMode;
+    use crate::scalar_fn::builtin::operators::CompareOperator;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[test]
     fn test_binary_compare() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let array = VarBinArray::from_iter(
             [Some(b"abc".to_vec()), None, Some(b"def".to_vec())],
             DType::Binary(Nullability::Nullable),
         );
         let result = array
             .into_array()
-            .binary(
+            .compare(
                 ConstantArray::new(
                     Scalar::binary(ByteBuffer::copy_from(b"abc"), Nullability::Nullable),
                     3,
                 )
                 .into_array(),
-                Operator::Eq,
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
             )
-            .unwrap()
-            .execute::<BoolArray>(&mut ctx)
             .unwrap();
 
-        assert_eq!(
-            &result
-                .as_ref()
-                .validity()
-                .unwrap()
-                .execute_mask(result.as_ref().len(), &mut ctx)
-                .unwrap()
-                .to_bit_buffer(),
-            &BitBuffer::from_iter([true, false, true])
-        );
-        assert_eq!(
-            result.to_bit_buffer(),
-            BitBuffer::from_iter([true, false, false])
+        assert_arrays_eq!(
+            result,
+            BoolArray::from_iter([Some(true), None, Some(false)]),
+            &mut ctx
         );
     }
 
     #[test]
     fn varbinview_compare() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let array = VarBinArray::from_iter(
             [Some(b"abc".to_vec()), None, Some(b"def".to_vec())],
             DType::Binary(Nullability::Nullable),
@@ -240,35 +234,30 @@ mod test {
         );
         let result = array
             .into_array()
-            .binary(vbv.into_array(), Operator::Eq)
-            .unwrap()
-            .execute::<BoolArray>(&mut ctx)
+            .compare(
+                vbv.into_array(),
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
+            )
             .unwrap();
 
-        assert_eq!(
-            result
-                .as_ref()
-                .validity()
-                .unwrap()
-                .execute_mask(result.as_ref().len(), &mut ctx)
-                .unwrap()
-                .to_bit_buffer(),
-            BitBuffer::from_iter([false, false, true])
-        );
-        assert_eq!(
-            result.to_bit_buffer(),
-            BitBuffer::from_iter([false, true, true])
+        assert_arrays_eq!(
+            result,
+            BoolArray::from_iter([None, None, Some(true)]),
+            &mut ctx
         );
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use vortex_buffer::ByteBuffer;
+    use vortex_session::VortexSession;
 
     use crate::IntoArray;
     use crate::VortexSessionExecute;
-    use crate::array_session;
     use crate::arrays::BoolArray;
     use crate::arrays::ConstantArray;
     use crate::arrays::VarBinArray;
@@ -278,7 +267,10 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::scalar::Scalar;
-    use crate::scalar_fn::fns::operators::Operator;
+    use crate::scalar_fn::builtin::operators::CompareMode;
+    use crate::scalar_fn::builtin::operators::CompareOperator;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[test]
     fn test_null_compare() {
@@ -286,12 +278,18 @@ mod tests {
 
         let const_ = ConstantArray::new(Scalar::utf8("", Nullability::Nullable), 1);
 
-        assert_eq!(
-            arr.into_array()
-                .binary(const_.into_array(), Operator::Eq)
-                .unwrap()
-                .dtype(),
-            &DType::Bool(Nullability::Nullable)
+        let result = arr
+            .into_array()
+            .compare(
+                const_.into_array(),
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
+            )
+            .unwrap();
+        assert_arrays_eq!(
+            result,
+            BoolArray::from_iter([Some(false)]),
+            &mut SESSION.create_execution_ctx()
         );
     }
 
@@ -302,7 +300,7 @@ mod tests {
     /// [`CompareKernel`]: super::CompareKernel
     #[test]
     fn varbin_i64_offsets_compare_constant() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut builder = VarBinBuilder::<i64>::with_capacity_in(
             DType::Utf8(Nullability::NonNullable),
             3,
@@ -315,9 +313,10 @@ mod tests {
 
         let result = array
             .into_array()
-            .binary(
+            .compare(
                 ConstantArray::new(Scalar::utf8("abc", Nullability::NonNullable), 3).into_array(),
-                Operator::Eq,
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
             )
             .unwrap();
 
@@ -327,7 +326,7 @@ mod tests {
 
     #[test]
     fn varbin_i64_offsets_compare_constant_binary() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut builder = VarBinBuilder::<i64>::with_capacity_in(
             DType::Binary(Nullability::NonNullable),
             3,
@@ -340,13 +339,14 @@ mod tests {
 
         let result = array
             .into_array()
-            .binary(
+            .compare(
                 ConstantArray::new(
                     Scalar::binary(ByteBuffer::copy_from(b"abc"), Nullability::NonNullable),
                     3,
                 )
                 .into_array(),
-                Operator::Eq,
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
             )
             .unwrap();
 

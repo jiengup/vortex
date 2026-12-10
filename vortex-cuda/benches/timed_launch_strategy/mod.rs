@@ -5,11 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use cudarc::driver::sys::CUevent_flags;
-use cudarc::driver::sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC;
 use vortex::error::VortexResult;
 use vortex_cuda::CudaKernelEvents;
 use vortex_cuda::LaunchStrategy;
+use vortex_cuda_driver::sys::CUevent_flags;
 
 #[derive(Debug, Default)]
 pub struct TimedLaunchStrategy {
@@ -24,9 +23,10 @@ impl TimedLaunchStrategy {
 }
 
 impl LaunchStrategy for TimedLaunchStrategy {
-    fn event_flags(&self) -> CUevent_flags {
-        // using blocking_sync to make sure all events flush before we complete.
-        CU_EVENT_BLOCKING_SYNC
+    fn event_flags(&self) -> Option<CUevent_flags> {
+        // Let the benchmark thread block rather than busy-wait while `duration()`
+        // waits for the CUDA events recorded just before and just after the kernel.
+        Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC)
     }
 
     fn on_complete(&self, events: &CudaKernelEvents, _len: usize) -> VortexResult<()> {

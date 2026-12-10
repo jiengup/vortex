@@ -19,11 +19,14 @@ use vortex_error::vortex_ensure;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::IntoArray;
 use crate::arrays::Constant;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::VarBin;
+use crate::arrays::VarBinArray;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::primitive::PrimitiveArrayExt as _;
+use crate::arrays::varbin::VarBinArrayExt as _;
 use crate::arrays::varbin::VarBinArraySlotsExt as _;
 use crate::arrays::varbin::offsets_tile_utf8;
 use crate::arrays::varbinview::BinaryView;
@@ -36,6 +39,7 @@ use crate::match_each_integer_ptype;
 use crate::scalar::ScalarValue;
 use crate::scalar_fn::unstable::row::InputElement;
 use crate::scalar_fn::unstable::row::ViewLen;
+use crate::validity::Validity;
 
 /// A UTF-8 input element that yields `&str` values.
 ///
@@ -179,12 +183,34 @@ fn decode_utf8(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Utf8Valu
     // path reports invalid UTF-8 at a valid row and replaces each null row with an empty string.
     if let Some(varbin) = array.as_opt::<VarBin>() {
         let offsets = varbin.offsets().clone().execute::<PrimitiveArray>(ctx)?;
+        let device_offsets = offsets.buffer_handle().is_on_device();
+        let offsets = if device_offsets {
+            PrimitiveArray::from_byte_buffer(
+                offsets.buffer_handle().try_to_host_sync()?,
+                offsets.ptype(),
+                Validity::NonNullable,
+            )
+        } else {
+            offsets
+        };
         let bytes = varbin.bytes_handle().try_to_host_sync()?;
 
-        if let Some(offsets) = to_u32_offsets(offsets)
+        if let Some(offsets) = to_u32_offsets(&offsets)
             && offsets_tile_utf8(&offsets, &bytes)
         {
             return Ok(Utf8Values(Utf8Storage::Offsets { offsets, bytes }));
+        }
+
+        if device_offsets || varbin.bytes_handle().is_on_device() {
+            // View construction reads host offsets and bytes. Reuse the buffers just copied.
+            let host = VarBinArray::try_new(
+                offsets.into_array(),
+                bytes,
+                array.dtype().clone(),
+                varbin.varbin_validity(),
+                ctx,
+            )?;
+            return decode_views(host.into_array(), ctx);
         }
     }
 
@@ -195,10 +221,11 @@ fn decode_utf8(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Utf8Valu
 ///
 /// 32-bit offsets are reinterpreted without a copy. A negative `i32` offset becomes a large `u32`
 /// that [`offsets_tile_utf8`] rejects.
-fn to_u32_offsets(offsets: PrimitiveArray) -> Option<Buffer<u32>> {
+fn to_u32_offsets(offsets: &PrimitiveArray) -> Option<Buffer<u32>> {
     match offsets.ptype() {
-        PType::U32 => Some(offsets.to_buffer::<u32>()),
-        PType::I32 => Some(offsets.reinterpret_cast(PType::U32).to_buffer::<u32>()),
+        PType::U32 | PType::I32 => Some(Buffer::from_byte_buffer(
+            offsets.buffer_handle().as_host().clone(),
+        )),
         ptype => match_each_integer_ptype!(ptype, |P| { copy_to_u32(offsets.as_slice::<P>()) }),
     }
 }
@@ -272,6 +299,7 @@ unsafe impl InputElement for Utf8Column {
     }
 
     fn decode(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Self::Column> {
+        Self::validate(array.dtype())?;
         decode_utf8(array, ctx)
     }
 
@@ -318,6 +346,8 @@ unsafe impl InputElement for Utf8Column {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use rstest::rstest;
     use vortex_buffer::Buffer;
     use vortex_buffer::ByteBuffer;
@@ -342,6 +372,7 @@ mod tests {
     use crate::buffer::BufferHandle;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
+    use crate::optimizer::ArrayOptimizer;
     use crate::scalar::Scalar;
     use crate::scalar_fn::EmptyOptions;
     use crate::scalar_fn::ScalarFnId;
@@ -349,8 +380,11 @@ mod tests {
     use crate::scalar_fn::unstable::row::InputElement;
     use crate::scalar_fn::unstable::row::RowFn;
     use crate::scalar_fn::unstable::row::RowVisitor;
+    use crate::scalar_fn::unstable::row::ViewLen;
     use crate::scalar_fn::unstable::row::execute_rows;
     use crate::validity::Validity;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[derive(Clone)]
     struct StartsWithPre;
@@ -389,7 +423,7 @@ mod tests {
     #[case::views(VarBinViewArray::from_iter_nullable_str(NULLABLE_VALUES).into_array())]
     fn row_fn_reads_each_storage_and_propagates_nulls(#[case] input: ArrayRef) -> VortexResult<()> {
         let args = VecExecutionArgs::new(vec![input.clone()], input.len());
-        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let output = execute_rows(&StartsWithPre, &EmptyOptions, &args, &mut ctx)?;
 
         let expected = BoolArray::from_iter([
@@ -406,7 +440,7 @@ mod tests {
     #[test]
     fn input_reads_inline_and_referenced_views() -> VortexResult<()> {
         let array = VarBinViewArray::from_iter_str(["short", "a referenced string"]);
-        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let column = Utf8Column::decode(array.into_array(), &mut ctx)?;
 
         assert!(matches!(column.0, Utf8Storage::Views { .. }));
@@ -426,14 +460,15 @@ mod tests {
         #[case] offsets: PrimitiveArray,
         #[case] shares_offsets: bool,
     ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let bytes = ByteBuffer::from("héllo!".as_bytes().to_vec());
         let array = VarBinArray::try_new(
             offsets.clone().into_array(),
             bytes.clone(),
             DType::Utf8(Nullability::NonNullable),
             Validity::NonNullable,
+            &mut ctx,
         )?;
-        let mut ctx = VortexSession::empty().create_execution_ctx();
         let column = Utf8Column::decode(array.into_array(), &mut ctx)?;
 
         let Utf8Storage::Offsets {
@@ -462,8 +497,9 @@ mod tests {
             DType::Utf8(Nullability::NonNullable),
         )
         .into_array()
-        .slice(1..3)?;
-        let mut ctx = VortexSession::empty().create_execution_ctx();
+        .slice(1..3)?
+        .optimize_ctx(&SESSION)?;
+        let mut ctx = SESSION.create_execution_ctx();
         let column = Utf8Column::decode(array, &mut ctx)?;
 
         assert!(matches!(column.0, Utf8Storage::Offsets { .. }));
@@ -477,13 +513,14 @@ mod tests {
     /// view storage, which replaces null rows with empty strings.
     #[test]
     fn varbin_input_with_invalid_null_bytes_reads_views() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let array = VarBinArray::try_new(
             PrimitiveArray::from_iter([0u32, 1, 2]).into_array(),
             ByteBuffer::from(vec![b'a', 0xff]),
             DType::Utf8(Nullability::Nullable),
             Validity::from_iter([true, false]),
+            &mut ctx,
         )?;
-        let mut ctx = VortexSession::empty().create_execution_ctx();
         let column = Utf8Column::decode(array.into_array(), &mut ctx)?;
 
         assert!(matches!(column.0, Utf8Storage::Views { .. }));
@@ -504,7 +541,7 @@ mod tests {
             DType::Utf8(Nullability::Nullable),
             Validity::Array(validity),
         );
-        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let column = Utf8Column::decode(array.into_array(), &mut ctx)?;
 
         assert_eq!(Utf8Column::get(&column, 0), "");
@@ -535,9 +572,10 @@ mod tests {
         )
         .into_array()
         .slice(1..len + 1)?;
-        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         for _ in 0..2 {
             let column = Utf8Column::decode(array.clone(), &mut ctx)?;
+            assert_eq!(Utf8Column::view(&column).len(), len);
             for index in 0..len {
                 assert_eq!(
                     Utf8Column::get(&column, index),
@@ -546,6 +584,14 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn input_rejects_binary_dtype() {
+        let array = VarBinViewArray::from_iter_bin([b"valid UTF-8"]);
+        let mut ctx = SESSION.create_execution_ctx();
+
+        assert!(Utf8Column::decode(array.into_array(), &mut ctx).is_err());
     }
 
     #[test]
@@ -558,7 +604,7 @@ mod tests {
             DType::Utf8(Nullability::NonNullable),
             Validity::NonNullable,
         );
-        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
 
         assert!(Utf8Column::decode(array.into_array(), &mut ctx).is_err());
     }
@@ -568,7 +614,7 @@ mod tests {
     #[case("a referenced batch constant")]
     fn constant_decodes_inlined_and_referenced_values(#[case] value: &str) -> VortexResult<()> {
         let array = ConstantArray::new(Scalar::from(value), 8).into_array();
-        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
 
         let constant = Utf8Column::decode_constant(array, &mut ctx)?;
 

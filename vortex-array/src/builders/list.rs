@@ -71,17 +71,12 @@ impl<O: OffsetBuilderPType> ListBuilder<O> {
         Self::with_capacity_in(
             value_dtype,
             nullability,
-            // We arbitrarily choose 2 times the number of list scalars for the capacity of the
-            // elements builder since we cannot know this ahead of time.
-            DEFAULT_BUILDER_CAPACITY * 2,
             DEFAULT_BUILDER_CAPACITY,
             allocator,
         )
     }
 
-    /// Create a new [`ListArray`] builder with a with the given `capacity`, as well as an initial
-    /// capacity for the `elements` builder (since we cannot know that ahead of time solely based on
-    /// the outer array `capacity`).
+    /// Create a new [`ListArray`] builder with the given `capacity`.
     ///
     /// # Notes
     ///
@@ -90,28 +85,26 @@ impl<O: OffsetBuilderPType> ListBuilder<O> {
     pub fn with_capacity(
         value_dtype: Arc<DType>,
         nullability: Nullability,
-        elements_capacity: usize,
+        _elements_capacity: usize,
         capacity: usize,
     ) -> Self {
         Self::with_capacity_in(
             value_dtype,
             nullability,
-            elements_capacity,
             capacity,
             BufferAllocatorRef::static_ref(),
         )
     }
 
-    /// Creates a list builder with the given capacities using `allocator`.
+    /// Creates a list builder with the given capacity using `allocator`.
     pub fn with_capacity_in(
         value_dtype: Arc<DType>,
         nullability: Nullability,
-        elements_capacity: usize,
         capacity: usize,
         allocator: &BufferAllocatorRef,
     ) -> Self {
         let elements_builder =
-            ChildBuilder::with_capacity(value_dtype.as_ref(), elements_capacity, allocator);
+            ChildBuilder::with_capacity(value_dtype.as_ref(), 2 * capacity, allocator);
         let mut offsets_builder =
             PrimitiveBuilder::<O>::with_capacity_in(NonNullable, capacity + 1, allocator);
 
@@ -184,12 +177,20 @@ impl<O: OffsetBuilderPType> ListBuilder<O> {
             "offsets length must be one more than nulls length."
         );
 
-        ListArray::try_new(
-            self.elements_builder.finish(),
-            self.offsets_builder.finish(),
-            self.nulls.finish_with_nullability(self.dtype.nullability()),
-        )
-        .vortex_expect("Buffer, offsets, and validity must have same length.")
+        let elements = self.elements_builder.finish();
+        let offsets = self.offsets_builder.finish();
+        let validity = self.nulls.finish_with_nullability(self.dtype.nullability());
+
+        // Re-seed the retained offsets builder with the leading 0 for the next batch.
+        self.offsets_builder.append_zero();
+
+        // SAFETY:
+        // - The offsets come from a non-nullable integer builder seeded with a leading zero, so
+        //   they are a non-nullable integer array of at least one non-negative value.
+        // - Every append records `elements_builder.len()` after appending its elements, so the
+        //   offsets increase monotonically and the last one is exactly the elements length.
+        // - The assert above pairs one validity entry with each list.
+        unsafe { ListArray::new_unchecked(elements, offsets, validity) }
     }
 
     /// The [`DType`] of the inner elements. Note that this is **not** the same as the [`DType`] of
@@ -366,23 +367,21 @@ impl<O: OffsetBuilderPType> ArrayBuilder for ListBuilder<O> {
 
     fn append_zeros(&mut self, n: usize) {
         let curr_len = self.elements_builder.len();
-        for _ in 0..n {
-            self.offsets_builder.append_value(
-                O::from_usize(curr_len).vortex_expect("Failed to convert from usize to <O>"),
-            )
-        }
+        self.offsets_builder.append_n_values(
+            O::from_usize(curr_len).vortex_expect("Failed to convert from usize to <O>"),
+            n,
+        );
         self.nulls.append_n_non_nulls(n);
     }
 
     unsafe fn append_nulls_unchecked(&mut self, n: usize) {
         let curr_len = self.elements_builder.len();
-        for _ in 0..n {
-            // A list with a null element is can be a list with a zero-span offset and a validity
-            // bit set
-            self.offsets_builder.append_value(
-                O::from_usize(curr_len).vortex_expect("Failed to convert from usize to <O>"),
-            )
-        }
+        // A list with a null element can be a list with a zero-span offset and a cleared validity
+        // bit.
+        self.offsets_builder.append_n_values(
+            O::from_usize(curr_len).vortex_expect("Failed to convert from usize to <O>"),
+            n,
+        );
         self.nulls.append_n_nulls(n);
     }
 
@@ -394,6 +393,11 @@ impl<O: OffsetBuilderPType> ArrayBuilder for ListBuilder<O> {
         );
 
         self.append_value(scalar.as_list())
+    }
+
+    fn reserve_chunks(&mut self, additional: usize) {
+        self.elements_builder.reserve_chunks(additional);
+        self.nulls.reserve_runs(additional);
     }
 
     fn reserve_exact(&mut self, additional: usize) {
@@ -418,16 +422,18 @@ impl<O: OffsetBuilderPType> ArrayBuilder for ListBuilder<O> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::LazyLock;
 
     use Nullability::NonNullable;
     use Nullability::Nullable;
+    use rstest::rstest;
     use vortex_buffer::BufferAllocatorRef;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
 
     use crate::IntoArray;
-    use crate::array_session;
     use crate::arrays::ChunkedArray;
     use crate::arrays::ListViewArray;
     use crate::arrays::PrimitiveArray;
@@ -448,18 +454,58 @@ mod tests {
     use crate::scalar::Scalar;
     use crate::validity::Validity;
 
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    /// The `ListBuilder` twin of the `ListViewBuilder` bulk empty-list case: `n` empty lists must
+    /// all land at the current end of `elements`, with validity from the method that was called.
+    #[rstest]
+    #[case::zeros(false)]
+    #[case::nulls(true)]
+    fn test_bulk_empty_lists(#[case] null: bool) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype: Arc<DType> = Arc::new(I32.into());
+        let mut builder = ListBuilder::<u64>::with_capacity_in(
+            Arc::clone(&dtype),
+            Nullable,
+            0,
+            BufferAllocatorRef::static_ref(),
+        );
+
+        builder.append_array_as_list(&buffer![1i32, 2].into_array(), &mut ctx)?;
+
+        const N: usize = 5;
+        if null {
+            builder.append_nulls(N);
+        } else {
+            builder.append_zeros(N);
+        }
+
+        let list = builder.finish_into_list();
+        assert_eq!(list.len(), N + 1);
+        let listview = list.into_array().execute::<ListViewArray>(&mut ctx)?;
+        for i in 1..=N {
+            assert_eq!(listview.size_at(i, &mut ctx), 0);
+            assert_eq!(listview.validity()?.execute_is_valid(i, &mut ctx)?, !null,);
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn test_empty() {
         let mut builder = ListBuilder::<u32>::with_capacity_in(
             Arc::new(I32.into()),
             NonNullable,
             0,
-            0,
             BufferAllocatorRef::static_ref(),
         );
 
         let list = builder.finish();
         assert_eq!(list.len(), 0);
+        assert_eq!(
+            list.dtype(),
+            &DType::List(Arc::new(I32.into()), NonNullable)
+        );
     }
 
     #[test]
@@ -468,7 +514,6 @@ mod tests {
         let mut builder = ListBuilder::<u32>::with_capacity_in(
             Arc::clone(&dtype),
             NonNullable,
-            0,
             0,
             BufferAllocatorRef::static_ref(),
         );
@@ -498,20 +543,27 @@ mod tests {
         let list = builder.finish();
         assert_eq!(list.len(), 2);
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let list_array = list.execute::<ListViewArray>(&mut ctx).unwrap();
 
-        assert_eq!(list_array.list_elements_at(0).unwrap().len(), 3);
-        assert_eq!(list_array.list_elements_at(1).unwrap().len(), 3);
+        assert_eq!(list_array.list_elements_at(0, &mut ctx).unwrap().len(), 3);
+        assert_eq!(list_array.list_elements_at(1, &mut ctx).unwrap().len(), 3);
+        let expected = ListArray::new(
+            buffer![1i32, 2, 3, 4, 5, 6].into_array(),
+            buffer![0u32, 3, 6].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        );
+        assert_arrays_eq!(list_array, expected, &mut ctx);
     }
 
     #[test]
     fn test_append_empty_list() {
+        let mut ctx = SESSION.create_execution_ctx();
         let dtype: Arc<DType> = Arc::new(I32.into());
         let mut builder = ListBuilder::<u32>::with_capacity_in(
             Arc::clone(&dtype),
             NonNullable,
-            0,
             0,
             BufferAllocatorRef::static_ref(),
         );
@@ -520,7 +572,18 @@ mod tests {
             builder
                 .append_value(Scalar::list_empty(dtype, NonNullable).as_list())
                 .is_ok()
-        )
+        );
+        let expected = ListArray::new(
+            buffer![0i32; 0].into_array(),
+            buffer![0u32, 0].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        );
+        assert_arrays_eq!(
+            builder.finish(),
+            expected,
+            &mut SESSION.create_execution_ctx()
+        );
     }
 
     #[test]
@@ -529,7 +592,6 @@ mod tests {
         let mut builder = ListBuilder::<u32>::with_capacity_in(
             Arc::clone(&dtype),
             Nullable,
-            0,
             0,
             BufferAllocatorRef::static_ref(),
         );
@@ -563,12 +625,19 @@ mod tests {
         let list = builder.finish();
         assert_eq!(list.len(), 3);
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let list_array = list.execute::<ListViewArray>(&mut ctx).unwrap();
 
-        assert_eq!(list_array.list_elements_at(0).unwrap().len(), 3);
-        assert_eq!(list_array.list_elements_at(1).unwrap().len(), 0);
-        assert_eq!(list_array.list_elements_at(2).unwrap().len(), 3);
+        assert_eq!(list_array.list_elements_at(0, &mut ctx).unwrap().len(), 3);
+        assert_eq!(list_array.list_elements_at(1, &mut ctx).unwrap().len(), 0);
+        assert_eq!(list_array.list_elements_at(2, &mut ctx).unwrap().len(), 3);
+        let expected = ListArray::new(
+            buffer![1i32, 2, 3, 4, 5, 6].into_array(),
+            buffer![0u32, 3, 3, 6].into_array(),
+            Validity::AllValid,
+            &mut ctx,
+        );
+        assert_arrays_eq!(list_array, expected, &mut ctx);
     }
 
     fn test_extend_builder_gen<O: OffsetBuilderPType>() {
@@ -580,12 +649,11 @@ mod tests {
         .into_array();
         assert_eq!(list.len(), 3);
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
 
         let mut builder = ListBuilder::<O>::with_capacity_in(
             Arc::new(I32.into()),
             Nullable,
-            18,
             9,
             BufferAllocatorRef::static_ref(),
         );
@@ -637,6 +705,13 @@ mod tests {
                 )
                 .unwrap(),
         );
+        let independent = ListArray::new(
+            buffer![0i32, 1, 2, 4, 5, 0, 1, 2, 4, 5, 4, 5].into_array(),
+            buffer![0u32, 3, 3, 5, 8, 8, 10, 10, 12].into_array(),
+            Validity::from_iter([true, false, true, true, false, true, false, true]),
+            &mut ctx,
+        );
+        assert_arrays_eq!(actual, independent, &mut ctx);
     }
 
     /// `append_to_builder` must handle any list builder kind without assuming the offset/size
@@ -645,7 +720,7 @@ mod tests {
     /// non-`u64`) offset/size types.
     #[test]
     fn test_append_to_builder_any_list_builder() -> VortexResult<()> {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
 
         let list = ListArray::from_iter_opt_slow::<u64, _, _>(
             [Some(vec![0, 1, 2]), None, Some(vec![4, 5])],
@@ -670,7 +745,6 @@ mod tests {
         let mut lv_u64_u32 = ListViewBuilder::<u64, u32>::with_capacity_in(
             elem_dtype(),
             Nullable,
-            8,
             4,
             BufferAllocatorRef::static_ref(),
         );
@@ -680,7 +754,6 @@ mod tests {
         let mut lv_i64_i32 = ListViewBuilder::<i64, i32>::with_capacity_in(
             elem_dtype(),
             Nullable,
-            8,
             4,
             BufferAllocatorRef::static_ref(),
         );
@@ -690,7 +763,6 @@ mod tests {
         let mut lv_u32_u32 = ListViewBuilder::<u32, u32>::with_capacity_in(
             elem_dtype(),
             Nullable,
-            8,
             4,
             BufferAllocatorRef::static_ref(),
         );
@@ -702,7 +774,6 @@ mod tests {
         let mut list_builder = ListBuilder::<u32>::with_capacity_in(
             elem_dtype(),
             Nullable,
-            8,
             4,
             BufferAllocatorRef::static_ref(),
         );
@@ -712,7 +783,6 @@ mod tests {
         let mut list_builder_i32 = ListBuilder::<i32>::with_capacity_in(
             elem_dtype(),
             Nullable,
-            8,
             4,
             BufferAllocatorRef::static_ref(),
         );
@@ -724,7 +794,7 @@ mod tests {
 
     #[test]
     fn test_append_list_arrays_grow_builder() -> VortexResult<()> {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let dtype: Arc<DType> = Arc::new(I32.into());
 
         // Enough lists to exceed the offsets capacity of a zero-capacity builder, so appending
@@ -742,7 +812,6 @@ mod tests {
             Arc::clone(&dtype),
             Nullable,
             0,
-            0,
             BufferAllocatorRef::static_ref(),
         );
         builder.append_list_array(source.as_view(), &mut ctx)?;
@@ -753,7 +822,6 @@ mod tests {
         let mut builder = ListBuilder::<u32>::with_capacity_in(
             dtype,
             Nullable,
-            0,
             0,
             BufferAllocatorRef::static_ref(),
         );
@@ -770,7 +838,7 @@ mod tests {
     #[test]
     fn test_append_listview_array_flattens_overlaps_and_skips_leading_elements() -> VortexResult<()>
     {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let dtype: Arc<DType> = Arc::new(I32.into());
 
         // Overlapping source, so not zero-copyable to a list:
@@ -805,7 +873,6 @@ mod tests {
             dtype,
             Nullable,
             0,
-            0,
             BufferAllocatorRef::static_ref(),
         );
         builder.append_listview_array(overlapping.as_view(), &mut ctx)?;
@@ -823,6 +890,13 @@ mod tests {
             &mut ctx
         );
 
+        let expected = ListArray::new(
+            buffer![10i32, 20, 10, 60, 70].into_array(),
+            buffer![0u32, 2, 2, 3, 5].into_array(),
+            Validity::from_iter([true, false, true, true]),
+            &mut ctx,
+        );
+        assert_arrays_eq!(list, expected, &mut ctx);
         Ok(())
     }
 
@@ -837,10 +911,12 @@ mod tests {
 
     #[test]
     pub fn test_array_with_gap() {
+        let mut ctx = SESSION.create_execution_ctx();
         let one_trailing_unused_element = ListArray::try_new(
             buffer![1, 2, 3, 4].into_array(),
             buffer![0, 3].into_array(),
             Validity::NonNullable,
+            &mut ctx,
         )
         .unwrap();
 
@@ -848,6 +924,7 @@ mod tests {
             buffer![5, 6].into_array(),
             buffer![0, 2].into_array(),
             Validity::NonNullable,
+            &mut ctx,
         )
         .unwrap();
 
@@ -859,7 +936,7 @@ mod tests {
             DType::List(Arc::new(DType::Primitive(I32, NonNullable)), NonNullable),
         );
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let canon_values = chunked_list
             .unwrap()
             .as_array()
@@ -869,18 +946,18 @@ mod tests {
 
         assert_eq!(
             one_trailing_unused_element
-                .execute_scalar(0, &mut array_session().create_execution_ctx())
+                .execute_scalar(0, &mut SESSION.create_execution_ctx())
                 .unwrap(),
             canon_values
-                .execute_scalar(0, &mut array_session().create_execution_ctx())
+                .execute_scalar(0, &mut SESSION.create_execution_ctx())
                 .unwrap()
         );
         assert_eq!(
             second_array
-                .execute_scalar(0, &mut array_session().create_execution_ctx())
+                .execute_scalar(0, &mut SESSION.create_execution_ctx())
                 .unwrap(),
             canon_values
-                .execute_scalar(1, &mut array_session().create_execution_ctx())
+                .execute_scalar(1, &mut SESSION.create_execution_ctx())
                 .unwrap()
         );
     }
@@ -891,7 +968,6 @@ mod tests {
         let mut builder = ListBuilder::<u64>::with_capacity_in(
             Arc::clone(&dtype),
             Nullable,
-            20,
             10,
             BufferAllocatorRef::static_ref(),
         );
@@ -916,7 +992,7 @@ mod tests {
         let array = builder.finish_into_list();
         assert_eq!(array.len(), 3);
 
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
 
         // Check actual values using scalar_at.
 
@@ -968,7 +1044,6 @@ mod tests {
         let mut builder = ListBuilder::<u64>::with_capacity_in(
             dtype,
             NonNullable,
-            20,
             10,
             BufferAllocatorRef::static_ref(),
         );
@@ -979,11 +1054,10 @@ mod tests {
     #[test]
     fn test_append_array_as_list() {
         let dtype: Arc<DType> = Arc::new(I32.into());
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut builder = ListBuilder::<u32>::with_capacity_in(
             Arc::clone(&dtype),
             NonNullable,
-            20,
             10,
             BufferAllocatorRef::static_ref(),
         );
@@ -1038,7 +1112,6 @@ mod tests {
         let mut builder = ListBuilder::<u32>::with_capacity_in(
             dtype,
             NonNullable,
-            20,
             10,
             BufferAllocatorRef::static_ref(),
         );
@@ -1048,5 +1121,73 @@ mod tests {
                 .append_array_as_list(&wrong_dtype_arr, &mut ctx)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_reuse_finish_into_list() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype: Arc<DType> = Arc::new(I32.into());
+        let mut reused = ListBuilder::<u32>::with_capacity_in(
+            Arc::clone(&dtype),
+            Nullable,
+            4,
+            BufferAllocatorRef::static_ref(),
+        );
+
+        // Consecutive empty finishes must each keep a leading zero offset.
+        for _ in 0..2 {
+            let empty = reused.finish_into_list();
+            assert_eq!(empty.len(), 0);
+            assert_eq!(empty.elements().len(), 0);
+            assert_arrays_eq!(empty.offsets(), PrimitiveArray::from_iter([0u32]), &mut ctx);
+        }
+
+        // Batch 1: nonempty list, null row, empty list, nonempty list.
+        let list_1_2 = Scalar::list(Arc::clone(&dtype), vec![1i32.into(), 2i32.into()], Nullable);
+        let list_null = Scalar::null(DType::List(Arc::clone(&dtype), Nullable));
+        let list_empty = Scalar::list_empty(Arc::clone(&dtype), Nullable);
+        let list_3 = Scalar::list(Arc::clone(&dtype), vec![3i32.into()], Nullable);
+
+        for scalar in [&list_1_2, &list_null, &list_empty, &list_3] {
+            reused.append_value(scalar.as_list())?;
+        }
+        let batch1 = reused.finish_into_list();
+        assert_arrays_eq!(
+            batch1.offsets(),
+            PrimitiveArray::from_iter([0u32, 2, 2, 2, 3]),
+            &mut ctx
+        );
+        assert_eq!(batch1.elements().len(), 3);
+
+        // Batch 2 on the reused builder: null row and nonempty list.
+        let list_10_20_30 = Scalar::list(
+            Arc::clone(&dtype),
+            vec![10i32.into(), 20i32.into(), 30i32.into()],
+            Nullable,
+        );
+        for scalar in [&list_null, &list_10_20_30] {
+            reused.append_value(scalar.as_list())?;
+        }
+        let batch2 = reused.finish_into_list();
+        assert_arrays_eq!(
+            batch2.offsets(),
+            PrimitiveArray::from_iter([0u32, 0, 3]),
+            &mut ctx
+        );
+        assert_eq!(batch2.elements().len(), 3);
+
+        // Batch 1 remains independent of later appends to the reused builder.
+        assert_arrays_eq!(
+            batch1.offsets(),
+            PrimitiveArray::from_iter([0u32, 2, 2, 2, 3]),
+            &mut ctx
+        );
+        assert_arrays_eq!(
+            batch1.elements(),
+            PrimitiveArray::from_iter([1i32, 2, 3]),
+            &mut ctx
+        );
+
+        Ok(())
     }
 }

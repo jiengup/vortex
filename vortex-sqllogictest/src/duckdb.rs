@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bigdecimal::BigDecimal;
+use bigdecimal::RoundingMode;
 use datafusion_sqllogictest::DFColumnType;
 use regex::RegexBuilder;
 use sqllogictest::DBOutput;
@@ -45,8 +46,13 @@ pub struct DuckDB {
 }
 
 impl DuckDB {
-    pub fn try_new() -> Result<Self, DuckDBTestError> {
-        let db = Database::open_in_memory()?;
+    pub fn try_new(threads: Option<usize>) -> Result<Self, DuckDBTestError> {
+        let threads = threads.map(|threads| threads.to_string());
+        let mut options = vec![("async_threads", "1")];
+        if let Some(threads) = &threads {
+            options.push(("threads", threads.as_str()));
+        }
+        let db = Database::open_in_memory_with_config(&options)?;
         db.register_vortex_scan_replacement()?;
         initialize(&db)?;
 
@@ -148,7 +154,53 @@ pub fn duckdb_validator(
         }
     }
 
-    Iterator::eq(actual.iter(), expected.iter())
+    actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected.iter())
+            .all(|(actual, expected)| line_matches(actual, expected))
+}
+
+/// Compares one output line value by value, see [`value_matches`].
+fn line_matches(actual: &str, expected: &str) -> bool {
+    let actual = actual.split(' ').collect::<Vec<_>>();
+    let expected = expected.split(' ').collect::<Vec<_>>();
+
+    actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected.iter())
+            .all(|(actual, expected)| value_matches(actual, expected))
+}
+
+/// Whether `actual` is equal to `expected`, is the same number at a different scale, or is the
+/// same number with more fractional digits.
+///
+/// TPC-H and TPC-DS share their expected results between DataFusion and DuckDB. DataFusion
+/// prints decimals at their full scale (`4.10`), while this adapter strips trailing zeros
+/// (`4.1`). DataFusion also truncates decimal division and `avg`, where DuckDB calculates them
+/// as `DOUBLE` and prints more fractional digits. Thus a DuckDB value with more fractional
+/// digits than the expected value matches when it truncates to the expected value, ignoring the
+/// expected value's trailing zeros (`96.075905…` matches `96.075900`).
+fn value_matches(actual: &str, expected: &str) -> bool {
+    if actual == expected {
+        return true;
+    }
+
+    let (Ok(actual_number), Ok(expected_number)) =
+        (BigDecimal::from_str(actual), BigDecimal::from_str(expected))
+    else {
+        return false;
+    };
+    if actual_number == expected_number {
+        return true;
+    }
+
+    let truncated_scale = expected_number.normalized().fractional_digit_count();
+    expected.contains('.')
+        && truncated_scale > 0
+        && actual_number.fractional_digit_count() > expected_number.fractional_digit_count()
+        && actual_number.with_scale_round(truncated_scale, RoundingMode::Down) == expected_number
 }
 
 #[async_trait]
@@ -294,6 +346,7 @@ impl std::fmt::Display for ValueDisplayAdapter {
             | ExtractedValue::TimestampMs(_)
             | ExtractedValue::TimestampS(_)
             | ExtractedValue::TimestampTz(_)
+            | ExtractedValue::TimestampTzNs(_)
             | ExtractedValue::List(_)
             | ExtractedValue::Unsupported(_) => write!(f, "{}", self.0),
         }
@@ -389,7 +442,7 @@ mod tests {
         assert!(duckdb_validator(
             identity,
             &actual,
-            &["<REGEX>:SELECT projections".to_string()]
+            &["<REGEX>:physical_plan.*SELECT projections".to_string()]
         ));
         assert!(!duckdb_validator(
             identity,
@@ -405,7 +458,7 @@ mod tests {
         assert!(!duckdb_validator(
             identity,
             &actual,
-            &["<!REGEX>:SELECT projections".to_string()]
+            &["<!REGEX>:physical_plan.*SELECT projections".to_string()]
         ));
     }
 
@@ -422,6 +475,36 @@ mod tests {
             &actual,
             &["5".to_string(), "2".to_string()]
         ));
+    }
+
+    #[rstest]
+    #[case("25.537587116855", "25.537587", true)]
+    #[case("-31.91907079646", "-31.91907", true)]
+    #[case("104.161099446459", "104.161", true)]
+    #[case("A F 0.050144597063 147790", "A F 0.050144 147790", true)]
+    #[case("4.1", "4.10", true)]
+    #[case("8622", "8622.00", true)]
+    #[case("A 2888.4 21.8", "A 2888.40 21.800000", true)]
+    #[case("96.075905070942", "96.075900", true)]
+    #[case("10842.586666666666", "10842.586666", true)]
+    #[case("-31.91907079646", "-31.919070", true)]
+    #[case("4.11", "4.10", false)]
+    #[case("96.075995", "96.075900", false)]
+    #[case("4.593670124475", "4.593669", false)]
+    #[case("1.9", "1", false)]
+    #[case("12", "1", false)]
+    #[case("0.5x", "0.5", false)]
+    #[case("A F 0.05", "A F 0.05 1", false)]
+    fn validator_allows_extra_fractional_digits(
+        #[case] actual: &str,
+        #[case] expected: &str,
+        #[case] matches: bool,
+    ) {
+        let actual = vec![vec![actual.to_string()]];
+        assert_eq!(
+            duckdb_validator(identity, &actual, &[expected.to_string()]),
+            matches
+        );
     }
 
     #[test]

@@ -135,6 +135,7 @@ pub trait NativePType:
     + FromPrimitiveOrF16
     + ToBytes
     + TryFromBytes
+    + crate::block::BlockValue
     + private::Sealed
     + 'static
 {
@@ -270,6 +271,13 @@ pub trait PTypeUpcast {
 
 macro_rules! native_ptype {
     ($T:ty, $ptype:tt) => {
+        impl crate::block::sealed::Sealed for $T {}
+
+        impl crate::block::BlockValue for $T {
+            const BLOCK_TYPE: crate::block::BlockType =
+                crate::block::BlockType::Primitive(PType::$ptype);
+        }
+
         impl crate::dtype::NativeDType for $T {
             fn dtype() -> DType {
                 DType::Primitive(PType::$ptype, crate::dtype::Nullability::NonNullable)
@@ -306,6 +314,13 @@ macro_rules! native_ptype {
 
 macro_rules! native_float_ptype {
     ($T:ty, $ptype:tt) => {
+        impl crate::block::sealed::Sealed for $T {}
+
+        impl crate::block::BlockValue for $T {
+            const BLOCK_TYPE: crate::block::BlockType =
+                crate::block::BlockType::Primitive(PType::$ptype);
+        }
+
         impl crate::dtype::NativeDType for $T {
             fn dtype() -> DType {
                 DType::Primitive(PType::$ptype, crate::dtype::Nullability::NonNullable)
@@ -351,6 +366,59 @@ native_ptype!(i64, I64);
 native_float_ptype!(f16, F16);
 native_float_ptype!(f32, F32);
 native_float_ptype!(f64, F64);
+
+/// Dispatches a [`PType`] to a compile-time byte width for structural kernels.
+///
+/// Accepts an owned or borrowed [`PType`], evaluated once, and specializes 1, 2, 4, and 8 bytes.
+/// Kernels can operate on `[u8; W]` records as bit patterns. Callers preserve the original dtype
+/// when rebuilding arrays, including signedness and floating-point interpretation.
+///
+/// The optional `widths = [...]` list and required fallback follow
+/// [`match_each_power_of_two_width!`](crate::match_each_power_of_two_width).
+///
+/// # Examples
+///
+/// ```
+/// use vortex_array::dtype::PType;
+/// use vortex_array::match_each_ptype_width;
+///
+/// let width = match_each_ptype_width!(PType::F32, |W| { W }, _ => { unreachable!() });
+/// assert_eq!(width, 4);
+/// ```
+///
+/// Decimal storage types use
+/// [`match_each_decimal_type_width!`](crate::match_each_decimal_type_width):
+///
+/// ```compile_fail
+/// use vortex_array::dtype::DecimalType;
+/// use vortex_array::match_each_ptype_width;
+///
+/// match_each_ptype_width!(DecimalType::I32, |W| { W }, _ => { unreachable!() });
+/// ```
+#[macro_export]
+macro_rules! match_each_ptype_width {
+    (
+        $ptype:expr,
+        widths = [$($width:literal),+ $(,)?],
+        |$W:ident| $body:block,
+        $other:pat => $fallback:block $(,)?
+    ) => {
+        $crate::match_each_power_of_two_width!(
+            $crate::dtype::PType::byte_width(&$ptype),
+            widths = [$($width),+],
+            |$W| $body,
+            $other => $fallback,
+        )
+    };
+    ($ptype:expr, |$W:ident| $body:block, $other:pat => $fallback:block $(,)?) => {
+        $crate::match_each_ptype_width!(
+            $ptype,
+            widths = [1, 2, 4, 8],
+            |$W| $body,
+            $other => $fallback,
+        )
+    };
+}
 
 /// Macro to match over each PType, binding the corresponding native type (from `NativePType`)
 #[macro_export]
@@ -774,6 +842,32 @@ impl PType {
         self.byte_width() * 8
     }
 
+    /// Returns whether every value of this type is representable in `to` without loss.
+    pub(crate) fn casts_losslessly_to(self, to: Self) -> bool {
+        if self == to {
+            return true;
+        }
+        if (self.is_unsigned_int() && to.is_unsigned_int())
+            || (self.is_signed_int() && to.is_signed_int())
+            || (self.is_float() && to.is_float())
+        {
+            return self.byte_width() <= to.byte_width();
+        }
+        if self.is_unsigned_int() && to.is_signed_int() {
+            return self.byte_width() < to.byte_width();
+        }
+        if self.is_int() && to.is_float() {
+            let minimum_float_width = match self.byte_width() {
+                1 => 2,
+                2 => 4,
+                4 => 8,
+                _ => return false,
+            };
+            return to.byte_width() >= minimum_float_width;
+        }
+        false
+    }
+
     /// Returns the maximum value of this PType if it is an integer type
     /// Returns `u64::MAX` if the value is too large to fit in a `u64`
     #[inline]
@@ -843,9 +937,16 @@ impl PType {
     }
 
     /// Returns the wider of two unsigned integer [`PType`]s based on byte width.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either type is not an unsigned integer.
     #[inline]
     pub const fn max_unsigned_ptype(self, other: Self) -> Self {
-        debug_assert!(self.is_unsigned_int() && other.is_unsigned_int());
+        assert!(
+            self.is_unsigned_int() && other.is_unsigned_int(),
+            "max_unsigned_ptype requires two unsigned integer types"
+        );
         if self.byte_width() >= other.byte_width() {
             self
         } else {
@@ -854,9 +955,16 @@ impl PType {
     }
 
     /// Returns the wider of two signed integer [`PType`]s based on byte width.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either type is not a signed integer.
     #[inline]
     pub const fn max_signed_ptype(self, other: Self) -> Self {
-        debug_assert!(self.is_signed_int() && other.is_signed_int());
+        assert!(
+            self.is_signed_int() && other.is_signed_int(),
+            "max_signed_ptype requires two signed integer types"
+        );
         if self.byte_width() >= other.byte_width() {
             self
         } else {
@@ -938,8 +1046,7 @@ macro_rules! try_from_bytes {
         impl ToBytes for $T {
             #[inline]
             fn to_le_bytes(&self) -> &[u8] {
-                // NOTE(ngates): this assumes the platform is little-endian. Currently enforced
-                //  with a flag cfg(target_endian = "little")
+                // The crate requires a little-endian target, so native byte order is sufficient.
                 let raw_ptr = (self as *const $T).cast::<u8>();
                 unsafe { std::slice::from_raw_parts(raw_ptr, std::mem::size_of::<$T>()) }
             }
@@ -992,45 +1099,104 @@ physical_ptype!(u64, u64);
 
 #[cfg(test)]
 mod tests {
+    use std::panic::catch_unwind;
+
     use super::*;
 
     #[test]
-    fn try_from_bytes() {
-        assert_eq!(u8::try_from_le_bytes(&[0x01]).unwrap(), 0x01);
-        assert_eq!(u16::try_from_le_bytes(&[0x01, 0x02]).unwrap(), 0x0201);
-        assert_eq!(
-            u32::try_from_le_bytes(&[0x01, 0x02, 0x03, 0x04]).unwrap(),
-            0x04030201
-        );
-        assert_eq!(
-            u64::try_from_le_bytes(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]).unwrap(),
-            0x0807060504030201
-        );
+    fn max_unsigned_ptype_rejects_invalid_types() {
+        for (lhs, rhs) in [(PType::F32, PType::U8), (PType::U8, PType::I64)] {
+            let panic = catch_unwind(|| lhs.max_unsigned_ptype(rhs))
+                .expect_err("both arguments must be unsigned integers");
+            assert_eq!(
+                panic.downcast_ref::<&str>().copied(),
+                Some("max_unsigned_ptype requires two unsigned integer types")
+            );
+        }
+    }
+
+    #[test]
+    fn max_signed_ptype_rejects_invalid_types() {
+        for (lhs, rhs) in [(PType::U64, PType::I8), (PType::I8, PType::F32)] {
+            let panic = catch_unwind(|| lhs.max_signed_ptype(rhs))
+                .expect_err("both arguments must be signed integers");
+            assert_eq!(
+                panic.downcast_ref::<&str>().copied(),
+                Some("max_signed_ptype requires two signed integer types")
+            );
+        }
+    }
+
+    #[test]
+    fn try_from_bytes() -> VortexResult<()> {
+        let bytes = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09];
+
+        assert_eq!(u8::try_from_le_bytes(&bytes[..1])?, 0x01);
+        assert!(u8::try_from_le_bytes(&[]).is_err());
+        assert!(u8::try_from_le_bytes(&bytes[..2]).is_err());
+
+        assert_eq!(u16::try_from_le_bytes(&bytes[..2])?, 0x0201);
+        assert!(u16::try_from_le_bytes(&bytes[..1]).is_err());
+        assert!(u16::try_from_le_bytes(&bytes[..3]).is_err());
+
+        assert_eq!(u32::try_from_le_bytes(&bytes[..4])?, 0x0403_0201);
+        assert!(u32::try_from_le_bytes(&bytes[..3]).is_err());
+        assert!(u32::try_from_le_bytes(&bytes[..5]).is_err());
+
+        assert_eq!(u64::try_from_le_bytes(&bytes[..8])?, 0x0807_0605_0403_0201);
+        assert!(u64::try_from_le_bytes(&bytes[..7]).is_err());
+        assert!(u64::try_from_le_bytes(&bytes[..9]).is_err());
+
+        Ok(())
     }
 
     #[test]
     fn to_bytes_rt() {
-        assert_eq!(&0x01u8.to_le_bytes(), &[0x01]);
-        assert_eq!(&0x0201u16.to_le_bytes(), &[0x01, 0x02]);
+        assert_eq!(ToBytes::to_le_bytes(&0x01u8), &[0x01]);
+        assert_eq!(ToBytes::to_le_bytes(&0x0201u16), &[0x01, 0x02]);
 
-        assert_eq!(u8::try_from_le_bytes(&42_u8.to_le_bytes()).unwrap(), 42);
-        assert_eq!(u16::try_from_le_bytes(&42_u16.to_le_bytes()).unwrap(), 42);
-        assert_eq!(u32::try_from_le_bytes(&42_u32.to_le_bytes()).unwrap(), 42);
-        assert_eq!(u64::try_from_le_bytes(&42_u64.to_le_bytes()).unwrap(), 42);
-        assert_eq!(i8::try_from_le_bytes(&42_i8.to_le_bytes()).unwrap(), 42);
-        assert_eq!(i16::try_from_le_bytes(&42_i16.to_le_bytes()).unwrap(), 42);
-        assert_eq!(i32::try_from_le_bytes(&42_i32.to_le_bytes()).unwrap(), 42);
-        assert_eq!(i64::try_from_le_bytes(&42_i64.to_le_bytes()).unwrap(), 42);
         assert_eq!(
-            f16::try_from_le_bytes(&f16::from_f32(42.0).to_le_bytes()).unwrap(),
+            u8::try_from_le_bytes(ToBytes::to_le_bytes(&42_u8)).unwrap(),
+            42
+        );
+        assert_eq!(
+            u16::try_from_le_bytes(ToBytes::to_le_bytes(&42_u16)).unwrap(),
+            42
+        );
+        assert_eq!(
+            u32::try_from_le_bytes(ToBytes::to_le_bytes(&42_u32)).unwrap(),
+            42
+        );
+        assert_eq!(
+            u64::try_from_le_bytes(ToBytes::to_le_bytes(&42_u64)).unwrap(),
+            42
+        );
+        assert_eq!(
+            i8::try_from_le_bytes(ToBytes::to_le_bytes(&42_i8)).unwrap(),
+            42
+        );
+        assert_eq!(
+            i16::try_from_le_bytes(ToBytes::to_le_bytes(&42_i16)).unwrap(),
+            42
+        );
+        assert_eq!(
+            i32::try_from_le_bytes(ToBytes::to_le_bytes(&42_i32)).unwrap(),
+            42
+        );
+        assert_eq!(
+            i64::try_from_le_bytes(ToBytes::to_le_bytes(&42_i64)).unwrap(),
+            42
+        );
+        assert_eq!(
+            f16::try_from_le_bytes(ToBytes::to_le_bytes(&f16::from_f32(42.0))).unwrap(),
             f16::from_f32(42.0)
         );
         assert_eq!(
-            f32::try_from_le_bytes(&42.0_f32.to_le_bytes()).unwrap(),
+            f32::try_from_le_bytes(ToBytes::to_le_bytes(&42.0_f32)).unwrap(),
             42.0
         );
         assert_eq!(
-            f64::try_from_le_bytes(&42.0_f64.to_le_bytes()).unwrap(),
+            f64::try_from_le_bytes(ToBytes::to_le_bytes(&42.0_f64)).unwrap(),
             42.0
         );
     }
@@ -1086,6 +1252,19 @@ mod tests {
         assert!(<f32 as NativePType>::is_nan(b));
         assert!(<f32 as NativePType>::is_eq(a, b));
         assert!(<f32 as NativePType>::total_compare(a, b) == Ordering::Equal);
+    }
+
+    #[test]
+    fn native_ptype_is_eq_distinguishes_float_bit_patterns() {
+        let nan = f32::NAN;
+        // The lowest bit is part of the NaN payload. Flipping it gives another NaN
+        // with the same sign but a different bit pattern.
+        let nan_with_different_payload = f32::from_bits(nan.to_bits() ^ 1);
+        assert!(!<f32 as NativePType>::is_eq(
+            nan,
+            nan_with_different_payload
+        ));
+        assert!(!<f32 as NativePType>::is_eq(0.0, -0.0));
     }
 
     #[test]

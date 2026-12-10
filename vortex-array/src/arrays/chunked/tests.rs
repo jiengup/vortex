@@ -4,24 +4,38 @@
 use std::sync::Arc;
 use std::sync::LazyLock;
 
+use rand::RngExt;
+use rand::SeedableRng;
+use rand::prelude::StdRng;
+use rstest::rstest;
 use vortex_buffer::Buffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
+use crate::AnyCanonical;
+use crate::ArrayDeserialization;
+use crate::ArrayParts;
+use crate::ArrayPlugin;
+use crate::ArrayRef;
+use crate::ArraySlots;
 use crate::Canonical;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
-use crate::array_session;
 use crate::arrays::Chunked;
 use crate::arrays::ChunkedArray;
+use crate::arrays::DictArray;
+use crate::arrays::FixedSizeListArray;
 use crate::arrays::ListArray;
 use crate::arrays::ListViewArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::StructArray;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::chunked::ChunkedArrayExt;
-use crate::arrays::dict_test::gen_dict_primitive_chunks;
+use crate::arrays::chunked::ChunkedData;
+use crate::arrays::chunked::ChunkedSlots;
+use crate::arrays::chunked::array::ChunkedArraySlotsExt;
+use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::arrays::struct_::StructArrayExt;
 use crate::assert_arrays_eq;
 use crate::builders::builder_with_capacity_in;
@@ -30,9 +44,69 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::PType::I32;
 use crate::executor::execute_into_builder;
+use crate::serde::ArrayChildren;
 use crate::validity::Validity;
 
-static SESSION: LazyLock<VortexSession> = LazyLock::new(array_session);
+static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+struct OffsetsOnly<'a> {
+    offsets: &'a ArrayRef,
+    nchunks: usize,
+}
+
+impl ArrayChildren for OffsetsOnly<'_> {
+    fn get(&self, index: usize, _dtype: &DType, len: usize) -> VortexResult<ArrayRef> {
+        assert_eq!(
+            index,
+            ChunkedSlots::CHUNK_OFFSETS,
+            "attempted to decode data child {index} with length {len}"
+        );
+
+        // Return the actual offset count so the test can exercise a count mismatch.
+        Ok(self.offsets.clone())
+    }
+
+    fn len(&self) -> usize {
+        self.nchunks + 1
+    }
+}
+
+#[rstest]
+#[case::empty(&[], 0, 0, "must have at least one chunk offset")]
+#[case::nonzero_start(&[1, 3], 1, 3, "must start at zero")]
+#[case::decreasing(&[0, 2, 1, 3], 3, 3, "must be nondecreasing")]
+#[case::wrong_end(&[0, usize::MAX], 1, 3, "must end at the array length")]
+#[case::too_few(&[0, 3], 2, 3, "must have one more chunk offset than chunks")]
+#[case::too_many(&[0, 1, 3], 1, 3, "must have one more chunk offset than chunks")]
+fn rejects_invalid_chunk_offsets(
+    #[case] offsets: &[usize],
+    #[case] nchunks: usize,
+    #[case] len: usize,
+    #[case] expected_error: &str,
+) {
+    let dtype = DType::from(PType::U64);
+    let offset_array = ChunkedData::make_chunk_offsets_array(offsets);
+    let children = OffsetsOnly {
+        offsets: &offset_array,
+        nchunks,
+    };
+    let parts = ArrayDeserialization::new(Chunked.id(), &dtype, len, &[], &[], &children);
+    let err = Chunked.deserialize(parts, &SESSION).unwrap_err();
+    assert!(err.to_string().contains(expected_error), "{err}");
+
+    let mut slots = ArraySlots::with_capacity(nchunks + 1);
+    slots.push(Some(offset_array));
+    slots.resize(nchunks + 1, Some(buffer![0u64, 0].into_array()));
+    let err = ChunkedArray::try_from_parts(ArrayParts::new(
+        Chunked,
+        dtype,
+        len,
+        ChunkedData::new(offsets.to_vec()),
+        slots,
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains(expected_error), "{err}");
+}
 
 fn chunked_array() -> ChunkedArray {
     ChunkedArray::try_new(
@@ -44,6 +118,28 @@ fn chunked_array() -> ChunkedArray {
         DType::Primitive(PType::U64, Nullability::NonNullable),
     )
     .unwrap()
+}
+
+fn dictionary_chunks(chunk_count: usize) -> (ArrayRef, PrimitiveArray) {
+    let mut expected = Vec::new();
+    let chunks = (0..chunk_count)
+        .map(|_| {
+            let mut rng = StdRng::seed_from_u64(0);
+            let values: Vec<u32> = (0..3).map(|_| rng.random()).collect();
+            let codes: Vec<u16> = (0..8)
+                .map(|_| u16::try_from(rng.random_range(0usize..3)).unwrap())
+                .collect();
+            expected.extend(codes.iter().map(|&code| values[usize::from(code)]));
+            DictArray::try_new(
+                PrimitiveArray::from_iter(codes).into_array(),
+                PrimitiveArray::from_iter(values).into_array(),
+            )
+            .unwrap()
+            .into_array()
+        })
+        .collect::<ChunkedArray>()
+        .into_array();
+    (chunks, PrimitiveArray::from_iter(expected))
 }
 
 #[test]
@@ -110,16 +206,10 @@ fn builder_kernel_nested_chunked_of_chunked() {
 fn builder_kernel_path_repeated_shared_chunked_dict_execution() {
     let mut ctx = SESSION.create_execution_ctx();
 
-    let array = gen_dict_primitive_chunks::<u32, u16>(8, 3, 3);
+    let (array, expected) = dictionary_chunks(3);
     let keep_alive = array.clone();
     let dtype = array.dtype().clone();
     let len = array.len();
-
-    let expected = array
-        .clone()
-        .execute::<Canonical>(&mut ctx)
-        .unwrap()
-        .into_array();
 
     let first = {
         let builder =
@@ -144,14 +234,8 @@ fn builder_kernel_path_repeated_shared_chunked_dict_execution() {
 #[test]
 fn execute_path_repeated_shared_chunked_dict_execution() {
     let mut ctx = SESSION.create_execution_ctx();
-    let array = gen_dict_primitive_chunks::<u32, u16>(8, 3, 3);
+    let (array, expected) = dictionary_chunks(3);
     let keep_alive = array.clone();
-
-    let expected_source = gen_dict_primitive_chunks::<u32, u16>(8, 3, 3);
-    let expected = expected_source
-        .execute::<Canonical>(&mut ctx)
-        .unwrap()
-        .into_array();
 
     let first = array
         .clone()
@@ -167,33 +251,237 @@ fn execute_path_repeated_shared_chunked_dict_execution() {
     assert_arrays_eq!(second, expected, &mut ctx);
 }
 
+#[rstest::rstest]
+#[case(false, 2)]
+#[case(true, 2)]
+#[case(false, 0)]
+#[case(true, 0)]
+fn execute_path_repeated_shared_chunked_fsl(
+    #[case] nested: bool,
+    #[case] list_size: u32,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let elements = PrimitiveArray::from_iter(0..(2 * list_size)).into_array();
+    let chunk = FixedSizeListArray::new(elements, list_size, Validity::from_iter([true, false]), 2)
+        .into_array();
+    let child = if nested {
+        ChunkedArray::try_new(vec![chunk.clone()], chunk.dtype().clone())?.into_array()
+    } else {
+        chunk.clone()
+    };
+    let array =
+        ChunkedArray::try_new(vec![child.clone(), child], chunk.dtype().clone())?.into_array();
+    let expected = FixedSizeListArray::new(
+        PrimitiveArray::from_iter((0..(2 * list_size)).chain(0..(2 * list_size))).into_array(),
+        list_size,
+        Validity::from_iter([true, false, true, false]),
+        4,
+    );
+
+    for _ in 0..2 {
+        let output = array.clone().execute::<Canonical>(&mut ctx)?.into_array();
+        assert_arrays_eq!(output, expected.clone(), &mut ctx);
+        assert_arrays_eq!(
+            array.as_::<Chunked>().chunk(0).clone(),
+            chunk.clone(),
+            &mut ctx
+        );
+        assert_arrays_eq!(
+            array.as_::<Chunked>().chunk(1).clone(),
+            chunk.clone(),
+            &mut ctx
+        );
+    }
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case(false, 0)]
+#[case(true, 0)]
+#[case(false, 2)]
+#[case(true, 2)]
+fn swizzle_shared_structs(#[case] nested: bool, #[case] nfields: usize) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let field = buffer![10u64, 20].into_array();
+    let names = (0..nfields).map(|idx| format!("field_{idx}")).collect();
+    let chunk = StructArray::try_new(
+        names,
+        std::iter::repeat_n(field.clone(), nfields),
+        2,
+        Validity::from_iter([true, false]),
+    )?;
+    let expected = StructArray::try_new(
+        chunk.names().clone(),
+        std::iter::repeat_n(buffer![10u64, 20, 10, 20].into_array(), nfields),
+        4,
+        Validity::from_iter([true, false, true, false]),
+    )?;
+    let child = if nested {
+        ChunkedArray::try_new(vec![chunk.clone().into_array()], chunk.dtype().clone())?.into_array()
+    } else {
+        chunk.clone().into_array()
+    };
+    let array =
+        ChunkedArray::try_new(vec![child.clone(), child], chunk.dtype().clone())?.into_array();
+
+    for _ in 0..2 {
+        let output = array.clone().execute::<StructArray>(&mut ctx)?;
+        if !nested {
+            for idx in 0..nfields {
+                assert!(ArrayRef::ptr_eq(
+                    output.unmasked_field(idx).as_::<Chunked>().chunk(0),
+                    &field,
+                ));
+            }
+        }
+        assert_arrays_eq!(output, expected.clone(), &mut ctx);
+    }
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case(false, false, false)]
+#[case(true, false, false)]
+#[case(false, true, false)]
+#[case(true, true, false)]
+#[case(false, true, true)]
+#[case(true, true, true)]
+fn swizzle_shared_lists(
+    #[case] nested: bool,
+    #[case] views: bool,
+    #[case] overlapping: bool,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let validity = Validity::from_iter([true, false, true]);
+    let chunk = if overlapping {
+        ListViewArray::new(
+            buffer![99i32, 10, 11, 12, 88].into_array(),
+            buffer![2i64, 2, 1].into_array(),
+            buffer![2i16, 1, 2].into_array(),
+            validity,
+            &mut ctx,
+        )
+        .into_array()
+    } else if views {
+        let view = ListViewArray::new(
+            buffer![99i32, 11, 12, 42, 10, 11, 88].into_array(),
+            buffer![1u32, 3, 4].into_array(),
+            buffer![2u16, 1, 2].into_array(),
+            validity,
+            &mut ctx,
+        );
+        // SAFETY: the views are contiguous and non-overlapping, with unreferenced ends.
+        unsafe { view.with_zero_copy_to_list(true) }.into_array()
+    } else {
+        ListArray::try_new(
+            buffer![99i32, 11, 12, 42, 10, 11, 88].into_array(),
+            buffer![1i32, 3, 4, 6].into_array(),
+            validity,
+            &mut ctx,
+        )?
+        .into_array()
+    };
+    let child = if nested {
+        ChunkedArray::try_new(vec![chunk.clone()], chunk.dtype().clone())?.into_array()
+    } else {
+        chunk.clone()
+    };
+    let array =
+        ChunkedArray::try_new(vec![child.clone(), child], chunk.dtype().clone())?.into_array();
+    let expected = ListArray::try_new(
+        buffer![11i32, 12, 0, 10, 11, 11, 12, 0, 10, 11].into_array(),
+        buffer![0u64, 2, 3, 5, 7, 8, 10].into_array(),
+        Validity::from_iter([true, false, true, true, false, true]),
+        &mut ctx,
+    )?;
+
+    for _ in 0..2 {
+        let output = array.clone().execute::<ListViewArray>(&mut ctx)?;
+        assert_eq!(output.elements().len(), if overlapping { 6 } else { 10 });
+        assert_eq!(output.is_zero_copy_to_list(), !overlapping);
+        assert_arrays_eq!(output, expected.clone(), &mut ctx);
+    }
+    Ok(())
+}
+
+#[test]
+fn swizzle_empty_list_rows() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let chunk = ListArray::try_new(
+        buffer![1u64, 2, 3].into_array(),
+        buffer![2u32, 2, 2].into_array(),
+        Validity::from_iter([true, false]),
+        &mut ctx,
+    )?
+    .into_array();
+    let array = ChunkedArray::try_new(vec![chunk.clone(), chunk.clone()], chunk.dtype().clone())?;
+    let output = array.into_array().execute::<ListViewArray>(&mut ctx)?;
+    let expected = ListArray::try_new(
+        Buffer::<u64>::empty().into_array(),
+        buffer![0u32, 0, 0, 0, 0].into_array(),
+        Validity::from_iter([true, false, true, false]),
+        &mut ctx,
+    )?;
+    assert!(output.elements().is_empty());
+    assert_arrays_eq!(output, expected, &mut ctx);
+    Ok(())
+}
+
+/// Single steps can return a list chunk before it is a `List` or `ListView`.
+#[test]
+fn single_step_swizzle_list_revisits_unfinished_chunk() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = ListArray::try_new(
+        buffer![1i32, 2, 3].into_array(),
+        buffer![0u32, 1, 3].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+    let chunked = |chunks: Vec<ArrayRef>| {
+        VortexResult::Ok(ChunkedArray::try_new(chunks, values.dtype().clone())?.into_array())
+    };
+    // One single step only executes the innermost array, leaving `inner` chunked.
+    let inner = chunked(vec![
+        chunked(vec![values.clone(), values.clone()])?,
+        values.clone(),
+    ])?;
+    let mut array = chunked(vec![inner, values.clone()])?;
+
+    for _ in 0..16 {
+        if array.is::<AnyCanonical>() {
+            break;
+        }
+        array = array.execute::<ArrayRef>(&mut ctx)?;
+    }
+
+    let expected = ListArray::try_new(
+        buffer![1i32, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3].into_array(),
+        buffer![0u32, 1, 3, 4, 6, 7, 9, 10, 12].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?;
+    assert_arrays_eq!(array, expected, &mut ctx);
+    Ok(())
+}
+
 #[test]
 fn execute_path_nested_chunked_dict_of_dict_into_canonical() {
     let mut ctx = SESSION.create_execution_ctx();
-    let inner_1 = gen_dict_primitive_chunks::<u32, u16>(8, 3, 2);
-    let inner_2 = gen_dict_primitive_chunks::<u32, u16>(8, 3, 3);
-    let outer = ChunkedArray::try_new(
-        vec![inner_1.clone(), inner_2.clone()],
-        inner_1.dtype().clone(),
-    )
-    .unwrap()
-    .into_array();
+    let (inner_1, expected_1) = dictionary_chunks(2);
+    let (inner_2, expected_2) = dictionary_chunks(3);
+    let outer = ChunkedArray::try_new(vec![inner_1.clone(), inner_2], inner_1.dtype().clone())
+        .unwrap()
+        .into_array();
     let keep_alive = outer.clone();
 
-    let expected = {
-        let mut builder = builder_with_capacity_in(
-            outer.dtype(),
-            outer.len(),
-            vortex_buffer::BufferAllocatorRef::static_ref(),
-        );
-        inner_1
-            .append_to_builder(builder.as_mut(), &mut ctx)
-            .unwrap();
-        inner_2
-            .append_to_builder(builder.as_mut(), &mut ctx)
-            .unwrap();
-        builder.finish()
-    };
+    let expected = PrimitiveArray::from_iter(
+        expected_1
+            .as_slice::<u32>()
+            .iter()
+            .chain(expected_2.as_slice::<u32>())
+            .copied(),
+    );
 
     let first = outer
         .clone()
@@ -217,9 +505,10 @@ fn with_slot_rewrites_chunk_and_offsets() {
     let replacement = buffer![1u64, 2, 3].into_array();
     // SAFETY: the replacement chunk has the same logical values as the original chunk; only the
     // physical child handle changes.
-    let array = unsafe { array.with_slot(1, replacement) }.unwrap();
+    let array = unsafe { array.with_slot(1, replacement.clone()) }.unwrap();
     let array = array.as_::<Chunked>();
 
+    assert!(ArrayRef::ptr_eq(array.chunk(0), &replacement));
     assert_eq!(array.nchunks(), 3);
     assert_eq!(array.chunk_offset_values(), [0, 3, 6, 9]);
     assert_arrays_eq!(
@@ -249,123 +538,6 @@ fn with_slot_rejects_len_mismatch() {
 }
 
 #[test]
-fn slice_middle() {
-    let mut ctx = SESSION.create_execution_ctx();
-    assert_arrays_eq!(
-        chunked_array().slice(2..5).unwrap(),
-        PrimitiveArray::from_iter([3u64, 4, 5]),
-        &mut ctx
-    );
-}
-
-#[test]
-fn slice_begin() {
-    let mut ctx = SESSION.create_execution_ctx();
-    assert_arrays_eq!(
-        chunked_array().slice(1..3).unwrap(),
-        PrimitiveArray::from_iter([2u64, 3]),
-        &mut ctx
-    );
-}
-
-#[test]
-fn slice_aligned() {
-    let mut ctx = SESSION.create_execution_ctx();
-    assert_arrays_eq!(
-        chunked_array().slice(3..6).unwrap(),
-        PrimitiveArray::from_iter([4u64, 5, 6]),
-        &mut ctx
-    );
-}
-
-#[test]
-fn slice_many_aligned() {
-    let mut ctx = SESSION.create_execution_ctx();
-    assert_arrays_eq!(
-        chunked_array().slice(0..6).unwrap(),
-        PrimitiveArray::from_iter([1u64, 2, 3, 4, 5, 6]),
-        &mut ctx
-    );
-}
-
-#[test]
-fn slice_end() {
-    let mut ctx = SESSION.create_execution_ctx();
-    assert_arrays_eq!(
-        chunked_array().slice(7..8).unwrap(),
-        PrimitiveArray::from_iter([8u64]),
-        &mut ctx
-    );
-}
-
-#[test]
-fn slice_exactly_end() {
-    let mut ctx = SESSION.create_execution_ctx();
-    assert_arrays_eq!(
-        chunked_array().slice(6..9).unwrap(),
-        PrimitiveArray::from_iter([7u64, 8, 9]),
-        &mut ctx
-    );
-}
-
-#[test]
-fn slice_empty() {
-    let chunked = ChunkedArray::try_new(vec![], PType::U32.into()).unwrap();
-    let sliced = chunked.slice(0..0).unwrap();
-
-    assert!(sliced.is_empty());
-}
-
-#[test]
-fn scalar_at_empty_children_both_sides() {
-    let mut ctx = SESSION.create_execution_ctx();
-    let array = ChunkedArray::try_new(
-        vec![
-            Buffer::<u64>::empty().into_array(),
-            Buffer::<u64>::empty().into_array(),
-            buffer![1u64, 2].into_array(),
-            Buffer::<u64>::empty().into_array(),
-            Buffer::<u64>::empty().into_array(),
-        ],
-        DType::Primitive(PType::U64, Nullability::NonNullable),
-    )
-    .unwrap();
-    assert_arrays_eq!(array, PrimitiveArray::from_iter([1u64, 2]), &mut ctx);
-}
-
-#[test]
-fn scalar_at_empty_children_trailing() {
-    let mut ctx = SESSION.create_execution_ctx();
-    let array = ChunkedArray::try_new(
-        vec![
-            buffer![1u64, 2].into_array(),
-            Buffer::<u64>::empty().into_array(),
-            Buffer::<u64>::empty().into_array(),
-            buffer![3u64, 4].into_array(),
-        ],
-        DType::Primitive(PType::U64, Nullability::NonNullable),
-    )
-    .unwrap();
-    assert_arrays_eq!(array, PrimitiveArray::from_iter([1u64, 2, 3, 4]), &mut ctx);
-}
-
-#[test]
-fn scalar_at_empty_children_leading() {
-    let mut ctx = SESSION.create_execution_ctx();
-    let array = ChunkedArray::try_new(
-        vec![
-            Buffer::<u64>::empty().into_array(),
-            Buffer::<u64>::empty().into_array(),
-            buffer![1u64, 2].into_array(),
-            buffer![3u64, 4].into_array(),
-        ],
-        DType::Primitive(PType::U64, Nullability::NonNullable),
-    )
-    .unwrap();
-    assert_arrays_eq!(array, PrimitiveArray::from_iter([1u64, 2, 3, 4]), &mut ctx);
-}
-
-#[test]
 pub fn pack_nested_structs() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let struct_array = StructArray::try_new(
@@ -383,16 +555,7 @@ pub fn pack_nested_structs() -> VortexResult<()> {
         dtype,
     )?
     .into_array();
-    let canonical_struct = chunked.execute::<StructArray>(&mut ctx)?;
-    let canonical_varbin = canonical_struct
-        .unmasked_field(0)
-        .clone()
-        .execute::<VarBinViewArray>(&mut ctx)?;
-    let original_varbin = struct_array
-        .unmasked_field(0)
-        .clone()
-        .execute::<VarBinViewArray>(&mut ctx)?;
-    assert_arrays_eq!(original_varbin, canonical_varbin, &mut ctx);
+    assert_arrays_eq!(chunked, struct_array, &mut ctx);
     Ok(())
 }
 
@@ -403,6 +566,7 @@ pub fn pack_nested_lists() {
         buffer![1, 2, 3, 4].into_array(),
         buffer![0, 3].into_array(),
         Validity::NonNullable,
+        &mut ctx,
     )
     .unwrap();
 
@@ -410,30 +574,42 @@ pub fn pack_nested_lists() {
         buffer![5, 6].into_array(),
         buffer![0, 2].into_array(),
         Validity::NonNullable,
+        &mut ctx,
     )
     .unwrap();
 
     let chunked_list = ChunkedArray::try_new(
-        vec![l1.clone().into_array(), l2.clone().into_array()],
+        vec![l1.into_array(), l2.into_array()],
         DType::List(
             Arc::new(DType::Primitive(I32, Nullability::NonNullable)),
             Nullability::NonNullable,
         ),
     );
 
-    let canon_values = chunked_list
-        .unwrap()
-        .as_array()
-        .clone()
-        .execute::<ListViewArray>(&mut ctx)
-        .unwrap();
+    let expected = ListArray::try_new(
+        buffer![1, 2, 3, 5, 6].into_array(),
+        buffer![0, 3, 5].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )
+    .unwrap();
+    assert_arrays_eq!(chunked_list.unwrap(), expected, &mut ctx);
+}
 
-    assert_eq!(
-        l1.execute_scalar(0, &mut ctx).unwrap(),
-        canon_values.execute_scalar(0, &mut ctx).unwrap()
-    );
-    assert_eq!(
-        l2.execute_scalar(0, &mut ctx).unwrap(),
-        canon_values.execute_scalar(1, &mut ctx).unwrap()
-    );
+/// Reads slots through a view that is dropped before the returned references are used. This
+/// only compiles because the view accessors borrow for the view's lifetime rather than from the
+/// local view.
+fn view_slots(array: &ArrayRef) -> (&ArrayRef, &ArrayRef) {
+    let view = array.as_::<Chunked>();
+    let chunk = view.chunks().get(1).expect("second chunk");
+    (view.chunk_offsets(), chunk)
+}
+
+#[test]
+fn view_slot_accessors_outlive_local_view() {
+    let mut ctx = SESSION.create_execution_ctx();
+    let array = chunked_array().into_array();
+    let (chunk_offsets, chunk) = view_slots(&array);
+    assert_arrays_eq!(chunk_offsets, buffer![0u64, 3, 6, 9].into_array(), &mut ctx);
+    assert_arrays_eq!(chunk, buffer![4u64, 5, 6].into_array(), &mut ctx);
 }

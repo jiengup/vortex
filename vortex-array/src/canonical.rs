@@ -8,13 +8,16 @@ use std::sync::Arc;
 
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_panic;
 
 use crate::ArrayRef;
 use crate::ArraySlots;
+use crate::Columnar;
 use crate::Executable;
 use crate::ExecutionCtx;
 use crate::IntoArray;
@@ -27,6 +30,8 @@ use crate::arrays::Decimal;
 use crate::arrays::DecimalArray;
 use crate::arrays::Extension;
 use crate::arrays::ExtensionArray;
+use crate::arrays::FixedSizeBinary;
+use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::FixedSizeList;
 use crate::arrays::FixedSizeListArray;
 use crate::arrays::ListView;
@@ -45,10 +50,13 @@ use crate::arrays::VarBinView;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::Variant;
 use crate::arrays::VariantArray;
+use crate::arrays::bool::BoolArraySlotsExt;
 use crate::arrays::bool::BoolDataParts;
 use crate::arrays::decimal::DecimalDataParts;
 use crate::arrays::extension::ExtensionArrayExt;
+use crate::arrays::fixed_size_binary::FixedSizeBinaryDataParts;
 use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
+use crate::arrays::fixed_width;
 use crate::arrays::listview::ListViewDataParts;
 use crate::arrays::listview::ListViewRebuildMode;
 use crate::arrays::map::MapArrayExt;
@@ -58,6 +66,7 @@ use crate::arrays::struct_::StructDataParts;
 use crate::arrays::union::UnionDataParts;
 use crate::arrays::varbinview::VarBinViewDataParts;
 use crate::arrays::variant::VariantArraySlotsExt;
+use crate::builders::VariantBuilder;
 use crate::dtype::DType;
 use crate::dtype::NativePType;
 use crate::dtype::Nullability;
@@ -65,6 +74,7 @@ use crate::dtype::PType;
 use crate::match_each_decimal_value_type;
 use crate::match_each_native_ptype;
 use crate::matcher::Matcher;
+use crate::patches::Patches;
 use crate::validity::Validity;
 
 /// An enum capturing the default uncompressed encodings for each [Vortex type](DType).
@@ -101,6 +111,7 @@ use crate::validity::Validity;
 /// * `PrimitiveArray`: `arrow_array::PrimitiveArray`
 /// * `DecimalArray`: `arrow_array::Decimal128Array` and `arrow_array::Decimal256Array`
 /// * `VarBinViewArray`: `arrow_array::GenericByteViewArray`
+/// * `FixedSizeBinaryArray`: `arrow_array::FixedSizeBinaryArray`
 /// * `ListViewArray`: `arrow_array::ListViewArray`
 /// * `MapArray`: Vortex `ListView<Struct<key, value>>` storage
 /// * `FixedSizeListArray`: `arrow_array::FixedSizeListArray`
@@ -137,6 +148,7 @@ pub enum Canonical {
     Primitive(PrimitiveArray),
     Decimal(DecimalArray),
     VarBinView(VarBinViewArray),
+    FixedSizeBinary(FixedSizeBinaryArray),
     List(ListViewArray),
     Map(MapArray),
     FixedSizeList(FixedSizeListArray),
@@ -157,6 +169,7 @@ macro_rules! match_each_canonical {
             Canonical::Primitive($ident) => $eval,
             Canonical::Decimal($ident) => $eval,
             Canonical::VarBinView($ident) => $eval,
+            Canonical::FixedSizeBinary($ident) => $eval,
             Canonical::List($ident) => $eval,
             Canonical::Map($ident) => $eval,
             Canonical::FixedSizeList($ident) => $eval,
@@ -170,8 +183,20 @@ macro_rules! match_each_canonical {
 
 impl Canonical {
     /// Create an empty canonical array of the given dtype.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the dtype has no canonical form yet. Use [`Canonical::try_empty`] to get an
+    /// error instead.
     pub fn empty(dtype: &DType) -> Canonical {
-        match dtype {
+        Self::try_empty(dtype).vortex_expect("dtype has an empty canonical form")
+    }
+
+    /// Create an empty canonical array of the given dtype.
+    ///
+    /// Returns an error if the dtype, or a dtype nested in it, has no canonical form yet.
+    pub fn try_empty(dtype: &DType) -> VortexResult<Canonical> {
+        Ok(match dtype {
             DType::Null => Canonical::Null(NullArray::new(0)),
             DType::Bool(n) => Canonical::Bool(unsafe {
                 BoolArray::new_unchecked(BitBuffer::empty(), Validity::from(n))
@@ -184,18 +209,15 @@ impl Canonical {
                 })
             }
             DType::Decimal(decimal_type, n) => {
-                match_each_decimal_value_type!(
-                    DecimalType::smallest_decimal_value_type(decimal_type),
-                    |D| {
-                        Canonical::Decimal(unsafe {
-                            DecimalArray::new_unchecked::<D>(
-                                Buffer::empty(),
-                                *decimal_type,
-                                Validity::from(n),
-                            )
-                        })
-                    }
-                )
+                match_each_decimal_value_type!(decimal_type.canonical_values_type(), |D| {
+                    Canonical::Decimal(unsafe {
+                        DecimalArray::new_unchecked::<D>(
+                            Buffer::empty(),
+                            *decimal_type,
+                            Validity::from(n),
+                        )
+                    })
+                })
             }
             DType::Utf8(n) => Canonical::VarBinView(unsafe {
                 VarBinViewArray::new_unchecked(
@@ -213,9 +235,17 @@ impl Canonical {
                     Validity::from(n),
                 )
             }),
+            DType::FixedSizeBinary(byte_width, n) => {
+                Canonical::FixedSizeBinary(FixedSizeBinaryArray::try_new(
+                    ByteBuffer::empty(),
+                    *byte_width,
+                    Validity::from(n),
+                    0,
+                )?)
+            }
             DType::List(dtype, n) => Canonical::List(unsafe {
                 ListViewArray::new_unchecked(
-                    Canonical::empty(dtype).into_array(),
+                    Canonical::try_empty(dtype)?.into_array(),
                     Canonical::empty(&DType::Primitive(PType::U8, Nullability::NonNullable))
                         .into_array(),
                     Canonical::empty(&DType::Primitive(PType::U8, Nullability::NonNullable))
@@ -227,42 +257,43 @@ impl Canonical {
             }),
             DType::Map(map_dtype, nullability) => Canonical::Map(MapArray::new(
                 map_dtype.clone(),
-                Canonical::empty(&DType::List(
+                Canonical::try_empty(&DType::List(
                     Arc::new(map_dtype.entries_dtype()),
                     *nullability,
-                ))
+                ))?
                 .into_listview(),
             )),
             DType::FixedSizeList(elem_dtype, list_size, null) => Canonical::FixedSizeList(unsafe {
                 FixedSizeListArray::new_unchecked(
-                    Canonical::empty(elem_dtype).into_array(),
+                    Canonical::try_empty(elem_dtype)?.into_array(),
                     *list_size,
                     Validity::from(null),
                     0,
                 )
             }),
-            DType::Struct(struct_dtype, n) => Canonical::Struct(unsafe {
-                StructArray::new_unchecked(
-                    struct_dtype
-                        .fields()
-                        .map(|f| Canonical::empty(&f).into_array())
-                        .collect::<Vec<_>>(),
-                    struct_dtype.clone(),
-                    0,
-                    Validity::from(n),
-                )
-            }),
+            DType::Struct(struct_dtype, n) => {
+                let fields = struct_dtype
+                    .fields()
+                    .map(|f| Ok(Canonical::try_empty(&f)?.into_array()))
+                    .collect::<VortexResult<Vec<_>>>()?;
+
+                Canonical::Struct(unsafe {
+                    StructArray::new_unchecked(fields, struct_dtype.clone(), 0, Validity::from(n))
+                })
+            }
             DType::Union(variants, nullability) => {
-                Canonical::Union(UnionArray::empty(variants.clone(), *nullability))
+                Canonical::Union(UnionArray::try_empty(variants.clone(), *nullability)?)
             }
-            DType::Variant(_) => {
-                vortex_panic!(InvalidArgument: "Canonical empty is not supported for Variant")
-            }
+            DType::Variant(n) => Canonical::Variant(
+                VariantBuilder::new(*n)
+                    .finish_into_variant()
+                    .vortex_expect("an empty VariantBuilder finishes into an empty Variant"),
+            ),
             DType::Extension(ext_dtype) => Canonical::Extension(ExtensionArray::new(
                 ext_dtype.clone(),
-                Canonical::empty(ext_dtype.storage_dtype()).into_array(),
+                Canonical::try_empty(ext_dtype.storage_dtype())?.into_array(),
             )),
-        }
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -275,6 +306,27 @@ impl Canonical {
 
     pub fn is_empty(&self) -> bool {
         match_each_canonical!(self, |arr| arr.is_empty())
+    }
+
+    /// Replaces the values and validity at the patch indices in a primitive, decimal, or
+    /// fixed-size binary array.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for other encodings, incompatible patch values, or out-of-bounds indices.
+    pub fn patch_fixed_width(
+        self,
+        patches: &Patches,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Self> {
+        match self {
+            Self::Primitive(array) => fixed_width::patch(array, patches, ctx).map(Self::Primitive),
+            Self::Decimal(array) => fixed_width::patch(array, patches, ctx).map(Self::Decimal),
+            Self::FixedSizeBinary(array) => {
+                fixed_width::patch(array, patches, ctx).map(Self::FixedSizeBinary)
+            }
+            array => vortex_bail!("Fixed-width patching is unsupported for {}", array.dtype()),
+        }
     }
 }
 
@@ -369,6 +421,22 @@ impl Canonical {
             a
         } else {
             vortex_panic!("Cannot unwrap DecimalArray from {:?}", &self)
+        }
+    }
+
+    pub fn as_fixed_size_binary(&self) -> &FixedSizeBinaryArray {
+        if let Canonical::FixedSizeBinary(a) = self {
+            a
+        } else {
+            vortex_panic!("Cannot get FixedSizeBinaryArray from {:?}", &self)
+        }
+    }
+
+    pub fn into_fixed_size_binary(self) -> FixedSizeBinaryArray {
+        if let Canonical::FixedSizeBinary(a) = self {
+            a
+        } else {
+            vortex_panic!("Cannot unwrap FixedSizeBinaryArray from {:?}", &self)
         }
     }
 
@@ -493,123 +561,6 @@ impl IntoArray for Canonical {
     }
 }
 
-/// Trait for types that can be converted from an owned type into an owned array variant.
-///
-/// # Canonicalization
-///
-/// This trait has a blanket implementation for all types implementing [ToCanonical].
-#[deprecated(note = "use `array.execute::<T>(ctx)` instead")]
-pub trait ToCanonical {
-    /// Canonicalize into a [`NullArray`] if the target is [`Null`](DType::Null) typed.
-    #[deprecated(note = "use `array.execute::<NullArray>(ctx)` instead")]
-    fn to_null(&self) -> NullArray;
-
-    /// Canonicalize into a [`BoolArray`] if the target is [`Bool`](DType::Bool) typed.
-    #[deprecated(note = "use `array.execute::<BoolArray>(ctx)` instead")]
-    fn to_bool(&self) -> BoolArray;
-
-    /// Canonicalize into a [`PrimitiveArray`] if the target is [`Primitive`](DType::Primitive)
-    /// typed.
-    #[deprecated(note = "use `array.execute::<PrimitiveArray>(ctx)` instead")]
-    fn to_primitive(&self) -> PrimitiveArray;
-
-    /// Canonicalize into a [`DecimalArray`] if the target is [`Decimal`](DType::Decimal)
-    /// typed.
-    #[deprecated(note = "use `array.execute::<DecimalArray>(ctx)` instead")]
-    fn to_decimal(&self) -> DecimalArray;
-
-    /// Canonicalize into a [`StructArray`] if the target is [`Struct`](DType::Struct) typed.
-    #[deprecated(note = "use `array.execute::<StructArray>(ctx)` instead")]
-    fn to_struct(&self) -> StructArray;
-
-    /// Canonicalize into a [`ListViewArray`] if the target is [`List`](DType::List) typed.
-    #[deprecated(note = "use `array.execute::<ListViewArray>(ctx)` instead")]
-    fn to_listview(&self) -> ListViewArray;
-
-    /// Canonicalize into a [`MapArray`] if the target is [`Map`](DType::Map) typed.
-    #[deprecated(note = "use `array.execute::<MapArray>(ctx)` instead")]
-    fn to_map(&self) -> MapArray;
-
-    /// Canonicalize into a [`FixedSizeListArray`] if the target is [`List`](DType::FixedSizeList)
-    /// typed.
-    #[deprecated(note = "use `array.execute::<FixedSizeListArray>(ctx)` instead")]
-    fn to_fixed_size_list(&self) -> FixedSizeListArray;
-
-    /// Canonicalize into a [`VarBinViewArray`] if the target is [`Utf8`](DType::Utf8)
-    /// or [`Binary`](DType::Binary) typed.
-    #[deprecated(note = "use `array.execute::<VarBinViewArray>(ctx)` instead")]
-    fn to_varbinview(&self) -> VarBinViewArray;
-
-    /// Canonicalize into an [`ExtensionArray`] if the array is [`Extension`](DType::Extension)
-    /// typed.
-    #[deprecated(note = "use `array.execute::<ExtensionArray>(ctx)` instead")]
-    fn to_extension(&self) -> ExtensionArray;
-}
-
-// Blanket impl for all Array encodings.
-#[expect(deprecated)]
-impl ToCanonical for ArrayRef {
-    fn to_null(&self) -> NullArray {
-        #[expect(deprecated)]
-        let result = self.to_canonical().vortex_expect("to_canonical failed");
-        result.into_null()
-    }
-
-    fn to_bool(&self) -> BoolArray {
-        #[expect(deprecated)]
-        let result = self.to_canonical().vortex_expect("to_canonical failed");
-        result.into_bool()
-    }
-
-    fn to_primitive(&self) -> PrimitiveArray {
-        #[expect(deprecated)]
-        let result = self.to_canonical().vortex_expect("to_canonical failed");
-        result.into_primitive()
-    }
-
-    fn to_decimal(&self) -> DecimalArray {
-        #[expect(deprecated)]
-        let result = self.to_canonical().vortex_expect("to_canonical failed");
-        result.into_decimal()
-    }
-
-    fn to_struct(&self) -> StructArray {
-        #[expect(deprecated)]
-        let result = self.to_canonical().vortex_expect("to_canonical failed");
-        result.into_struct()
-    }
-
-    fn to_listview(&self) -> ListViewArray {
-        #[expect(deprecated)]
-        let result = self.to_canonical().vortex_expect("to_canonical failed");
-        result.into_listview()
-    }
-
-    fn to_map(&self) -> MapArray {
-        #[expect(deprecated)]
-        let result = self.to_canonical().vortex_expect("to_canonical failed");
-        result.into_map()
-    }
-
-    fn to_fixed_size_list(&self) -> FixedSizeListArray {
-        #[expect(deprecated)]
-        let result = self.to_canonical().vortex_expect("to_canonical failed");
-        result.into_fixed_size_list()
-    }
-
-    fn to_varbinview(&self) -> VarBinViewArray {
-        #[expect(deprecated)]
-        let result = self.to_canonical().vortex_expect("to_canonical failed");
-        result.into_varbinview()
-    }
-
-    fn to_extension(&self) -> ExtensionArray {
-        #[expect(deprecated)]
-        let result = self.to_canonical().vortex_expect("to_canonical failed");
-        result.into_extension()
-    }
-}
-
 impl From<Canonical> for ArrayRef {
     fn from(value: Canonical) -> Self {
         match_each_canonical!(value, |arr| arr.into_array())
@@ -642,7 +593,7 @@ impl Executable for CanonicalValidity {
         match array.execute::<Canonical>(ctx)? {
             n @ Canonical::Null(_) => Ok(CanonicalValidity(n)),
             Canonical::Bool(b) => {
-                let validity = child_to_validity(b.slots()[0].as_ref(), b.dtype().nullability());
+                let validity = child_to_validity(b.validity_child(), b.dtype().nullability());
                 let len = b.len();
                 let BoolDataParts { bits, meta } = b.into_data().into_parts(len);
                 Ok(CanonicalValidity(Canonical::Bool(
@@ -679,6 +630,22 @@ impl Executable for CanonicalValidity {
                         validity.execute(ctx)?,
                     )
                 })))
+            }
+            Canonical::FixedSizeBinary(fsb) => {
+                let len = fsb.len();
+                let FixedSizeBinaryDataParts {
+                    byte_width,
+                    values,
+                    validity,
+                } = fsb.into_data_parts();
+                Ok(CanonicalValidity(Canonical::FixedSizeBinary(
+                    FixedSizeBinaryArray::try_new_handle(
+                        values,
+                        byte_width,
+                        validity.execute(ctx)?,
+                        len,
+                    )?,
+                )))
             }
             Canonical::VarBinView(vbv) => {
                 let VarBinViewDataParts {
@@ -785,6 +752,7 @@ impl Executable for CanonicalValidity {
 }
 
 /// Recursively execute the array until all of its children are canonical.
+/// For a list view, trim the element array to the range spanned by the views before executing it.
 ///
 /// This method is useful to guarantee that all operators are fully executed,
 /// callers should prefer an execution target that's suitable for their use case instead of this one.
@@ -819,7 +787,7 @@ impl Executable for RecursiveCanonical {
         match array.execute::<Canonical>(ctx)? {
             n @ Canonical::Null(_) => Ok(RecursiveCanonical(n)),
             Canonical::Bool(b) => {
-                let validity = child_to_validity(b.slots()[0].as_ref(), b.dtype().nullability());
+                let validity = child_to_validity(b.validity_child(), b.dtype().nullability());
                 let len = b.len();
                 let BoolDataParts { bits, meta } = b.into_data().into_parts(len);
                 Ok(RecursiveCanonical(Canonical::Bool(
@@ -857,6 +825,22 @@ impl Executable for RecursiveCanonical {
                     )
                 })))
             }
+            Canonical::FixedSizeBinary(fsb) => {
+                let len = fsb.len();
+                let FixedSizeBinaryDataParts {
+                    byte_width,
+                    values,
+                    validity,
+                } = fsb.into_data_parts();
+                Ok(RecursiveCanonical(Canonical::FixedSizeBinary(
+                    FixedSizeBinaryArray::try_new_handle(
+                        values,
+                        byte_width,
+                        validity.execute(ctx)?,
+                        len,
+                    )?,
+                )))
+            }
             Canonical::VarBinView(vbv) => {
                 let VarBinViewDataParts {
                     dtype,
@@ -873,21 +857,43 @@ impl Executable for RecursiveCanonical {
                     )
                 })))
             }
-            Canonical::List(l) => {
-                let zctl = l.is_zero_copy_to_list();
+            Canonical::List(list) => {
+                if list.is_empty() {
+                    return Ok(RecursiveCanonical(Canonical::try_empty(list.dtype())?));
+                }
+                let zctl = list.is_zero_copy_to_list();
                 let ListViewDataParts {
                     elements,
                     offsets,
                     sizes,
                     validity,
                     ..
-                } = l.into_data_parts();
+                } = list.into_data_parts();
+                let offsets = offsets.execute::<Columnar>(ctx)?.into_array();
+                let sizes = sizes.execute::<Columnar>(ctx)?.into_array();
+                let validity = validity.execute(ctx)?;
+
+                // SAFETY: executing `offsets`, `sizes`, and `validity` preserves all
+                // `ListViewArray` invariants and `is_zero_copy_to_list`.
+                let list = unsafe {
+                    ListViewArray::new_unchecked(elements, offsets, sizes, validity)
+                        .with_zero_copy_to_list(zctl)
+                }
+                .rebuild(ListViewRebuildMode::TrimElements, ctx)?;
+                let zctl = list.is_zero_copy_to_list();
+                let ListViewDataParts {
+                    elements,
+                    offsets,
+                    sizes,
+                    validity,
+                    ..
+                } = list.into_data_parts();
                 Ok(RecursiveCanonical(Canonical::List(unsafe {
                     ListViewArray::new_unchecked(
                         elements.execute::<RecursiveCanonical>(ctx)?.0.into_array(),
-                        offsets.execute::<RecursiveCanonical>(ctx)?.0.into_array(),
-                        sizes.execute::<RecursiveCanonical>(ctx)?.0.into_array(),
-                        validity.execute(ctx)?,
+                        offsets.execute::<PrimitiveArray>(ctx)?.into_array(),
+                        sizes.execute::<PrimitiveArray>(ctx)?.into_array(),
+                        validity,
                     )
                     .with_zero_copy_to_list(zctl)
                 })))
@@ -1086,6 +1092,18 @@ impl Executable for ExtensionArray {
     }
 }
 
+/// Execute the array to canonical form and unwrap as a [`FixedSizeBinaryArray`].
+///
+/// This will panic if the array's dtype is not fixed-size binary.
+impl Executable for FixedSizeBinaryArray {
+    fn execute(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+        match array.try_downcast::<FixedSizeBinary>() {
+            Ok(fsb) => Ok(fsb),
+            Err(array) => Ok(Canonical::execute(array, ctx)?.into_fixed_size_binary()),
+        }
+    }
+}
+
 /// Execute the array to canonical form and unwrap as a [`DecimalArray`].
 ///
 /// This will panic if the array's dtype is not decimal.
@@ -1167,7 +1185,9 @@ impl Executable for VariantArray {
             Ok(variant_array) => Ok(variant_array),
             Err(array) => match Canonical::execute(array, ctx)? {
                 Canonical::Variant(variant_array) => Ok(variant_array),
-                canonical => vortex_panic!("Cannot unwrap VariantArray from {:?}", canonical),
+                canonical => {
+                    vortex_panic!("Cannot unwrap VariantArray from {:?}", canonical)
+                }
             },
         }
     }
@@ -1184,6 +1204,7 @@ pub enum CanonicalView<'a> {
     Primitive(ArrayView<'a, Primitive>),
     Decimal(ArrayView<'a, Decimal>),
     VarBinView(ArrayView<'a, VarBinView>),
+    FixedSizeBinary(ArrayView<'a, FixedSizeBinary>),
     List(ArrayView<'a, ListView>),
     Map(ArrayView<'a, Map>),
     FixedSizeList(ArrayView<'a, FixedSizeList>),
@@ -1201,6 +1222,7 @@ impl From<CanonicalView<'_>> for Canonical {
             CanonicalView::Primitive(a) => Canonical::Primitive(a.into_owned()),
             CanonicalView::Decimal(a) => Canonical::Decimal(a.into_owned()),
             CanonicalView::VarBinView(a) => Canonical::VarBinView(a.into_owned()),
+            CanonicalView::FixedSizeBinary(a) => Canonical::FixedSizeBinary(a.into_owned()),
             CanonicalView::List(a) => Canonical::List(a.into_owned()),
             CanonicalView::Map(a) => Canonical::Map(a.into_owned()),
             CanonicalView::FixedSizeList(a) => Canonical::FixedSizeList(a.into_owned()),
@@ -1221,6 +1243,7 @@ impl CanonicalView<'_> {
             CanonicalView::Primitive(a) => a.array().clone(),
             CanonicalView::Decimal(a) => a.array().clone(),
             CanonicalView::VarBinView(a) => a.array().clone(),
+            CanonicalView::FixedSizeBinary(a) => a.array().clone(),
             CanonicalView::List(a) => a.array().clone(),
             CanonicalView::Map(a) => a.array().clone(),
             CanonicalView::FixedSizeList(a) => a.array().clone(),
@@ -1277,6 +1300,7 @@ canonical_kinds! {
     Map => Map,
     FixedSizeList => FixedSizeList,
     VarBinView => VarBinView,
+    FixedSizeBinary => FixedSizeBinary,
     Variant => Variant,
     Extension => Extension,
 }
@@ -1305,6 +1329,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
     use vortex_session::VortexSession;
@@ -1318,12 +1343,14 @@ mod tests {
     use crate::arrays::Constant;
     use crate::arrays::ConstantArray;
     use crate::arrays::Primitive;
+    use crate::arrays::PrimitiveArray;
     use crate::arrays::Struct;
     use crate::arrays::VarBinArray;
     use crate::arrays::Variant;
     use crate::arrays::VariantArray;
     use crate::arrays::struct_::StructArrayExt;
     use crate::arrays::variant::VariantArraySlotsExt;
+    use crate::assert_arrays_eq;
     use crate::canonical::AnyCanonical;
     use crate::canonical::StructArray;
     use crate::dtype::DType;
@@ -1333,12 +1360,11 @@ mod tests {
     use crate::dtype::PType;
     use crate::dtype::StructFields;
     use crate::dtype::UnionVariants;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::extension::tests::extension_dtype;
     use crate::scalar::Scalar;
 
     /// A shared session for these canonical tests, used to create execution contexts.
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(crate::array_session);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     fn variant_core_storage(len: usize) -> ArrayRef {
         ConstantArray::new(
@@ -1375,18 +1401,68 @@ mod tests {
                 UnionVariants::new(["a"].into(), vec![i32_dtype])?,
                 nullability,
             ),
-            DType::Extension(Timestamp::new(TimeUnit::Microseconds, nullability).erased()),
+            DType::Variant(nullability),
+            DType::Extension(extension_dtype(
+                vec![0],
+                DType::Primitive(PType::I64, nullability),
+            )?),
         ];
-        let mut arrays: Vec<_> = dtypes
+        let arrays: Vec<_> = dtypes
             .iter()
             .map(|dtype| Canonical::empty(dtype).into_array())
             .collect();
-        let value = Scalar::variant(Scalar::primitive(1i32, nullability))
-            .cast(&DType::Variant(nullability))?;
-        arrays.push(
-            VariantArray::try_new(ConstantArray::new(value, 2).into_array(), None)?.into_array(),
-        );
         Ok(arrays)
+    }
+
+    #[rstest]
+    fn empty_variant_is_a_valid_canonical(
+        #[values(Nullability::NonNullable, Nullability::Nullable)] nullability: Nullability,
+    ) -> VortexResult<()> {
+        let dtype = DType::Variant(nullability);
+        let canonical = Canonical::empty(&dtype);
+        assert!(matches!(canonical, Canonical::Variant(_)));
+        assert_eq!(canonical.dtype(), &dtype);
+        assert!(canonical.is_empty());
+
+        let array = canonical.into_array();
+        assert!(array.is_empty());
+        assert_eq!(array.dtype(), &dtype);
+        assert_eq!(array.len(), 0);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::flat(|fsb| fsb)]
+    #[case::struct_field(|fsb| DType::struct_([("a", fsb)], Nullability::NonNullable))]
+    #[case::list_element(|fsb| DType::List(Arc::new(fsb), Nullability::Nullable))]
+    #[case::fixed_size_list_element(|fsb| {
+        DType::FixedSizeList(Arc::new(fsb), 2, Nullability::NonNullable)
+    })]
+    #[case::union_variant(|fsb| {
+        DType::Union(
+            UnionVariants::new(["a"].into(), vec![fsb]).vortex_expect("valid union variants"),
+            Nullability::Nullable,
+        )
+    })]
+    fn try_empty_fixed_size_binary(#[case] wrap: fn(DType) -> DType) -> VortexResult<()> {
+        let dtype = wrap(DType::FixedSizeBinary(16, Nullability::NonNullable));
+
+        let canonical = Canonical::try_empty(&dtype)?;
+        assert!(canonical.is_empty());
+        assert_eq!(canonical.dtype(), &dtype);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_variant_slice_executes() -> VortexResult<()> {
+        let source =
+            ConstantArray::new(Scalar::null(DType::Variant(Nullability::Nullable)), 1).into_array();
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let result = source.slice(0..0)?.execute::<ArrayRef>(&mut ctx)?;
+        assert!(result.is_empty());
+        assert_eq!(result.dtype(), source.dtype());
+        Ok(())
     }
 
     #[rstest]
@@ -1470,6 +1546,7 @@ mod tests {
 
         assert!(value.is::<Primitive>());
         assert!(!value.is::<Constant>());
+        assert_arrays_eq!(value, PrimitiveArray::from_iter([10i32, 10]), &mut ctx);
 
         Ok(())
     }

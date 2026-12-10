@@ -7,7 +7,6 @@ use std::fmt::Formatter;
 use std::hash::Hash;
 use std::hash::Hasher;
 
-use prost::Message as _;
 use vortex_array::AnyCanonical;
 use vortex_array::Array;
 use vortex_array::ArrayEq;
@@ -18,6 +17,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ArraySlots;
 use vortex_array::ArrayView;
 use vortex_array::Canonical;
+use vortex_array::CanonicalValidity;
 use vortex_array::EqMode;
 use vortex_array::ExecutionCtx;
 use vortex_array::ExecutionResult;
@@ -25,8 +25,8 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Primitive;
-use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::block::BlockSource;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::VarBinViewBuilder;
@@ -40,10 +40,12 @@ use vortex_array::patches::PatchesData;
 use vortex_array::patches::PatchesMetadata;
 use vortex_array::require_child;
 use vortex_array::require_opt_child;
+use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
-use vortex_array::scalar_fn::fns::operators::Operator;
-use vortex_array::serde::ArrayChildren;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
 use vortex_array::vtable::VTable;
 use vortex_array::vtable::ValidityVTable;
@@ -61,31 +63,32 @@ use vortex_session::registry::CachedId;
 use crate::canonical::append_sparse_to_varbin;
 use crate::canonical::append_sparse_to_varbinview;
 use crate::canonical::execute_sparse;
-use crate::rules::RULES;
 
+mod block;
 mod canonical;
 mod compute;
+mod fill;
 mod kernel;
 mod ops;
+mod plugin;
 mod rules;
 mod slice;
 
+use vortex_aggregates::is_constant::IsConstant;
+use vortex_aggregates::min_max::MinMax;
+use vortex_aggregates::nan_count::NanCount;
+use vortex_aggregates::null_count::NullCount;
+use vortex_aggregates::sum::Sum;
+use vortex_aggregates::sum_v2::SumV2;
 use vortex_array::aggregate_fn::AggregateFnVTable as _;
-use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
-use vortex_array::aggregate_fn::fns::min_max::MinMax;
-use vortex_array::aggregate_fn::fns::nan_count::NanCount;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::aggregate_fn::fns::sum::Sum;
-use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
-use vortex_array::session::ArraySessionExt;
 
 /// Initialize Sparse encoding in the given session.
 ///
 /// Registers the Sparse array vtable, parent execution kernels, and aggregate kernels
 /// (`IsConstant`, `Sum`, `SumV2`, `MinMax`, `NullCount`, `NanCount`).
 pub fn initialize(session: &VortexSession) {
-    session.arrays().register(Sparse);
+    session.register_array(Sparse, Sparse);
     kernel::initialize(session);
 
     let aggregate_fns = session.aggregate_fns();
@@ -119,6 +122,7 @@ pub fn initialize(session: &VortexSession) {
         Some(NanCount.id()),
         &compute::nan_count::SparseNanCountKernel,
     );
+    rules::register_parent_rules(session);
 }
 
 /// A [`Sparse`]-encoded Vortex array.
@@ -148,17 +152,19 @@ pub(crate) trait SparseOwnedExt {
 
 impl SparseOwnedExt for Array<Sparse> {
     fn into_parts(self) -> VortexResult<SparseParts> {
-        let patches = Patches::new(
-            self.len(),
-            self.patches().offset(),
-            self.slots()[SparseSlots::PATCH_INDICES]
-                .clone()
-                .vortex_expect("indices"),
-            self.slots()[SparseSlots::PATCH_VALUES]
-                .clone()
-                .vortex_expect("values"),
-            self.slots()[SparseSlots::PATCH_CHUNK_OFFSETS].clone(),
-        )?;
+        let chunk_offsets = self.patch_chunk_offsets().cloned();
+        let offset_within_chunk = chunk_offsets.as_ref().map(|_| 0);
+        // SAFETY: the patch slots come from a valid sparse array.
+        let patches = unsafe {
+            Patches::new_unchecked(
+                self.len(),
+                self.patches().offset(),
+                self.patch_indices().clone(),
+                self.patch_values().clone(),
+                chunk_offsets,
+                offset_within_chunk,
+            )
+        };
         Ok(SparseParts {
             patches,
             fill_value: self.fill_scalar().clone(),
@@ -243,92 +249,24 @@ impl VTable for Sparse {
         vortex_array::vtable::unsupported_buffer_replacement(array, buffers)
     }
 
-    fn serialize(
-        array: ArrayView<'_, Self>,
-        _session: &VortexSession,
-    ) -> VortexResult<Option<Vec<u8>>> {
-        let patches = array.patches().to_metadata(array.len(), array.dtype())?;
-        let metadata = SparseMetadata { patches };
-
-        // Note that we DO NOT serialize the fill value since that is stored in the buffers.
-        Ok(Some(metadata.encode_to_vec()))
-    }
-
-    fn deserialize(
-        &self,
-        dtype: &DType,
-        len: usize,
-        metadata: &[u8],
-        buffers: &[BufferHandle],
-        children: &dyn ArrayChildren,
-        session: &VortexSession,
-    ) -> VortexResult<ArrayParts<Self>> {
-        let metadata = SparseMetadata::decode(metadata)?;
-
-        // Once we have the patches metadata, we need to get the fill value from the buffers.
-
-        if buffers.len() != 1 {
-            vortex_bail!("Expected 1 buffer, got {}", buffers.len());
-        }
-        let scalar_bytes: &[u8] = &buffers[0].clone().try_to_host_sync()?;
-
-        let scalar_value = ScalarValue::from_proto_bytes(scalar_bytes, dtype, session)?;
-        let fill_value = Scalar::try_new(dtype.clone(), scalar_value)?;
-
-        vortex_ensure_eq!(children.len(), 2, "SparseArray expects 2 children");
-
-        let patch_indices = children.get(
-            0,
-            &metadata.patches.indices_dtype()?,
-            metadata.patches.len()?,
-        )?;
-        let patch_values = children.get(1, dtype, metadata.patches.len()?)?;
-
-        let patches = Patches::new(
-            len,
-            metadata.patches.offset()?,
-            patch_indices,
-            patch_values,
-            None,
-        )?;
-        let slots = SparseData::make_slots(&patches);
-        let data = SparseData::from_patches(&patches, fill_value)?;
-        Ok(ArrayParts::new(
-            self.clone(),
-            dtype.clone(),
-            len,
-            data,
-            slots,
-        ))
-    }
-
     fn slot_name(_array: ArrayView<'_, Self>, idx: usize) -> String {
         SparseSlots::NAMES[idx].to_string()
     }
 
-    fn reduce_parent(
+    fn block_source(
         array: ArrayView<'_, Self>,
-        parent: &ArrayRef,
-        child_idx: usize,
-    ) -> VortexResult<Option<ArrayRef>> {
-        RULES.evaluate(array, parent, child_idx)
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        block::sparse_source(array, ctx)
     }
 
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         // Resolve offset first: wrap indices in Binary(indices, offset, Sub) and
         // reassemble with offset=0. Uses slot children (not data) since the executor
         // may have updated slots via reduce_parent/execute_parent.
-        let array = if array.patches().offset() != 0 {
-            let offset = array.patches().offset();
-            let indices = array.patch_indices();
-            let values = array.patch_values().clone();
-            let len = array.len();
-            let offset_scalar = Scalar::from(offset).cast(indices.dtype())?;
-            let resolved_indices = indices.binary(
-                ConstantArray::new(offset_scalar, indices.len()).into_array(),
-                Operator::Sub,
-            )?;
-            let patches = Patches::new(len, 0, resolved_indices.clone(), values, None)?;
+        let array = if !array.dtype().is_primitive() && array.patches().offset() != 0 {
+            let patches = array.resolved_patches()?;
+            let resolved_indices = patches.indices().clone();
             // Decompose, update in place, and reassemble without re-validation.
             match array.try_into_parts() {
                 Ok(mut parts) => {
@@ -423,6 +361,7 @@ impl Sparse {
         values: ArrayRef,
         len: usize,
         fill_value: Scalar,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<SparseArray> {
         let dtype = fill_value.dtype().clone();
         vortex_ensure_eq!(
@@ -430,7 +369,7 @@ impl Sparse {
             &dtype,
             "sparse values dtype must match fill value dtype"
         );
-        let patches = Patches::new(len, 0, indices, values, None)?;
+        let patches = Patches::new(len, 0, indices, values, None, ctx)?;
         let slots = SparseData::make_slots(&patches);
         let data = SparseData::from_patches(&patches, fill_value)?;
         Ok(
@@ -549,7 +488,13 @@ impl SparseData {
 
     /// Encode given array as a SparseArray.
     ///
-    /// Optionally provided fill value will be respected if the array is less than 90% null.
+    /// An explicit null fill always uses the null-fill layout (storing only valid rows as patches)
+    /// when the array has at least one null. Any other explicit fill value is respected when the
+    /// array is at most 90% null; arrays that are more than 90% null always use a null fill.
+    /// Without an explicit fill, the fill is the valid value that fills more than half of the
+    /// valid positions if there is one, and some valid value otherwise. That requires a boolean,
+    /// primitive, decimal, UTF-8 or binary array. A string array whose dominant value is too long
+    /// to inline in a view is returned as it is.
     pub fn encode(
         array: &ArrayRef,
         fill_value: Option<Scalar>,
@@ -571,29 +516,27 @@ impl SparseData {
             return Ok(
                 ConstantArray::new(Scalar::null(array.dtype().clone()), array.len()).into_array(),
             );
-        } else if mask.false_count() as f64 > (0.9 * mask.len() as f64) {
-            // Array is dominated by NULL but has non-NULL values
+        } else if (fill_value.as_ref().is_some_and(Scalar::is_null) && !mask.all_true())
+            || mask.false_count() as f64 > (0.9 * mask.len() as f64)
+        {
+            // Array uses a null fill and has both nulls and non-null values.
+            // The values are stored as they are, so their validity must not stay a lazy filter
+            // over the input's bitmap, which may itself be compressed.
             let non_null_values = array
                 .filter(mask.clone())?
-                .execute::<Canonical>(ctx)?
+                .execute::<CanonicalValidity>(ctx)?
+                .0
                 .into_array();
             let non_null_indices = match mask.indices() {
                 AllOr::All => {
-                    // We already know that the mask is 90%+ false
-                    unreachable!("Mask is mostly null")
+                    // We already checked that the mask has at least one null.
+                    unreachable!("Mask has at least one null")
                 }
                 AllOr::None => {
-                    // we know there are some non-NULL values
-                    unreachable!("Mask is mostly null but not all null")
+                    // We already checked that the mask is not all null.
+                    unreachable!("Mask has at least one valid value")
                 }
-                AllOr::Some(values) => {
-                    let buffer: Buffer<u32> = values
-                        .iter()
-                        .map(|&v| v.try_into().vortex_expect("indices must fit in u32"))
-                        .collect();
-
-                    buffer.into_array()
-                }
+                AllOr::Some(values) => collect_null_fill_indices(values),
             };
 
             return Sparse::try_new(
@@ -601,6 +544,7 @@ impl SparseData {
                 non_null_values,
                 array.len(),
                 Scalar::null(array.dtype().clone()),
+                ctx,
             )
             .map(IntoArray::into_array);
         }
@@ -608,28 +552,30 @@ impl SparseData {
         let fill = if let Some(fill) = fill_value {
             fill.cast(array.dtype())?
         } else {
-            // TODO(robert): Support other dtypes, only thing missing is getting most common value out of the array
-            let primitive = array.clone().execute::<PrimitiveArray>(ctx)?;
-            let (top_pvalue, _) = primitive
-                .top_value(ctx)?
-                .vortex_expect("Non empty or all null array");
-
-            Scalar::primitive_value(top_pvalue, top_pvalue.ptype(), array.dtype().nullability())
+            match fill::dominant_value(array, &mask, ctx)? {
+                Some(fill) => fill,
+                None => return Ok(array.clone()),
+            }
         };
 
         let fill_array = ConstantArray::new(fill.clone(), array.len()).into_array();
-        let non_top_bool = array
-            .binary(fill_array.clone(), Operator::NotEq)?
+        let non_fill_bool = array
+            .compare(
+                fill_array.clone(),
+                CompareOperator::NotEq,
+                CompareMode::TOTAL_ORDER,
+            )?
             .fill_null(Scalar::bool(true, Nullability::NonNullable))?
             .execute::<BoolArray>(ctx)?;
-        let non_top_mask = Mask::from_buffer(non_top_bool.to_bit_buffer());
+        let non_fill_mask = Mask::from_buffer(non_fill_bool.to_bit_buffer());
 
-        let non_top_values = array
-            .filter(non_top_mask.clone())?
-            .execute::<Canonical>(ctx)?
+        let non_fill_values = array
+            .filter(non_fill_mask.clone())?
+            .execute::<CanonicalValidity>(ctx)?
+            .0
             .into_array();
 
-        let indices: Buffer<u64> = match non_top_mask {
+        let indices: Buffer<u64> = match non_fill_mask {
             Mask::AllTrue(count) => {
                 // all true -> complete slice
                 (0u64..count as u64).collect()
@@ -641,8 +587,33 @@ impl SparseData {
             Mask::Values(values) => values.indices().iter().map(|v| *v as u64).collect(),
         };
 
-        Sparse::try_new(indices.into_array(), non_top_values, array.len(), fill)
-            .map(IntoArray::into_array)
+        Sparse::try_new(
+            indices.into_array(),
+            non_fill_values,
+            array.len(),
+            fill,
+            ctx,
+        )
+        .map(IntoArray::into_array)
+    }
+}
+
+fn collect_null_fill_indices(indices: &[usize]) -> ArrayRef {
+    if indices
+        .last()
+        .is_some_and(|&last| u32::try_from(last).is_err())
+    {
+        indices
+            .iter()
+            .map(|&v| v as u64)
+            .collect::<Buffer<u64>>()
+            .into_array()
+    } else {
+        indices
+            .iter()
+            .map(|&v| u32::try_from(v).vortex_expect("sorted indices fit in u32"))
+            .collect::<Buffer<u32>>()
+            .into_array()
     }
 }
 
@@ -657,19 +628,24 @@ pub trait SparseExt {
     fn resolved_patches(&self) -> VortexResult<Patches> {
         let patches = self.patches();
         let indices_offset = Scalar::from(patches.offset()).cast(patches.indices().dtype())?;
-        let indices = patches.indices().binary(
+        let indices = patches.indices().numeric(
             ConstantArray::new(indices_offset, patches.indices().len()).into_array(),
-            Operator::Sub,
+            NumericOperator::Sub,
         )?;
 
-        Patches::new(
-            patches.array_len(),
-            0,
-            indices,
-            patches.values().clone(),
-            // TODO(0ax1): handle chunk offsets
-            None,
-        )
+        // SAFETY: subtracting the offset from valid patch indices keeps them sorted and within
+        // the array length.
+        Ok(unsafe {
+            Patches::new_unchecked(
+                patches.array_len(),
+                0,
+                indices,
+                patches.values().clone(),
+                // TODO(0ax1): handle chunk offsets
+                None,
+                None,
+            )
+        })
     }
 }
 
@@ -734,7 +710,7 @@ mod test {
     use crate::Sparse;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        let session = vortex_array::array_session();
+        let session = VortexSession::empty();
         initialize(&session);
         session
     });
@@ -748,13 +724,20 @@ mod test {
     }
 
     fn sparse_array(fill_value: Scalar) -> ArrayRef {
+        let mut ctx = SESSION.create_execution_ctx();
         // merged array: [null, null, 100, null, null, 200, null, null, 300, null]
         let mut values = buffer![100i32, 200, 300].into_array();
         values = values.cast(fill_value.dtype().clone()).unwrap();
 
-        Sparse::try_new(buffer![2u64, 5, 8].into_array(), values, 10, fill_value)
-            .unwrap()
-            .into_array()
+        Sparse::try_new(
+            buffer![2u64, 5, 8].into_array(),
+            values,
+            10,
+            fill_value,
+            &mut ctx,
+        )
+        .unwrap()
+        .into_array()
     }
 
     #[test]
@@ -792,11 +775,13 @@ mod test {
 
     #[test]
     pub fn test_scalar_at_again() {
+        let mut ctx = SESSION.create_execution_ctx();
         let arr = Sparse::try_new(
             ConstantArray::new(10u32, 1).into_array(),
             ConstantArray::new(Scalar::primitive(1234u32, Nullability::Nullable), 1).into_array(),
             100,
             Scalar::null(DType::Primitive(PType::U32, Nullability::Nullable)),
+            &mut ctx,
         )
         .unwrap();
 
@@ -848,6 +833,7 @@ mod test {
 
     #[test]
     pub fn validity_mask_sliced_nonnull_fill() {
+        let mut ctx = SESSION.create_execution_ctx();
         let sliced = Sparse::try_new(
             buffer![2u64, 5, 8].into_array(),
             ConstantArray::new(
@@ -857,6 +843,7 @@ mod test {
             .into_array(),
             10,
             Scalar::primitive(1.0f32, Nullability::Nullable),
+            &mut ctx,
         )
         .unwrap()
         .slice(2..7)
@@ -934,7 +921,8 @@ mod test {
         let values = VarBinViewArray::from_iter_nullable_str([Some("patched"), None, Some("last")])
             .into_array();
         let fill = Scalar::null(values.dtype().clone());
-        let array = Sparse::try_new(buffer![1u8, 3, 5].into_array(), values, 6, fill).unwrap();
+        let array =
+            Sparse::try_new(buffer![1u8, 3, 5].into_array(), values, 6, fill, &mut ctx).unwrap();
         let expected = VarBinViewArray::from_iter_nullable_str([
             None,
             Some("patched"),
@@ -954,41 +942,22 @@ mod test {
     }
 
     #[test]
-    fn test_append_utf8_with_duplicate_patch_indices() {
-        let mut ctx = SESSION.create_execution_ctx();
-        let values = VarBinViewArray::from_iter_str(["first", "second"]).into_array();
-        let array = Sparse::try_new(
-            buffer![1u8, 1].into_array(),
-            values,
-            2,
-            Scalar::utf8("fill".to_string(), Nullability::NonNullable),
-        )
-        .unwrap();
-        let expected = VarBinViewArray::from_iter_str(["fill", "second"]).into_array();
-        let mut builder = VarBinBuilder::<i32>::with_capacity_in(
-            array.dtype().clone(),
-            array.len(),
-            vortex_buffer::BufferAllocatorRef::static_ref(),
-        );
-        array.append_to_builder(&mut builder, &mut ctx).unwrap();
-        assert_arrays_eq!(builder.finish_into_varbin(), expected, &mut ctx);
-    }
-
-    #[test]
     #[should_panic]
     fn test_invalid_length() {
+        let mut ctx = SESSION.create_execution_ctx();
         let values = buffer![15_u32, 135, 13531, 42].into_array();
         let indices = buffer![10_u64, 11, 50, 100].into_array();
 
-        Sparse::try_new(indices, values, 100, 0_u32.into()).unwrap();
+        Sparse::try_new(indices, values, 100, 0_u32.into(), &mut ctx).unwrap();
     }
 
     #[test]
     fn test_valid_length() {
+        let mut ctx = SESSION.create_execution_ctx();
         let values = buffer![15_u32, 135, 13531, 42].into_array();
         let indices = buffer![10_u64, 11, 50, 100].into_array();
 
-        Sparse::try_new(indices, values, 101, 0_u32.into()).unwrap();
+        Sparse::try_new(indices, values, 101, 0_u32.into(), &mut ctx).unwrap();
     }
 
     #[test]
@@ -1012,16 +981,17 @@ mod test {
                 true, true, false, true, false, true, false, true, true, false, true, false,
             ])
         );
-        let sparse_primitive = sparse.execute::<PrimitiveArray>(&mut ctx).unwrap();
-        assert_arrays_eq!(sparse_primitive, original, &mut ctx);
+        assert_arrays_eq!(sparse, original, &mut ctx);
     }
 
     #[test]
     fn validity_mask_includes_null_values_when_fill_is_null() {
+        let mut ctx = SESSION.create_execution_ctx();
         let indices = buffer![0u8, 2, 4, 6, 8].into_array();
         let values = PrimitiveArray::from_option_iter([Some(0i16), Some(1), None, None, Some(4)])
             .into_array();
-        let array = Sparse::try_new(indices, values, 10, Scalar::null_native::<i16>()).unwrap();
+        let array =
+            Sparse::try_new(indices, values, 10, Scalar::null_native::<i16>(), &mut ctx).unwrap();
         let actual = array
             .validity()
             .unwrap()
@@ -1032,5 +1002,56 @@ mod test {
         ]);
 
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn encode_null_fill_all_valid() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let original =
+            PrimitiveArray::new(buffer![1.0f64, 2.0, 3.0, 4.0], Validity::AllValid).into_array();
+        let encoded = Sparse::encode(
+            &original,
+            Some(Scalar::null(original.dtype().clone())),
+            &mut ctx,
+        )?;
+        assert_arrays_eq!(&encoded, &original, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn encode_null_fill_below_threshold() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let original = PrimitiveArray::from_option_iter([Some(10i32), None, Some(20), None, None])
+            .into_array();
+        let encoded = Sparse::encode(
+            &original,
+            Some(Scalar::null(original.dtype().clone())),
+            &mut ctx,
+        )?;
+        let sparse = encoded.as_opt::<Sparse>().expect("expected Sparse");
+        assert!(sparse.fill_scalar().is_null());
+        assert_eq!(sparse.patches().num_patches(), 2);
+        assert_arrays_eq!(&encoded, &original, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn null_fill_indices_width_at_u32_boundary() {
+        let mut ctx = SESSION.create_execution_ctx();
+        let u32_indices = collect_null_fill_indices(&[0, u32::MAX as usize]);
+        assert_eq!(u32_indices.dtype().as_ptype(), PType::U32);
+        assert_arrays_eq!(&u32_indices, buffer![0u32, u32::MAX].into_array(), &mut ctx);
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let above_u32 = u32::MAX as usize + 1;
+            let u64_indices = collect_null_fill_indices(&[0, above_u32]);
+            assert_eq!(u64_indices.dtype().as_ptype(), PType::U64);
+            assert_arrays_eq!(
+                &u64_indices,
+                buffer![0u64, above_u32 as u64].into_array(),
+                &mut ctx
+            );
+        }
     }
 }

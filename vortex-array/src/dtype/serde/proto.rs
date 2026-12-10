@@ -29,11 +29,19 @@ impl DType {
         match value
             .dtype_type
             .as_ref()
-            .ok_or_else(|| vortex_err!(Serde: "Unrecognized DType"))?
+            .ok_or_else(|| vortex_err!("Unrecognized DType"))?
         {
             DtypeType::Null(_) => Ok(Self::Null),
             DtypeType::Bool(b) => Ok(Self::Bool(b.nullable.into())),
-            DtypeType::Primitive(p) => Ok(Self::Primitive(p.r#type().into(), p.nullable.into())),
+            DtypeType::Primitive(p) => {
+                let ptype = pb::PType::try_from(p.r#type).map_err(|_| {
+                    vortex_err!(
+                        "protobuf Primitive type must be a known PType, got {}",
+                        p.r#type
+                    )
+                })?;
+                Ok(Self::Primitive(ptype.into(), p.nullable.into()))
+            }
             DtypeType::Decimal(d) => Ok(Self::Decimal(
                 DecimalDType::try_new(
                     d.precision
@@ -47,13 +55,14 @@ impl DType {
             )),
             DtypeType::Utf8(u) => Ok(Self::Utf8(u.nullable.into())),
             DtypeType::Binary(b) => Ok(Self::Binary(b.nullable.into())),
+            DtypeType::FixedSizeBinary(b) => Ok(Self::FixedSizeBinary(b.size, b.nullable.into())),
             DtypeType::List(l) => {
                 let nullable = l.nullable.into();
                 Ok(Self::List(
                     DType::from_proto(
                         l.element_type
                             .as_ref()
-                            .ok_or_else(|| vortex_err!(Serde: "Invalid list element type"))?
+                            .ok_or_else(|| vortex_err!("Invalid list element type"))?
                             .as_ref(),
                         session,
                     )
@@ -67,9 +76,7 @@ impl DType {
                     DType::from_proto(
                         fsl.element_type
                             .as_ref()
-                            .ok_or_else(
-                                || vortex_err!(Serde: "Invalid fixed-size list element type"),
-                            )?
+                            .ok_or_else(|| vortex_err!("Invalid fixed-size list element type"))?
                             .as_ref(),
                         session,
                     )
@@ -83,14 +90,14 @@ impl DType {
                     DType::from_proto(
                         map.key_type
                             .as_ref()
-                            .ok_or_else(|| vortex_err!(Serde: "Invalid map key type"))?
+                            .ok_or_else(|| vortex_err!("Invalid map key type"))?
                             .as_ref(),
                         session,
                     )?,
                     DType::from_proto(
                         map.value_type
                             .as_ref()
-                            .ok_or_else(|| vortex_err!(Serde: "Invalid map value type"))?
+                            .ok_or_else(|| vortex_err!("Invalid map value type"))?
                             .as_ref(),
                         session,
                     )?,
@@ -99,13 +106,13 @@ impl DType {
                 map.nullable.into(),
             )),
             DtypeType::Struct(s) => Ok(Self::Struct(
-                StructFields::new(
+                StructFields::try_new(
                     s.names.iter().map(|s| s.as_str()).collect(),
                     s.dtypes
                         .iter()
                         .map(|dt| DType::from_proto(dt, session))
                         .collect::<VortexResult<Vec<_>>>()?,
-                ),
+                )?,
                 s.nullable.into(),
             )),
             DtypeType::Union(u) => {
@@ -142,7 +149,7 @@ impl DType {
                 } else if session.allows_unknown() {
                     ForeignExtDType::from_parts(id, e.metadata().to_vec(), storage_dtype)?
                 } else {
-                    return Err(vortex_err!(Serde: "Unregistered extension type ID: {}", e.id));
+                    return Err(vortex_err!("Unregistered extension type ID: {}", e.id));
                 };
                 Ok(Self::Extension(ext_dtype))
             }
@@ -175,6 +182,12 @@ impl TryFrom<&DType> for pb::DType {
                 DType::Binary(null) => DtypeType::Binary(pb::Binary {
                     nullable: (*null).into(),
                 }),
+                DType::FixedSizeBinary(size, null) => {
+                    DtypeType::FixedSizeBinary(pb::FixedSizeBinary {
+                        size: *size,
+                        nullable: (*null).into(),
+                    })
+                }
                 DType::List(edt, null) => DtypeType::List(Box::new(pb::List {
                     element_type: Some(Box::new(edt.as_ref().try_into()?)),
                     nullable: (*null).into(),
@@ -273,7 +286,7 @@ impl TryFrom<&pb::FieldPath> for FieldPath {
             match field
                 .field_type
                 .as_ref()
-                .ok_or_else(|| vortex_err!(Serde: "FieldPath part missing type"))?
+                .ok_or_else(|| vortex_err!("FieldPath part missing type"))?
             {
                 FieldType::Name(name) => path.push(Field::from(name.as_str())),
             }
@@ -286,8 +299,10 @@ impl TryFrom<&pb::FieldPath> for FieldPath {
 mod tests {
     use std::sync::Arc;
 
+    use rstest::rstest;
+    use vortex_session::VortexSession;
+
     use super::*;
-    use crate::array_session;
     use crate::dtype::DType;
     use crate::dtype::DecimalDType;
     use crate::dtype::Field;
@@ -299,12 +314,15 @@ mod tests {
     use crate::dtype::proto::dtype::d_type::DtypeType;
     use crate::dtype::proto::dtype::field::FieldType;
     use crate::dtype::test::SESSION;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::extension::tests::extension_dtype;
 
     fn round_trip_dtype(dtype: &DType) -> DType {
+        round_trip_dtype_with_session(dtype, &SESSION)
+    }
+
+    fn round_trip_dtype_with_session(dtype: &DType, session: &VortexSession) -> DType {
         let pb_dtype = pb::DType::try_from(dtype).unwrap();
-        DType::from_proto(&pb_dtype, &SESSION).expect("Failed to convert from protobuf")
+        DType::from_proto(&pb_dtype, session).expect("Failed to convert from protobuf")
     }
 
     #[test]
@@ -318,6 +336,8 @@ mod tests {
             DType::Primitive(PType::F64, Nullability::NonNullable),
             DType::Utf8(Nullability::Nullable),
             DType::Binary(Nullability::NonNullable),
+            DType::FixedSizeBinary(16, Nullability::NonNullable),
+            DType::FixedSizeBinary(4, Nullability::Nullable),
         ];
 
         for dtype in test_cases {
@@ -446,11 +466,16 @@ mod tests {
     }
 
     #[test]
-    fn test_extension_round_trip() {
-        let ext_dtype =
-            DType::Extension(Timestamp::new(TimeUnit::Days, Nullability::Nullable).erased());
-        let converted = round_trip_dtype(&ext_dtype);
+    fn test_extension_round_trip() -> VortexResult<()> {
+        let ext_dtype = DType::Extension(extension_dtype(
+            vec![0],
+            DType::Primitive(PType::I64, Nullability::Nullable),
+        )?);
+        let session = VortexSession::empty();
+        session.allow_unknown();
+        let converted = round_trip_dtype_with_session(&ext_dtype, &session);
         assert_eq!(ext_dtype, converted);
+        Ok(())
     }
 
     #[test]
@@ -622,6 +647,45 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::first_unused(11)]
+    #[case::negative(-1)]
+    #[case::max(i32::MAX)]
+    fn test_from_proto_rejects_unknown_ptype(#[case] raw: i32) {
+        let pb_dtype = pb::DType {
+            dtype_type: Some(DtypeType::Primitive(pb::Primitive {
+                r#type: raw,
+                nullable: false,
+            })),
+        };
+
+        let result = DType::from_proto(&pb_dtype, &SESSION);
+        let expected = format!("protobuf Primitive type must be a known PType, got {raw}");
+        assert!(result.is_err_and(|err| err.to_string().contains(&expected)));
+    }
+
+    #[test]
+    fn test_from_proto_rejects_unknown_ptype_in_struct_field() {
+        let pb_dtype = pb::DType {
+            dtype_type: Some(DtypeType::Struct(pb::Struct {
+                names: vec!["typed_value".to_string()],
+                dtypes: vec![pb::DType {
+                    dtype_type: Some(DtypeType::Primitive(pb::Primitive {
+                        r#type: 11,
+                        nullable: true,
+                    })),
+                }],
+                nullable: false,
+            })),
+        };
+
+        let result = DType::from_proto(&pb_dtype, &SESSION);
+        assert!(result.is_err_and(|err| {
+            err.to_string()
+                .contains("protobuf Primitive type must be a known PType, got 11")
+        }));
+    }
+
     #[test]
     fn test_invalid_decimal_from_proto() {
         // Test precision that doesn't fit in u8
@@ -672,10 +736,10 @@ mod tests {
 
     #[test]
     fn test_missing_extension_storage() {
-        // Use a registered extension type ID so we can reach the storage_dtype check
+        // Storage presence is validated before looking up the extension ID in the registry.
         let pb_dtype = pb::DType {
             dtype_type: Some(DtypeType::Extension(Box::new(pb::Extension {
-                id: "vortex.date".to_string(),
+                id: "test.generic".to_string(),
                 storage_dtype: None,
                 metadata: None,
             }))),
@@ -693,7 +757,7 @@ mod tests {
 
     #[test]
     fn test_unknown_extension_allow_unknown() {
-        let session = array_session();
+        let session = VortexSession::empty();
         session.allow_unknown();
         let proto = pb::DType {
             dtype_type: Some(DtypeType::Extension(Box::new(pb::Extension {
@@ -714,6 +778,10 @@ mod tests {
         };
         assert_eq!(ext.id().as_ref(), "vortex.test.foreign_ext");
         assert_eq!(ext.serialize_metadata().unwrap(), vec![1, 2, 3]);
+        assert_eq!(
+            ext.storage_dtype(),
+            &DType::Primitive(PType::I32, Nullability::NonNullable)
+        );
 
         let roundtrip = pb::DType::try_from(&dtype).unwrap();
         let DtypeType::Extension(roundtrip_ext) = roundtrip.dtype_type.unwrap() else {

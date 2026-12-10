@@ -6,20 +6,24 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use cudarc::driver::CudaContext;
-use cudarc::driver::CudaFunction;
-use cudarc::driver::CudaModule;
-use cudarc::driver::CudaStream;
-use cudarc::driver::LaunchArgs;
-use cudarc::driver::LaunchConfig;
-use cudarc::driver::sys::CUevent_flags;
-use cudarc::nvrtc::Ptx;
 use tracing::trace;
 use vortex::error::VortexResult;
+use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex::utils::aliases::dash_map::DashMap;
+use vortex_cuda_driver::CudaContext;
+use vortex_cuda_driver::CudaFunction;
+use vortex_cuda_driver::CudaModule;
+use vortex_cuda_driver::CudaStream;
+use vortex_cuda_driver::LaunchArgs;
+use vortex_cuda_driver::LaunchConfig;
+use vortex_cuda_driver::sys::CUevent_flags;
 
 mod arrays;
+
+mod decimal_cast;
+pub(crate) use decimal_cast::widen_decimal_values;
+
 // Fatbins let the CUDA driver select among the configured real and virtual architectures.
 mod embedded_kernels {
     include!(concat!(env!("OUT_DIR"), "/embedded_kernels.rs"));
@@ -48,10 +52,12 @@ use crate::CudaKernelEvents;
 /// Implementations can add tracing, async callbacks, or other behavior
 /// around kernel launches.
 pub trait LaunchStrategy: Debug + Send + Sync + 'static {
-    /// Returns the event flags to use for this launch.
-    fn event_flags(&self) -> CUevent_flags;
+    /// Return `Some(flags)` to record events around the launch, or `None` to skip both
+    /// the events and the [`Self::on_complete`] callback.
+    fn event_flags(&self) -> Option<CUevent_flags>;
 
-    /// Called after the kernel launch completes with the recorded events.
+    /// Called after both events have been enqueued, not necessarily after the GPU has
+    /// finished the kernel. [`CudaKernelEvents::duration`] waits for both events.
     fn on_complete(&self, events: &CudaKernelEvents, len: usize) -> VortexResult<()>;
 }
 
@@ -68,7 +74,9 @@ impl<S: ?Sized + LaunchStrategy> LaunchStrategyExt for S {
     where
         F: FnMut() -> VortexResult<()>,
     {
-        let flags = self.event_flags();
+        let Some(flags) = self.event_flags() else {
+            return func();
+        };
 
         let before = stream
             .record_event(Some(flags))
@@ -97,8 +105,8 @@ impl<S: ?Sized + LaunchStrategy> LaunchStrategyExt for S {
 pub struct DefaultLaunchStrategy;
 
 impl LaunchStrategy for DefaultLaunchStrategy {
-    fn event_flags(&self) -> CUevent_flags {
-        CUevent_flags::CU_EVENT_DISABLE_TIMING
+    fn event_flags(&self) -> Option<CUevent_flags> {
+        None
     }
 
     fn on_complete(&self, _events: &CudaKernelEvents, _len: usize) -> VortexResult<()> {
@@ -111,8 +119,8 @@ impl LaunchStrategy for DefaultLaunchStrategy {
 pub struct TracingLaunchStrategy;
 
 impl LaunchStrategy for TracingLaunchStrategy {
-    fn event_flags(&self) -> CUevent_flags {
-        CUevent_flags::CU_EVENT_DEFAULT
+    fn event_flags(&self) -> Option<CUevent_flags> {
+        Some(CUevent_flags::CU_EVENT_DEFAULT)
     }
 
     fn on_complete(&self, events: &CudaKernelEvents, len: usize) -> VortexResult<()> {
@@ -125,74 +133,76 @@ impl LaunchStrategy for TracingLaunchStrategy {
     }
 }
 
-/// Launches a CUDA kernel with the passed launch builder.
-///
-/// # Arguments
-///
-/// * `launch_builder` - Configured launch builder
-/// * `array_len` - Length of the array to process
-///
-/// # Returns
-///
-/// A pair of CUDA events submitted before and after the kernel.
-/// Depending on `CUevent_flags` these events can contain timestamps. Use
-/// `CU_EVENT_DISABLE_TIMING` for minimal overhead and `CU_EVENT_DEFAULT` to
-/// enable timestamps.
-pub(crate) fn launch_cuda_kernel_impl(
-    launch_builder: &mut LaunchArgs,
-    event_flags: CUevent_flags,
-    array_len: usize,
-) -> VortexResult<CudaKernelEvents> {
+/// Maximum 1D CUDA grid dimension (`gridDim.x`) on Compute Capability 3.0+ (`2^31 - 1`).
+pub(crate) const MAX_CUDA_GRID_DIM_X: u32 = i32::MAX as u32;
+
+/// Validates a 1D block count against CUDA's maximum `gridDim.x` (`2^31 - 1`).
+pub(crate) fn checked_grid_dim_x(num_blocks: usize) -> VortexResult<u32> {
+    let max_blocks = MAX_CUDA_GRID_DIM_X as usize;
+    vortex_ensure!(
+        num_blocks <= max_blocks,
+        "CUDA gridDim.x block count {num_blocks} exceeds maximum {MAX_CUDA_GRID_DIM_X}"
+    );
+    Ok(u32::try_from(num_blocks)?)
+}
+
+/// Builds the default launch configuration for `array_len` elements. Each block covers
+/// 2,048 elements (64 threads × 32 elements), with no dynamic shared memory. Kernels
+/// with a different work distribution must supply their own [`LaunchConfig`].
+pub(crate) fn default_launch_config(array_len: usize) -> VortexResult<LaunchConfig> {
     // Kernel launch configuration constants.
     // Must match ELEMENTS_PER_THREAD in CUDA kernels (kernels/*.cu).
     const THREADS_PER_BLOCK: u32 = 64; // 2 warps
     const ELEMENTS_PER_THREAD: u32 = 32;
     const ELEMENTS_PER_BLOCK: usize = (THREADS_PER_BLOCK * ELEMENTS_PER_THREAD) as usize; // 2048
 
-    let num_blocks = u32::try_from(array_len.div_ceil(ELEMENTS_PER_BLOCK))?;
+    let num_blocks = checked_grid_dim_x(array_len.div_ceil(ELEMENTS_PER_BLOCK))?;
 
-    let config = LaunchConfig {
+    Ok(LaunchConfig {
         grid_dim: (num_blocks, 1, 1),
         block_dim: (THREADS_PER_BLOCK, 1, 1),
         shared_mem_bytes: 0,
-    };
-
-    launch_cuda_kernel_with_config(launch_builder, config, event_flags)
+    })
 }
 
 /// Launches a CUDA kernel with the passed launch builder and config.
 ///
 /// # Arguments
 ///
-/// * `launch_builder` - Configured launch builder
-/// * `config` - Launch config to use
+/// * `launch_builder` - Builder with the kernel function and its arguments.
+/// * `config` - Grid dimensions, block dimensions, and dynamic shared memory for the launch.
+/// * `event_flags` - `None` skips launch events. `Some(CU_EVENT_DISABLE_TIMING)` records
+///   events that can be waited on but not timed. Use `Some(CU_EVENT_DEFAULT)` for timestamps.
 ///
 /// # Returns
 ///
-/// A pair of CUDA events submitted before and after the kernel.
-/// Depending on `CUevent_flags` these events can contain timestamps. Use
-/// `CU_EVENT_DISABLE_TIMING` for minimal overhead and `CU_EVENT_DEFAULT` to
-/// enable timestamps.
+/// The events recorded before and after the kernel, or `None` if no pair was requested.
+/// This choice does not affect the driver's tracking of buffer accesses across streams.
 pub(crate) fn launch_cuda_kernel_with_config(
     launch_builder: &mut LaunchArgs,
     config: LaunchConfig,
-    event_flags: CUevent_flags,
-) -> VortexResult<CudaKernelEvents> {
-    launch_builder.record_kernel_launch(event_flags);
-
-    unsafe {
-        launch_builder
-            .launch(config)
-            .map_err(|e| vortex_err!("Failed to launch kernel: {}", e))
-            .and_then(|events| {
-                events
-                    .ok_or_else(|| vortex_err!("CUDA events not recorded"))
-                    .map(|(before_launch, after_launch)| CudaKernelEvents {
-                        before_launch,
-                        after_launch,
-                    })
-            })
+    event_flags: Option<CUevent_flags>,
+) -> VortexResult<Option<CudaKernelEvents>> {
+    vortex_ensure!(
+        config.grid_dim.0 <= MAX_CUDA_GRID_DIM_X,
+        "CUDA gridDim.x block count {} exceeds maximum {MAX_CUDA_GRID_DIM_X}",
+        config.grid_dim.0
+    );
+    if let Some(flags) = event_flags {
+        launch_builder.record_kernel_launch(flags);
     }
+    // SAFETY: Each kernel call site supplies the arguments and configuration for its function.
+    let events = unsafe { launch_builder.launch(config) }
+        .map_err(|e| vortex_err!("Failed to launch kernel: {e}"))?;
+    if event_flags.is_none() {
+        return Ok(None);
+    }
+    let (before_launch, after_launch) =
+        events.ok_or_else(|| vortex_err!("CUDA events not recorded"))?;
+    Ok(Some(CudaKernelEvents {
+        before_launch,
+        after_launch,
+    }))
 }
 
 /// Loader for embedded CUDA kernels with module caching.
@@ -258,91 +268,66 @@ impl KernelLoader {
             vortex_err!("CUDA module {module_name} was not embedded at build time")
         })?;
 
-        cuda_context
-            .load_module(Ptx::from_binary(fatbin.to_vec()))
+        // SAFETY: The build embeds complete fatbins produced by nvcc.
+        unsafe { cuda_context.load_module(fatbin) }
             .map_err(|e| vortex_err!("Failed to load embedded CUDA module {module_name}: {e}"))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+    use vortex::error::VortexResult;
 
-    use cudarc::driver::CudaContext;
-    use cudarc::driver::PushKernelArg;
-    use vortex::error::VortexExpect;
+    use super::MAX_CUDA_GRID_DIM_X;
+    use super::checked_grid_dim_x;
+    use super::default_launch_config;
 
-    use super::KernelLoader;
-
-    /// Test that verifies Rust launch config constants match CUDA kernel constants.
-    ///
-    /// This test launches a special config_check kernel that reports the kernel-side
-    /// constants, then verifies they match the Rust-side constants used in
-    /// `launch_cuda_kernel_impl`.
-    #[crate::test]
-    fn test_kernel_config_matches_rust_config() {
-        // These must match the constants in launch_cuda_kernel_impl
-        const THREADS_PER_BLOCK: u32 = 64;
-        const ELEMENTS_PER_THREAD: u32 = 32;
-        const ELEMENTS_PER_BLOCK: u32 = THREADS_PER_BLOCK * ELEMENTS_PER_THREAD;
-
-        let ctx = CudaContext::new(0).expect("failed to create CUDA context");
-        let stream = ctx.new_stream().expect("failed to create CUDA stream");
-
-        // Allocate output buffer for 3 u32 values
-        // SAFETY: Allocating uninitialized memory that will be written by kernel
-        let mut output = unsafe {
-            stream
-                .alloc::<u32>(3)
-                .expect("failed to allocate output buffer")
-        };
-
-        // Load and launch the config_check kernel
-        let kernel_loader = KernelLoader::new();
-        let function = kernel_loader
-            .load_function("config_check", &[], &ctx)
-            .vortex_expect("failed to load config_check kernel");
-
-        let config = cudarc::driver::LaunchConfig {
-            grid_dim: (1, 1, 1),
-            block_dim: (THREADS_PER_BLOCK, 1, 1),
-            shared_mem_bytes: 0,
-        };
-
-        let mut launch_args = stream.launch_builder(&function);
-        launch_args.arg(&mut output);
-
-        // SAFETY: kernel only writes to output buffer
-        unsafe {
-            launch_args
-                .launch(config)
-                .expect("failed to launch config_check kernel");
+    #[rstest]
+    #[case::zero(0, Ok(0))]
+    #[case::one(1, Ok(1))]
+    #[case::max_grid_dim(i32::MAX as usize, Ok(MAX_CUDA_GRID_DIM_X))]
+    #[case::over_max_grid_dim(i32::MAX as usize + 1, Err(()))]
+    #[cfg_attr(target_pointer_width = "64", case::u32_max(u32::MAX as usize, Err(())))]
+    #[case::usize_max(usize::MAX, Err(()))]
+    fn test_checked_grid_dim_x(
+        #[case] num_blocks: usize,
+        #[case] expected: Result<u32, ()>,
+    ) -> VortexResult<()> {
+        let actual = checked_grid_dim_x(num_blocks);
+        match expected {
+            Ok(blocks) => assert_eq!(actual?, blocks),
+            Err(()) => assert!(actual.is_err()),
         }
+        Ok(())
+    }
 
-        // Copy results back to host
-        let host_output = stream
-            .clone_dtoh(&output)
-            .expect("failed to copy results to host");
-
-        let kernel_elements_per_thread = host_output[0];
-        let kernel_block_dim_x = host_output[1];
-        let kernel_elements_per_block = host_output[2];
-
-        assert_eq!(
-            kernel_elements_per_thread, ELEMENTS_PER_THREAD,
-            "ELEMENTS_PER_THREAD mismatch: kernel has {}, Rust has {}",
-            kernel_elements_per_thread, ELEMENTS_PER_THREAD
-        );
-
-        assert_eq!(
-            kernel_block_dim_x, THREADS_PER_BLOCK,
-            "block_dim.x mismatch: kernel received {}, Rust sent {}",
-            kernel_block_dim_x, THREADS_PER_BLOCK
-        );
-
-        assert_eq!(
-            kernel_elements_per_block, ELEMENTS_PER_BLOCK,
-            "ELEMENTS_PER_BLOCK mismatch: kernel computed {}, Rust expects {}",
-            kernel_elements_per_block, ELEMENTS_PER_BLOCK
-        );
+    #[rstest]
+    #[case::empty(0, Ok(0))]
+    #[case::single_block(2048, Ok(1))]
+    #[case::u32_max_elements(u32::MAX as usize, Ok(2_097_152))]
+    #[cfg_attr(
+        target_pointer_width = "64",
+        case::max_grid_dim((i32::MAX as usize) * 2048, Ok(MAX_CUDA_GRID_DIM_X))
+    )]
+    #[cfg_attr(
+        target_pointer_width = "64",
+        case::over_max_grid_dim((i32::MAX as usize) * 2048 + 1, Err(()))
+    )]
+    fn test_default_launch_config_grid_bounds(
+        #[case] array_len: usize,
+        #[case] expected_blocks: Result<u32, ()>,
+    ) -> VortexResult<()> {
+        let actual = default_launch_config(array_len);
+        match expected_blocks {
+            Ok(blocks) => {
+                let config = actual?;
+                assert_eq!(config.grid_dim, (blocks, 1, 1));
+                assert_eq!(config.block_dim, (64, 1, 1));
+                assert_eq!(config.shared_mem_bytes, 0);
+            }
+            Err(()) => assert!(actual.is_err()),
+        }
+        Ok(())
     }
 }

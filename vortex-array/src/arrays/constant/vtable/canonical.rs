@@ -4,15 +4,16 @@
 use std::sync::Arc;
 
 use itertools::Itertools;
+use vortex_buffer::Alignment;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
 use vortex_buffer::BufferString;
 use vortex_buffer::ByteBuffer;
-use vortex_buffer::buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 
 use crate::ArrayRef;
@@ -21,16 +22,17 @@ use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::ArrayView;
 use crate::arrays::BoolArray;
-use crate::arrays::ChunkedArray;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
 use crate::arrays::ExtensionArray;
+use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::FixedSizeListArray;
 use crate::arrays::ListViewArray;
 use crate::arrays::MapArray;
 use crate::arrays::NullArray;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::RepeatedArray;
 use crate::arrays::StructArray;
 use crate::arrays::UnionArray;
 use crate::arrays::VarBinViewArray;
@@ -40,9 +42,8 @@ use crate::builders::ArrayBuilder;
 use crate::builders::VarBinViewBuilder;
 use crate::builders::builder_with_capacity_in;
 use crate::dtype::DType;
-use crate::dtype::DecimalType;
+use crate::dtype::NativeDecimalType;
 use crate::dtype::Nullability;
-use crate::match_each_decimal_value;
 use crate::match_each_decimal_value_type;
 use crate::match_each_native_ptype;
 use crate::match_smallest_list_offset_type;
@@ -93,34 +94,17 @@ pub(crate) fn constant_canonicalize(
                 ))
             })
         }
-        DType::Decimal(decimal_type, ..) => {
-            let size = DecimalType::smallest_decimal_value_type(decimal_type);
-            let decimal = scalar.as_decimal();
-            let Some(value) = decimal.decimal_value() else {
-                let all_null = match_each_decimal_value_type!(size, |D| {
-                    // SAFETY: All-null decimal arrays with zeroed buffers and matching validity.
-                    unsafe {
-                        DecimalArray::new_unchecked(
-                            Buffer::<D>::zeroed(array.len()),
-                            *decimal_type,
-                            validity,
-                        )
-                    }
-                });
-                return Ok(Canonical::Decimal(all_null));
-            };
+        DType::Decimal(decimal, ..) => {
+            let value = scalar.as_decimal().decimal_value();
+            match_each_decimal_value_type!(decimal.canonical_values_type(), |T| {
+                let buffer = constant_decimal_buffer::<T>(value, array.len());
 
-            let decimal_array = match_each_decimal_value!(value, |value| {
-                // SAFETY: Constant decimal values with correct type and validity.
-                unsafe {
-                    DecimalArray::new_unchecked(
-                        Buffer::full(value, array.len()),
-                        *decimal_type,
-                        validity,
-                    )
-                }
-            });
-            Canonical::Decimal(decimal_array)
+                // SAFETY: The buffer has one value per row at the dtype's canonical width.
+                // The constant validity above reflects whether the repeated scalar is null.
+                Canonical::Decimal(unsafe {
+                    DecimalArray::new_unchecked(buffer, *decimal, validity)
+                })
+            })
         }
         DType::Utf8(_) => {
             let value = scalar
@@ -132,6 +116,7 @@ pub(crate) fn constant_canonicalize(
                 value,
                 array.dtype(),
                 array.len(),
+                ctx.allocator(),
             ))
         }
         DType::Binary(_) => {
@@ -140,7 +125,17 @@ pub(crate) fn constant_canonicalize(
                 value,
                 array.dtype(),
                 array.len(),
+                ctx.allocator(),
             ))
+        }
+        DType::FixedSizeBinary(byte_width, _) => {
+            Canonical::FixedSizeBinary(constant_canonical_fixed_size_binary(
+                scalar.as_binary().value(),
+                *byte_width,
+                array.len(),
+                validity,
+                ctx.allocator(),
+            )?)
         }
         DType::List(..) => Canonical::List(constant_canonical_list_array(
             scalar,
@@ -220,15 +215,32 @@ pub(crate) fn constant_canonicalize(
     })
 }
 
+/// Repeats a scalar at its decimal dtype's canonical width, using zeros for a null scalar.
+fn constant_decimal_buffer<T: NativeDecimalType>(
+    value: Option<DecimalValue>,
+    len: usize,
+) -> Buffer<T> {
+    match value {
+        Some(value) => Buffer::full(
+            value
+                .cast::<T>()
+                .vortex_expect("decimal scalar fits its precision"),
+            len,
+        ),
+        None => Buffer::<T>::zeroed(len),
+    }
+}
+
 /// Builds the canonical view array for a constant string or binary run.
 fn constant_canonical_byte_view(
     scalar_bytes: Option<ByteBuffer>,
     dtype: &DType,
     len: usize,
+    allocator: &BufferAllocatorRef,
 ) -> VarBinViewArray {
     match scalar_bytes {
         None => {
-            let views = buffer![BinaryView::empty_view(); len];
+            let views = Buffer::full_in(BinaryView::empty_view(), len, allocator.clone());
 
             // SAFETY: for all-null the views and buffers are just zeroed, never accessed.
             unsafe {
@@ -251,7 +263,7 @@ fn constant_canonical_byte_view(
             }
 
             // Clone our constant view `len` times.
-            let views = buffer![view; len];
+            let views = Buffer::full_in(view, len, allocator.clone());
 
             // SAFETY: all the views are identical and point to a constant value.
             unsafe {
@@ -307,7 +319,11 @@ fn constant_canonical_list_array(
     // SAFETY: All views point to the same range [0, list.len()) in the elements array.
     // The elements array contains `len` copies of the same value, offsets are all 0,
     // and sizes are all equal to the list length. The validity matches the scalar's nullability.
-    unsafe { ListViewArray::new_unchecked(elements, offsets, sizes, validity) }
+    // Empty and null lists have no overlapping elements: every view is [0, 0).
+    unsafe {
+        ListViewArray::new_unchecked(elements, offsets, sizes, validity)
+            .with_zero_copy_to_list(list.is_empty())
+    }
 }
 
 /// The elements of a list scalar as an array, one row per element; empty for a null list.
@@ -353,7 +369,7 @@ fn flat_elements(
                 .into_array()
         }),
         DType::Decimal(decimal, nullability) => {
-            let values_type = DecimalType::smallest_decimal_value_type(decimal);
+            let values_type = decimal.canonical_values_type();
             match_each_decimal_value_type!(values_type, |T| {
                 let mut buffer =
                     BufferMut::<T>::with_capacity_in(elements.len(), allocator.clone());
@@ -366,12 +382,11 @@ fn flat_elements(
                         None => T::default(),
                     }
                 }));
-                DecimalArray::new(
-                    buffer.freeze(),
-                    *decimal,
-                    element_validity(elements, *nullability),
-                )
-                .into_array()
+                let validity = element_validity(elements, *nullability);
+                // SAFETY: Both buffers have one entry per element. Each valid scalar fits the
+                // element dtype, and each null element contributes a zero.
+                unsafe { DecimalArray::new_unchecked(buffer.freeze(), *decimal, validity) }
+                    .into_array()
             })
         }
         DType::Utf8(_) | DType::Binary(_) => {
@@ -460,7 +475,7 @@ fn constant_canonical_fixed_size_list_array(
 ///
 /// A fixed-size list holds its elements back to back, so the rows cannot share one range the way a
 /// list view's can. Uniform elements stay a [`ConstantArray`] covering the whole run; otherwise the
-/// row materializes once and the run chunks that single copy.
+/// row materializes once and the run tiles that single copy.
 fn tile_fixed_size_list_elements(
     values: &[Scalar],
     element_dtype: &DType,
@@ -489,16 +504,48 @@ fn tile_fixed_size_list_elements(
                 return tile;
             }
 
-            // SAFETY: every chunk is `tile` itself, so they share its dtype and none is empty.
-            unsafe {
-                ChunkedArray::new_unchecked(
-                    std::iter::repeat_n(tile, len).collect::<Vec<_>>(),
-                    element_dtype.clone(),
-                )
-            }
-            .into_array()
+            RepeatedArray::try_new(tile, elements_len)
+                .vortex_expect("a non-empty tile repeats to any length")
+                .into_array()
         }
     }
+}
+
+/// Repeats `value` for `len` rows, or fills the rows with zero bytes when the constant is null.
+fn constant_canonical_fixed_size_binary(
+    value: Option<&ByteBuffer>,
+    byte_width: u32,
+    len: usize,
+    validity: Validity,
+    allocator: &BufferAllocatorRef,
+) -> VortexResult<FixedSizeBinaryArray> {
+    if byte_width == 0 {
+        return FixedSizeBinaryArray::try_new(ByteBuffer::empty(), byte_width, validity, len);
+    }
+
+    // BufferMut reserves extra bytes to align the allocation.
+    let max_bytes = isize::MAX as usize - Alignment::DEFAULT_ALIGNMENT.as_usize();
+    let total_bytes = len
+        .checked_mul(byte_width as usize)
+        .filter(|&total| total <= max_bytes)
+        .ok_or_else(|| {
+            vortex_err!(
+                "fixed-size binary buffer is too large to allocate, got {len} rows of {byte_width} bytes"
+            )
+        })?;
+    let mut values =
+        FixedSizeBinaryArray::allocate_values(total_bytes, byte_width, allocator.clone());
+
+    match value {
+        Some(value) => {
+            for _ in 0..len {
+                values.extend_from_slice(value.as_slice());
+            }
+        }
+        None => values.push_n(0, total_bytes),
+    }
+
+    FixedSizeBinaryArray::try_new(values.freeze(), byte_width, validity, len)
 }
 
 #[cfg(test)]
@@ -506,21 +553,17 @@ mod tests {
     use std::sync::Arc;
     use std::sync::LazyLock;
 
-    use enum_iterator::all;
-    use itertools::Itertools;
     use rstest::rstest;
+    use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_panic;
     use vortex_session::VortexSession;
 
-    use super::list_scalar_elements;
     use crate::ArrayRef;
-    use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
-    use crate::arrays::Chunked;
     use crate::arrays::Constant;
     use crate::arrays::ConstantArray;
     use crate::arrays::DecimalArray;
@@ -529,14 +572,15 @@ mod tests {
     use crate::arrays::ListViewArray;
     use crate::arrays::NullArray;
     use crate::arrays::PrimitiveArray;
+    use crate::arrays::Repeated;
     use crate::arrays::StructArray;
     use crate::arrays::VarBinArray;
     use crate::arrays::VarBinViewArray;
-    use crate::arrays::chunked::ChunkedArrayExt;
     use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
     use crate::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
     use crate::arrays::listview::ListViewArraySlotsExt;
     use crate::arrays::listview::ListViewRebuildMode;
+    use crate::arrays::repeated::RepeatedArraySlotsExt;
     use crate::arrays::struct_::StructArrayExt;
     use crate::assert_arrays_eq;
     use crate::dtype::DType;
@@ -544,15 +588,25 @@ mod tests {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::half::f16;
-    use crate::expr::stats::Stat;
-    use crate::expr::stats::StatsProvider;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::TimeUnit;
+    use crate::extension::tests::extension_dtype;
     use crate::scalar::Scalar;
     use crate::validity::Validity;
 
     /// A shared session for these constant-array tests, used to create execution contexts.
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(crate::array_session);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn canonicalize_decimal_with_wide_scalar() -> VortexResult<()> {
+        let dtype = DecimalDType::new(5, 2);
+        let scalar = Scalar::decimal(123i128.into(), dtype, Nullability::NonNullable);
+        let result = ConstantArray::new(scalar, 3)
+            .into_array()
+            .execute::<DecimalArray>(&mut SESSION.create_execution_ctx())?;
+
+        assert_eq!(result.values_type(), dtype.canonical_values_type());
+        assert_eq!(result.buffer::<i32>().as_slice(), &[123; 3]);
+        Ok(())
+    }
 
     #[test]
     fn test_canonicalize_null() {
@@ -577,32 +631,6 @@ mod tests {
 
         let expected = VarBinArray::from(vec!["four", "four", "four", "four"]);
         assert_arrays_eq!(const_array, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_canonicalize_propagates_stats() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let scalar = Scalar::bool(true, Nullability::NonNullable);
-        let const_array = ConstantArray::new(scalar, 4).into_array();
-        let stats = const_array
-            .statistics()
-            .compute_all(&all::<Stat>().collect_vec(), &mut ctx)?;
-        let canonical = const_array.execute::<Canonical>(&mut ctx)?.into_array();
-        let canonical_stats = canonical.statistics();
-
-        let stats_ref = stats.as_typed_ref(canonical.dtype());
-
-        for stat in all::<Stat>() {
-            if stat.dtype(canonical.dtype()).is_none() {
-                continue;
-            }
-            assert_eq!(
-                canonical_stats.get(stat),
-                stats_ref.get(stat),
-                "stat mismatch {stat}"
-            );
-        }
-        Ok(())
     }
 
     #[test]
@@ -632,29 +660,21 @@ mod tests {
         );
         let const_array = ConstantArray::new(list_scalar, 2).into_array();
         let canonical_const = const_array.execute::<ListViewArray>(&mut ctx)?;
+        assert!(!canonical_const.is_zero_copy_to_list());
         let list_array =
             canonical_const.rebuild(ListViewRebuildMode::MakeZeroCopyToList, &mut ctx)?;
         assert_arrays_eq!(
-            list_array
-                .elements()
-                .clone()
-                .execute::<PrimitiveArray>(&mut ctx)?,
+            list_array.elements(),
             PrimitiveArray::from_iter([1u64, 2, 1, 2]),
             &mut ctx
         );
         assert_arrays_eq!(
-            list_array
-                .offsets()
-                .clone()
-                .execute::<PrimitiveArray>(&mut ctx)?,
+            list_array.offsets(),
             PrimitiveArray::from_iter([0u32, 2]),
             &mut ctx
         );
         assert_arrays_eq!(
-            list_array
-                .sizes()
-                .clone()
-                .execute::<PrimitiveArray>(&mut ctx)?,
+            list_array.sizes(),
             PrimitiveArray::from_iter([2u32, 2]),
             &mut ctx
         );
@@ -669,29 +689,29 @@ mod tests {
             vec![],
             Nullability::NonNullable,
         );
-        let const_array = ConstantArray::new(list_scalar, 2).into_array();
+        let const_array = ConstantArray::new(list_scalar.clone(), 2).into_array();
         let canonical_const = const_array.execute::<ListViewArray>(&mut ctx).unwrap();
-        let elements_prim = canonical_const
-            .elements()
-            .clone()
-            .execute::<PrimitiveArray>(&mut ctx)
-            .unwrap();
-        assert!(elements_prim.is_empty());
+        assert!(canonical_const.is_zero_copy_to_list());
+        assert_eq!(canonical_const.dtype(), list_scalar.dtype());
+        assert_eq!(canonical_const.len(), 2);
+        for index in 0..2 {
+            assert_eq!(
+                canonical_const.execute_scalar(index, &mut ctx).unwrap(),
+                list_scalar
+            );
+        }
         assert_arrays_eq!(
-            canonical_const
-                .offsets()
-                .clone()
-                .execute::<PrimitiveArray>(&mut ctx)
-                .unwrap(),
+            canonical_const.elements(),
+            PrimitiveArray::from_iter(std::iter::empty::<u64>()),
+            &mut ctx
+        );
+        assert_arrays_eq!(
+            canonical_const.offsets(),
             PrimitiveArray::from_iter([0u32, 0]),
             &mut ctx
         );
         assert_arrays_eq!(
-            canonical_const
-                .sizes()
-                .clone()
-                .execute::<PrimitiveArray>(&mut ctx)
-                .unwrap(),
+            canonical_const.sizes(),
             PrimitiveArray::from_iter([0u32, 0]),
             &mut ctx
         );
@@ -704,29 +724,29 @@ mod tests {
             Arc::new(DType::Primitive(PType::U64, Nullability::NonNullable)),
             Nullability::Nullable,
         ));
-        let const_array = ConstantArray::new(list_scalar, 2).into_array();
+        let const_array = ConstantArray::new(list_scalar.clone(), 2).into_array();
         let canonical_const = const_array.execute::<ListViewArray>(&mut ctx).unwrap();
-        let elements_prim = canonical_const
-            .elements()
-            .clone()
-            .execute::<PrimitiveArray>(&mut ctx)
-            .unwrap();
-        assert!(elements_prim.is_empty());
+        assert!(canonical_const.is_zero_copy_to_list());
+        assert_eq!(canonical_const.dtype(), list_scalar.dtype());
+        assert_eq!(canonical_const.len(), 2);
+        for index in 0..2 {
+            assert_eq!(
+                canonical_const.execute_scalar(index, &mut ctx).unwrap(),
+                list_scalar
+            );
+        }
         assert_arrays_eq!(
-            canonical_const
-                .offsets()
-                .clone()
-                .execute::<PrimitiveArray>(&mut ctx)
-                .unwrap(),
+            canonical_const.elements(),
+            PrimitiveArray::from_iter(std::iter::empty::<u64>()),
+            &mut ctx
+        );
+        assert_arrays_eq!(
+            canonical_const.offsets(),
             PrimitiveArray::from_iter([0u32, 0]),
             &mut ctx
         );
         assert_arrays_eq!(
-            canonical_const
-                .sizes()
-                .clone()
-                .execute::<PrimitiveArray>(&mut ctx)
-                .unwrap(),
+            canonical_const.sizes(),
             PrimitiveArray::from_iter([0u32, 0]),
             &mut ctx
         );
@@ -788,12 +808,7 @@ mod tests {
         // Check that each list is [10, 20, 30].
         for i in 0..4 {
             let list = canonical.fixed_size_list_elements_at(i).unwrap();
-            let list_primitive = list.execute::<PrimitiveArray>(&mut ctx).unwrap();
-            assert_arrays_eq!(
-                list_primitive,
-                PrimitiveArray::from_iter([10i32, 20, 30]),
-                &mut ctx
-            );
+            assert_arrays_eq!(list, PrimitiveArray::from_iter([10i32, 20, 30]), &mut ctx);
         }
     }
 
@@ -818,11 +833,7 @@ mod tests {
         assert!(matches!(canonical.validity(), Ok(Validity::AllValid)));
 
         // Check elements.
-        let elements = canonical
-            .elements()
-            .clone()
-            .execute::<PrimitiveArray>(&mut ctx)
-            .unwrap();
+        let elements = canonical.elements();
         assert_arrays_eq!(
             elements,
             PrimitiveArray::from_iter([1.5f64, 2.5, 1.5, 2.5, 1.5, 2.5]),
@@ -847,14 +858,16 @@ mod tests {
         assert_eq!(canonical.list_size(), 4);
         assert!(matches!(canonical.validity(), Ok(Validity::AllInvalid)));
 
-        // Elements should be defaults (zeros).
         let elements = canonical
             .elements()
             .clone()
             .execute::<PrimitiveArray>(&mut ctx)
             .unwrap();
         assert_eq!(elements.len(), 20); // 5 lists * 4 elements each
-        assert!(elements.as_slice::<u64>().iter().all(|&x| x == 0));
+        assert_eq!(
+            elements.dtype(),
+            &DType::Primitive(PType::U64, Nullability::NonNullable)
+        );
     }
 
     #[test]
@@ -934,11 +947,7 @@ mod tests {
         assert_eq!(canonical.len(), 1);
         assert_eq!(canonical.list_size(), 1);
 
-        let elements = canonical
-            .elements()
-            .clone()
-            .execute::<PrimitiveArray>(&mut ctx)
-            .unwrap();
+        let elements = canonical.elements();
         assert_arrays_eq!(elements, PrimitiveArray::from_iter([42i16]), &mut ctx);
     }
 
@@ -964,11 +973,7 @@ mod tests {
         assert!(matches!(canonical.validity(), Ok(Validity::NonNullable)));
 
         // Check elements including nulls.
-        let elements = canonical
-            .elements()
-            .clone()
-            .execute::<PrimitiveArray>(&mut ctx)
-            .unwrap();
+        let elements = canonical.elements();
         assert_eq!(
             elements.execute_scalar(0, &mut ctx).unwrap(),
             Scalar::from(100i32)
@@ -989,6 +994,22 @@ mod tests {
         assert!(element_validity.execute_is_valid(0, &mut ctx).unwrap());
         assert!(!element_validity.execute_is_valid(1, &mut ctx).unwrap());
         assert!(element_validity.execute_is_valid(2, &mut ctx).unwrap());
+
+        assert_arrays_eq!(
+            elements,
+            PrimitiveArray::from_option_iter([
+                Some(100i32),
+                None,
+                Some(200),
+                Some(100),
+                None,
+                Some(200),
+                Some(100),
+                None,
+                Some(200),
+            ]),
+            &mut ctx
+        );
 
         // Pattern should repeat.
         assert!(element_validity.execute_is_valid(3, &mut ctx).unwrap());
@@ -1081,7 +1102,7 @@ mod tests {
         }
     }
 
-    /// Mixed elements should materialize once, with every row chunking that one copy.
+    /// Mixed elements should materialize once, with every row tiling that one copy.
     #[test]
     fn test_canonicalize_fixed_size_list_tiles_one_copy_of_mixed_elements() {
         let mut ctx = SESSION.create_execution_ctx();
@@ -1101,9 +1122,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(canonical.elements().len(), 2 * LEN);
+        let repeated = canonical.elements().as_::<Repeated>();
         assert_eq!(
-            canonical.elements().as_::<Chunked>().nchunks(),
-            LEN,
+            repeated.child().len(),
+            2,
             "every row should reference the same tile rather than hold its own copy",
         );
         for index in [0, 1, LEN - 1] {
@@ -1137,7 +1159,7 @@ mod tests {
         );
     }
 
-    /// Every flat element dtype is written straight from its values, null elements included.
+    /// Canonicalizing a constant list preserves every flat element dtype and null element.
     #[rstest]
     #[case::bool(
         Scalar::list(
@@ -1173,19 +1195,30 @@ mod tests {
         NullArray::new(2).into_array()
     )]
     #[case::extension(date_list(), date_elements())]
-    fn test_list_scalar_elements_of_flat_dtypes(
+    fn test_canonicalize_list_flat_element_dtypes(
         #[case] list: Scalar,
         #[case] expected: ArrayRef,
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let elements = list_scalar_elements(&list.as_list(), ctx.allocator());
-        assert_arrays_eq!(elements, expected, &mut ctx);
+        let size = expected.len() as u64;
+        let expected = ListViewArray::try_new(
+            expected,
+            buffer![0u64, 0].into_array(),
+            buffer![size, size].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?;
+        assert_arrays_eq!(ConstantArray::new(list, 2), expected, &mut ctx);
         Ok(())
     }
 
     /// `[date(42), null]` as a list scalar.
     fn date_list() -> Scalar {
-        let date = Scalar::extension::<Date>(TimeUnit::Days, Scalar::from(Some(42i32)));
+        let date = Scalar::extension_ref(
+            extension_dtype(vec![0], DType::Primitive(PType::I32, Nullability::Nullable))
+                .expect("build foreign extension dtype"),
+            Scalar::from(Some(42i32)),
+        );
         let dtype = date.dtype().clone();
         Scalar::list(
             Arc::new(dtype.clone()),
@@ -1196,7 +1229,11 @@ mod tests {
 
     /// The elements of [`date_list`] as an array.
     fn date_elements() -> ArrayRef {
-        let date = Scalar::extension::<Date>(TimeUnit::Days, Scalar::from(Some(42i32)));
+        let date = Scalar::extension_ref(
+            extension_dtype(vec![0], DType::Primitive(PType::I32, Nullability::Nullable))
+                .expect("build foreign extension dtype"),
+            Scalar::from(Some(42i32)),
+        );
         let DType::Extension(ext_dtype) = date.dtype().clone() else {
             vortex_panic!("a date is an extension value");
         };

@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::sync::LazyLock;
+
 use rstest::rstest;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
+use vortex_session::VortexSession;
 
 use super::records::take_byte_records;
 use super::slices::take_slices;
@@ -14,7 +17,6 @@ use super::take_values;
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
-use crate::array_session;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
@@ -25,6 +27,8 @@ use crate::compute::conformance::take::test_take_conformance;
 use crate::dtype::DecimalDType;
 use crate::dtype::i256;
 use crate::validity::Validity;
+
+static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
 fn allocator() -> BufferAllocatorRef {
     BufferAllocatorRef::statically_allocated()
@@ -116,7 +120,14 @@ fn take_variable_length_slices() -> VortexResult<()> {
 #[test]
 fn variable_length_slices_validate_output_length() {
     let values = buffer![10u8, 11, 12, 13].into_byte_buffer();
-    assert!(take_slices(&values, 1, 4, &[0u32, 2], &[1u32, 1], 3, &allocator(),).is_err());
+    let error = take_slices(&values, 1, 4, &[0u32, 2], &[1u32, 1], 3, &allocator())
+        .expect_err("expanded length differs from declared output length");
+    assert!(
+        error
+            .to_string()
+            .contains("expanded byte length does not match declared byte length"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -129,7 +140,7 @@ fn take_constant_length_slices() -> VortexResult<()> {
 
 #[test]
 fn null_index_skips_out_of_bounds_primitive_value() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let values = PrimitiveArray::from_iter([10i32, 20, 30]);
     let indices = PrimitiveArray::new(
         buffer![1u64, 3],
@@ -148,13 +159,9 @@ fn null_index_skips_out_of_bounds_primitive_value() -> VortexResult<()> {
 
 #[test]
 fn null_index_skips_out_of_bounds_decimal_value() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let decimal_dtype = DecimalDType::new(19, 1);
-    let values = DecimalArray::new(
-        buffer![10i128, 20, 30],
-        decimal_dtype,
-        Validity::NonNullable,
-    );
+    let values = DecimalArray::from_iter([10i128, 20, 30], decimal_dtype);
     let indices = PrimitiveArray::new(
         buffer![1u64, 3],
         Validity::Array(BoolArray::from_iter([true, false]).into_array()),
@@ -172,10 +179,10 @@ fn null_index_skips_out_of_bounds_decimal_value() -> VortexResult<()> {
 
 #[test]
 fn decimal_i256_take_consumes_piecewise_indices() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let decimal_dtype = DecimalDType::new(76, 2);
-    let values = DecimalArray::new(
-        buffer![
+    let values = DecimalArray::from_iter(
+        [
             i256::from_i128(100),
             i256::from_i128(200),
             i256::from_i128(300),
@@ -183,7 +190,6 @@ fn decimal_i256_take_consumes_piecewise_indices() -> VortexResult<()> {
             i256::from_i128(500),
         ],
         decimal_dtype,
-        Validity::NonNullable,
     );
     let starts = PrimitiveArray::from_iter([1u64, 3]).into_array();
     let lengths = PrimitiveArray::from_iter([2u64, 1]).into_array();
@@ -192,14 +198,13 @@ fn decimal_i256_take_consumes_piecewise_indices() -> VortexResult<()> {
 
     let taken = values.take(indices)?;
 
-    let expected = DecimalArray::new(
-        buffer![
+    let expected = DecimalArray::from_iter(
+        [
             i256::from_i128(200),
             i256::from_i128(300),
             i256::from_i128(400),
         ],
         decimal_dtype,
-        Validity::NonNullable,
     );
     assert_arrays_eq!(taken, expected, &mut ctx);
     Ok(())
@@ -213,32 +218,21 @@ fn decimal_i256_take_consumes_piecewise_indices() -> VortexResult<()> {
 #[case::primitive_nullable(PrimitiveArray::from_option_iter(
     [Some(1i64), None, Some(3), Some(4), None],
 ).into_array())]
-#[case::decimal_i32(DecimalArray::new(
-    buffer![1i32, 2, 3, 4, 5],
-    DecimalDType::new(5, 0),
-    Validity::NonNullable,
-).into_array())]
-#[case::decimal_i64(DecimalArray::new(
-    buffer![10i64, 20, 30, 40, 50],
-    DecimalDType::new(10, 1),
-    Validity::NonNullable,
-).into_array())]
+#[case::decimal_i32(DecimalArray::from_iter([1i32, 2, 3, 4, 5], DecimalDType::new(5, 0)).into_array())]
+#[case::decimal_i64(DecimalArray::from_iter([10i64, 20, 30, 40, 50], DecimalDType::new(10, 1)).into_array())]
 #[case::decimal_i128(DecimalArray::new(
     buffer![100i128, 200, 300, 400, 500],
     DecimalDType::new(19, 2),
     Validity::from_iter([true, false, true, true, false]),
+    &mut SESSION.create_execution_ctx(),
 ).into_array())]
-#[case::decimal_i256(DecimalArray::new(
-    buffer![
+#[case::decimal_i256(DecimalArray::from_iter([
         i256::from_i128(100),
         i256::from_i128(200),
         i256::from_i128(300),
         i256::from_i128(400),
         i256::from_i128(500),
-    ],
-    DecimalDType::new(76, 2),
-    Validity::NonNullable,
-).into_array())]
+    ], DecimalDType::new(76, 2)).into_array())]
 fn fixed_width_take_conformance(#[case] array: ArrayRef) {
-    test_take_conformance(&array, &mut array_session().create_execution_ctx());
+    test_take_conformance(&array, &mut SESSION.create_execution_ctx());
 }

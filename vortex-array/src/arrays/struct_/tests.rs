@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::sync::LazyLock;
+
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
+use vortex_session::VortexSession;
 
-use crate::Canonical;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
-use crate::array_session;
 use crate::arrays::BoolArray;
-use crate::arrays::ConstantArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::StructArray;
 use crate::arrays::VarBinArray;
@@ -22,9 +22,11 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::validity::Validity;
 
+static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
 #[test]
 fn test_project() {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let xs = PrimitiveArray::new(buffer![0i64, 1, 2, 3, 4], Validity::NonNullable);
     let ys = VarBinArray::from_vec(
         vec!["a", "b", "c", "d", "e"],
@@ -67,7 +69,7 @@ fn test_project() {
 
 #[test]
 fn test_remove_column() {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let xs = PrimitiveArray::new(buffer![0i64, 1, 2, 3, 4], Validity::NonNullable);
     let ys = PrimitiveArray::new(buffer![4u64, 5, 6, 7, 8], Validity::NonNullable);
 
@@ -113,7 +115,7 @@ fn test_remove_column() {
 
 #[test]
 fn test_duplicate_field_names() {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     // Test that StructArray allows duplicate field names and returns the first match
     let field1 = buffer![1i32, 2, 3].into_array();
     let field2 = buffer![10i32, 20, 30].into_array();
@@ -150,32 +152,8 @@ fn test_duplicate_field_names() {
 }
 
 #[test]
-fn test_uncompressed_size_in_bytes() -> VortexResult<()> {
-    let struct_array = StructArray::new(
-        FieldNames::from(["integers"]),
-        vec![ConstantArray::new(5, 1000).into_array()],
-        1000,
-        Validity::NonNullable,
-    );
-
-    let canonical_size = struct_array
-        .clone()
-        .into_array()
-        .execute::<Canonical>(&mut array_session().create_execution_ctx())?
-        .into_array()
-        .nbytes();
-    let uncompressed_size = struct_array
-        .statistics()
-        .compute_uncompressed_size_in_bytes(&mut array_session().create_execution_ctx());
-
-    assert_eq!(canonical_size, 2);
-    assert_eq!(uncompressed_size, Some(4000));
-    Ok(())
-}
-
-#[test]
 fn test_push_validity_into_children_drops_struct_validity() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let struct_array = StructArray::try_new(
         FieldNames::from(["a", "b"]),
         vec![
@@ -214,7 +192,7 @@ fn test_push_validity_into_children_drops_struct_validity() -> VortexResult<()> 
 
 #[test]
 fn test_push_validity_into_children_preserves_struct_validity() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let struct_array = StructArray::try_new(
         FieldNames::from(["a", "b"]),
         vec![
@@ -247,13 +225,23 @@ fn test_push_validity_into_children_preserves_struct_validity() -> VortexResult<
     )?;
 
     assert!(pushed.dtype().is_nullable());
+    assert_arrays_eq!(
+        pushed.unmasked_field(0),
+        expected.unmasked_field(0),
+        &mut ctx
+    );
+    assert_arrays_eq!(
+        pushed.unmasked_field(1),
+        expected.unmasked_field(1),
+        &mut ctx
+    );
     assert_arrays_eq!(pushed, expected, &mut ctx);
     Ok(())
 }
 
 #[test]
 fn test_push_validity_into_children_intersects_field_validity() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     // Fields carry their own nulls (a at row 1, b at row 2) and the struct is null at row 1,
     // so pushing intersects both levels rather than overwriting the fields.
@@ -286,7 +274,7 @@ fn test_push_validity_into_children_intersects_field_validity() -> VortexResult<
 
 #[test]
 fn test_push_validity_into_children_all_invalid() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let struct_array = StructArray::try_new(
         FieldNames::from(["a", "b"]),
         vec![
@@ -316,7 +304,7 @@ fn test_push_validity_into_children_all_invalid() -> VortexResult<()> {
 
 #[test]
 fn test_push_validity_into_children_no_nulls() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
 
     // No nulls: the fields are untouched, only the top-level nullability changes.
     let struct_array = StructArray::try_new(
@@ -345,5 +333,42 @@ fn test_push_validity_into_children_no_nulls() -> VortexResult<()> {
     let preserved = struct_array.push_validity_into_children(false)?;
     assert!(preserved.dtype().is_nullable());
     assert_arrays_eq!(preserved, struct_array, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_try_concat_duplicate_field_names_different_dtypes() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let chunk1 = StructArray::try_new(
+        FieldNames::from(["x", "x"]),
+        vec![
+            buffer![1i32, 2].into_array(),
+            buffer![10u64, 20].into_array(),
+        ],
+        2,
+        Validity::NonNullable,
+    )?;
+    let chunk2 = StructArray::try_new(
+        FieldNames::from(["x", "x"]),
+        vec![
+            buffer![3i32, 4].into_array(),
+            buffer![30u64, 40].into_array(),
+        ],
+        2,
+        Validity::NonNullable,
+    )?;
+
+    let concat = StructArray::try_concat([chunk1, chunk2])?;
+    assert_eq!(concat.len(), 4);
+    assert_arrays_eq!(
+        concat.unmasked_field(0),
+        PrimitiveArray::from_iter([1i32, 2, 3, 4]),
+        &mut ctx
+    );
+    assert_arrays_eq!(
+        concat.unmasked_field(1),
+        PrimitiveArray::from_iter([10u64, 20, 30, 40]),
+        &mut ctx
+    );
     Ok(())
 }

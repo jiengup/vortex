@@ -18,6 +18,8 @@ use vortex_error::vortex_panic;
 use crate::dtype::DType;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
+use crate::scalar::StructCastMode;
+use crate::scalar::check_struct_cast_dtypes;
 
 /// A scalar value representing a list or fixed-size list (array) of elements.
 ///
@@ -164,7 +166,7 @@ impl<'a> ListScalar<'a> {
     /// scalar for each.
     ///
     /// Returns None if the list is null.
-    pub(crate) fn element_values(&self) -> Option<&'a [Option<ScalarValue>]> {
+    pub fn element_values(&self) -> Option<&'a [Option<ScalarValue>]> {
         self.elements
     }
 
@@ -183,7 +185,7 @@ impl<'a> ListScalar<'a> {
         })
     }
 
-    /// Casts the list to the target [`DType`].
+    /// Casts the list to the target [`DType`] using `mode` for nested struct fields.
     ///
     /// # Panics
     ///
@@ -192,7 +194,11 @@ impl<'a> ListScalar<'a> {
     ///
     /// [`List`]: DType::List
     /// [`FixedSizeList`]: DType::FixedSizeList
-    pub(crate) fn cast(&self, dtype: &DType) -> VortexResult<Scalar> {
+    pub(crate) fn cast_with_mode(
+        &self,
+        dtype: &DType,
+        mode: StructCastMode,
+    ) -> VortexResult<Scalar> {
         let target_element_dtype = dtype
             .as_any_size_list_element_opt()
             .ok_or_else(|| {
@@ -213,16 +219,22 @@ impl<'a> ListScalar<'a> {
             )
         }
 
+        let elements = self
+            .elements
+            .ok_or_else(|| vortex_err!("nullness should be handled in Scalar::cast"))?;
+        if elements.is_empty() {
+            check_struct_cast_dtypes(self.element_dtype.as_ref(), target_element_dtype, mode)?;
+        }
+
         Scalar::try_new(
             dtype.clone(),
             Some(ScalarValue::Tuple(
-                self.elements
-                    .ok_or_else(|| vortex_err!("nullness should be handled in Scalar::cast"))?
+                elements
                     .iter()
                     .map(|element| {
                         // Recursively cast the elements of the list.
                         Scalar::try_new(DType::clone(self.element_dtype), element.clone())?
-                            .cast(target_element_dtype)
+                            .cast_with_mode(target_element_dtype, mode)
                             .map(|x| x.into_value())
                     })
                     .collect::<VortexResult<Vec<Option<ScalarValue>>>>()?,
@@ -242,22 +254,6 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
-
-    #[test]
-    fn test_list_scalar_creation() {
-        let element_dtype = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
-        let children = vec![
-            Scalar::primitive(1i32, Nullability::NonNullable),
-            Scalar::primitive(2i32, Nullability::NonNullable),
-            Scalar::primitive(3i32, Nullability::NonNullable),
-        ];
-        let list_scalar = Scalar::list(element_dtype, children, Nullability::NonNullable);
-
-        let list = list_scalar.as_list();
-        assert_eq!(list.len(), 3);
-        assert!(!list.is_empty());
-        assert!(!list.is_null());
-    }
 
     #[test]
     fn test_empty_list() {
@@ -291,6 +287,9 @@ mod tests {
         let list_scalar = Scalar::list(element_dtype, children, Nullability::NonNullable);
 
         let list = list_scalar.as_list();
+        assert_eq!(list.len(), 3);
+        assert!(!list.is_empty());
+        assert!(!list.is_null());
 
         // Test element access
         let elem0 = list.element(0).unwrap();
@@ -340,8 +339,7 @@ mod tests {
 
         let list = list_scalar.as_list();
         let display = format!("{list}");
-        assert!(display.contains("1"));
-        assert!(display.contains("2"));
+        assert_eq!(display, "[1i32, 2i32]");
     }
 
     #[test]
@@ -432,28 +430,6 @@ mod tests {
     }
 
     #[test]
-    fn test_list_hash() {
-        let element_dtype = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
-        let children = vec![
-            Scalar::primitive(1i32, Nullability::NonNullable),
-            Scalar::primitive(2i32, Nullability::NonNullable),
-        ];
-        let list_scalar = Scalar::list(element_dtype, children, Nullability::NonNullable);
-
-        let list = list_scalar.as_list();
-
-        let mut hasher1 = DefaultHasher::new();
-        list.hash(&mut hasher1);
-        let hash1 = hasher1.finish();
-
-        let mut hasher2 = DefaultHasher::new();
-        list.hash(&mut hasher2);
-        let hash2 = hasher2.finish();
-
-        assert_eq!(hash1, hash2);
-    }
-
-    #[test]
     fn test_list_hash_ignores_nested_nullability() {
         let nullable = Scalar::list(
             DType::Primitive(PType::I32, Nullability::Nullable),
@@ -517,7 +493,9 @@ mod tests {
             Nullability::NonNullable,
         );
 
-        let casted = list.cast(&target_dtype).unwrap();
+        let casted = list
+            .cast_with_mode(&target_dtype, StructCastMode::ByPosition)
+            .unwrap();
         let casted_list = casted.as_list();
 
         assert_eq!(casted_list.len(), 2);

@@ -2,7 +2,12 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 #![expect(clippy::cast_possible_truncation)]
+
+mod backpressure;
+mod scan_metrics;
+
 use std::fs;
+use std::io;
 use std::iter;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -12,63 +17,69 @@ use flatbuffers::FlatBufferBuilder;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::pin_mut;
+#[cfg(feature = "object_store")]
+use object_store::ObjectStoreExt;
+#[cfg(feature = "object_store")]
+use object_store::memory::InMemory;
+#[cfg(feature = "object_store")]
+use object_store::path::Path;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rstest::rstest;
 use tempfile::tempdir;
+use tokio::sync::watch;
+use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
+use vortex_aggregates::is_compound_sorted::IsCompoundSortedOptions;
+use vortex_aggregates::is_compound_sorted::SortDirection;
+use vortex_aggregates::sum_v2::SumV2;
 use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-use vortex_array::array_session;
+use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::Dict;
+use vortex_array::arrays::FixedSizeBinaryArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::TemporalArray;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::Widen;
+use vortex_array::arrays::WidenArray;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::widen::WidenArraySlotsExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builders::MapBuilder;
+use vortex_array::dtype::BigCast;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
+use vortex_array::dtype::FieldMask;
+use vortex_array::dtype::FieldNames;
+use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::MapDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::PType::I32;
 use vortex_array::dtype::StructFields;
 use vortex_array::dtype::i256;
-use vortex_array::expr::BoundExpression;
-use vortex_array::expr::Expression;
-use vortex_array::expr::and;
-use vortex_array::expr::cast;
-use vortex_array::expr::col;
-use vortex_array::expr::eq;
-use vortex_array::expr::get_item;
-use vortex_array::expr::gt;
-use vortex_array::expr::gt_eq;
-use vortex_array::expr::lit;
-use vortex_array::expr::lt;
-use vortex_array::expr::lt_eq;
-use vortex_array::expr::or;
-use vortex_array::expr::root;
-use vortex_array::expr::select;
-use vortex_array::expr::stats::Stat;
-use vortex_array::extension::datetime::TimeUnit;
-use vortex_array::extension::datetime::Timestamp;
-use vortex_array::extension::datetime::TimestampOptions;
 use vortex_array::field_path;
+use vortex_array::flatbuffers::WriteFlatBufferExt;
+use vortex_array::match_each_decimal_value_type;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::ScalarFnVTableExt;
-use vortex_array::scalar_fn::fns::pack::Pack;
-use vortex_array::scalar_fn::fns::pack::PackOptions;
-use vortex_array::stats::PRUNING_STATS;
+use vortex_array::scalar::ScalarValue;
+use vortex_array::scalar_fn::builtin::pack::Pack;
+use vortex_array::scalar_fn::builtin::pack::PackOptions;
+use vortex_array::stats::Precision;
+use vortex_array::stats::Stat;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_array::validity::Validity;
@@ -85,19 +96,41 @@ use vortex_edition::EDITION_DECLARATIONS;
 use vortex_edition::EditionSession;
 use vortex_edition::EditionSessionExt;
 use vortex_edition::declarations::core::CORE_2026_08_3;
+use vortex_edition::declarations::preview::PREVIEW_2026_08_0;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
+use vortex_expr::BoundExpression;
+use vortex_expr::Expression;
+use vortex_expr::ScalarFnExprExt;
+use vortex_expr::and;
+use vortex_expr::cast;
+use vortex_expr::col;
+use vortex_expr::eq;
+use vortex_expr::get_item;
+use vortex_expr::gt;
+use vortex_expr::gt_eq;
+use vortex_expr::lit;
+use vortex_expr::lt;
+use vortex_expr::lt_eq;
+use vortex_expr::or;
+use vortex_expr::root;
+use vortex_functions::expr::is_nan;
+use vortex_functions::expr::is_null;
+use vortex_functions::expr::lower;
+use vortex_functions::expr::select;
+use vortex_io::IoBuf;
 use vortex_io::VortexWrite;
+#[cfg(feature = "object_store")]
+use vortex_io::object_store::ObjectStoreWrite;
 use vortex_io::runtime::tokio::TokioRuntime;
 use vortex_io::session::RuntimeSession;
 use vortex_io::std_file::FileWrite;
 use vortex_layout::DynLayout;
 use vortex_layout::LayoutStrategy;
-use vortex_layout::layouts::buffered::BufferedStrategy;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
-use vortex_layout::layouts::struct_::StructStrategy;
-use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::zoned::LegacyStats;
 use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::scan::scan_builder::ScanBuilder;
@@ -106,8 +139,13 @@ use vortex_layout::scan::split_by::SplitBy;
 use vortex_layout::session::LayoutSession;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
+use vortex_temporal::arrays::TemporalArray;
+use vortex_temporal::datetime::TimeUnit;
+use vortex_temporal::datetime::Timestamp;
+use vortex_temporal::datetime::TimestampOptions;
 use vortex_zigzag::ZigZag;
 
+use crate::MAX_METADATA_SEGMENTS;
 use crate::MAX_POSTSCRIPT_SIZE;
 use crate::OpenOptionsSessionExt;
 use crate::V1_FOOTER_FBS_SIZE;
@@ -117,15 +155,31 @@ use crate::WriteOptionsSessionExt;
 use crate::flatbuffers::footer as fb;
 use crate::footer::SegmentSpec;
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    let session = array_session()
+    let session = VortexSession::empty()
         .with::<LayoutSession>()
         .with::<RuntimeSession>();
 
+    vortex_temporal::initialize(&session);
     crate::register_default_encodings(&session);
+    vortex_functions::initialize(&session);
     crate::enable_all_registered_array_encodings(&session);
 
     session
 });
+
+fn pruning_aggregate_fns() -> Vec<AggregateFnRef> {
+    [Stat::Min, Stat::Max, Stat::NullCount, Stat::NaNCount]
+        .into_iter()
+        .filter_map(vortex_aggregates::stat_aggregate_fn)
+        .collect()
+}
+
+/// The value the file statistics entry `aggregates` resolves for `stat`.
+fn stat_value(aggregates: &AggregateStats, stat: Stat) -> Precision<ScalarValue> {
+    let aggregate_fn = vortex_aggregates::stat_aggregate_fn(stat)
+        .vortex_expect("test only uses stats with an aggregate fn");
+    aggregates.get(&aggregate_fn).and_then(Scalar::into_value)
+}
 
 fn strict_sorted(indices: Buffer<u64>) -> StrictSortedBuffer<u64> {
     StrictSortedBuffer::try_new(indices).expect("test indices should be strictly increasing")
@@ -145,17 +199,18 @@ async fn test_eof_values() {
     assert_eq!(V1_FOOTER_FBS_SIZE, 32);
 }
 
-// Optional encodings affect both compression choices and the registry stored in the footer.
+// Optional encodings can change compression choices. The footer lists every permitted wire ID,
+// so adding one can increase the file size for the same input.
 #[rstest]
 #[case::default(
     BtrBlocksCompressorBuilder::from_session(&SESSION),
-    if cfg!(feature = "zstd") { 70_068 } else { 70_004 }
+    if cfg!(feature = "zstd") { 70_116 } else { 70_052 }
 )]
 #[cfg_attr(
     feature = "zstd",
     case::compact(
         BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact(),
-        55_152
+        55_212
     )
 )]
 #[tokio::test]
@@ -210,7 +265,7 @@ async fn test_read_simple() {
     let mut buf = ByteBufferMut::empty();
     SESSION
         .write_options()
-        .write(&mut buf, st.into_array().to_array_stream())
+        .write(&mut buf, st.clone().into_array().to_array_stream())
         .await
         .unwrap();
 
@@ -224,14 +279,212 @@ async fn test_read_simple() {
         .unwrap();
     pin_mut!(stream);
 
-    let mut row_count = 0;
+    let mut chunks = Vec::new();
 
     while let Some(array) = stream.next().await {
         let array = array.unwrap();
-        row_count += array.len();
+        chunks.push(array);
     }
 
-    assert_eq!(row_count, 8);
+    let result = ChunkedArray::try_new(chunks, st.dtype().clone()).unwrap();
+    assert_arrays_eq!(result, st, &mut SESSION.create_execution_ctx());
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_scan_row_range_past_the_end() -> VortexResult<()> {
+    // Several chunks, so that the file uses the chunked layout.
+    const CHUNK: u32 = 100_000;
+    let chunked = ChunkedArray::from_iter(
+        (0..3).map(|i| PrimitiveArray::from_iter(i * CHUNK..(i + 1) * CHUNK).into_array()),
+    )
+    .into_array();
+    let rows: u64 = (3 * CHUNK).into();
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, chunked.to_array_stream())
+        .await?;
+    let scan = SESSION.open_options().open_buffer(buf)?.scan()?.prepare()?;
+
+    for range in [rows - 5..rows + 100, rows + 5..rows + 9, 0..rows + 1] {
+        assert!(scan.execute_array_stream(Some(range)).is_err());
+    }
+
+    let tail = scan
+        .execute_array_stream(Some(rows - 5..rows))?
+        .read_all()
+        .await?;
+    assert_eq!(tail.len(), 5);
+    Ok(())
+}
+
+#[rstest]
+#[case::non_nullable(Validity::NonNullable)]
+#[case::partially_valid(Validity::from_iter([true, false, true, true, false]))]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_decimal_widen_default_writer_roundtrip(
+    #[case] validity: Validity,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let decimal_dtype = DecimalDType::new(18, 2);
+    let values = DecimalArray::new(
+        buffer![-125i16, 50, 0, 250, 900],
+        DecimalDType::new(4, 2),
+        validity.clone(),
+        &mut ctx,
+    );
+    let dtype = DType::Decimal(decimal_dtype, validity.nullability());
+    let widened = WidenArray::try_new(values.into_array(), dtype)?.into_array();
+    let array = StructArray::from_fields(&[("decimal", widened)])?.into_array();
+    let expected_values = DecimalArray::new(
+        buffer![-125i64, 50, 0, 250, 900],
+        decimal_dtype,
+        validity,
+        &mut ctx,
+    );
+    let expected = StructArray::from_fields(&[("decimal", expected_values.into_array())])?;
+
+    let actual = write_read_roundtrip(array).await?;
+
+    assert_arrays_eq!(actual, expected, &mut ctx);
+
+    Ok(())
+}
+
+#[rstest]
+#[case::constant(FixedSizeBinaryArray::from_iter([[1, 2, 3, 4]; 100], 4))]
+#[case::non_nullable(FixedSizeBinaryArray::from_iter(
+    (0u8..100).map(|i| [i, i.wrapping_mul(7), 3, 255 - i]),
+    4,
+))]
+#[case::nullable(FixedSizeBinaryArray::from_option_iter(
+    (0u8..100).map(|i| (i % 3 != 0).then_some([i; 5])),
+    5,
+))]
+#[case::zero_width(FixedSizeBinaryArray::from_option_iter(
+    (0..10).map(|i| (i % 2 == 0).then_some([0u8; 0])),
+    0,
+))]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_fixed_size_binary_file_round_trip(
+    #[case] values: FixedSizeBinaryArray,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let expected = StructArray::from_fields(&[("fsb", values.into_array())])?;
+
+    let actual = write_read_roundtrip(expected.clone().into_array()).await?;
+
+    assert_arrays_eq!(actual, expected, &mut ctx);
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_fixed_size_binary_filtered_file_round_trip() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let make_chunk = |rows: &[Option<[u8; 3]>]| -> VortexResult<ArrayRef> {
+        let bytes = FixedSizeBinaryArray::from_option_iter(rows.iter().copied(), 3).into_array();
+        let nested = StructArray::from_fields(&[("key", bytes)])?;
+        Ok(StructArray::from_fields(&[("nested", nested.into_array())])?.into_array())
+    };
+    let below_filter = [
+        None,                     // A leading null.
+        Some([0x7f, 0xff, 0xff]), // The greatest value with the first byte below 0x80.
+        None,                     // A null between valid values.
+        Some([0x7f, 0xff, 0xfe]), // An out-of-order value.
+    ];
+    let just_above_boundary = Some([0x80, 0x00, 0x01]);
+    let higher_first_byte = Some([0xff, 0x00, 0x00]);
+    let above_filter = [
+        just_above_boundary, // The last byte decides the comparison.
+        None,                // A null between matches.
+        higher_first_byte,   // The first byte decides the comparison.
+        None,                // A trailing null.
+    ];
+    let first_chunk = make_chunk(&below_filter)?;
+    let dtype = first_chunk.dtype().clone();
+    let table =
+        ChunkedArray::try_new([first_chunk, make_chunk(&above_filter)?], dtype)?.into_array();
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .include_nested_statistics()
+        .with_strategy(
+            // Keep each chunk in a separate block so the scan can prune the first one.
+            crate::WriteStrategyBuilder::from_session(&SESSION)
+                .with_row_block_size(below_filter.len())
+                .with_data_block_target_bytes(None)
+                .build(),
+        )
+        .write(&mut buf, table.clone().to_array_stream())
+        .await?;
+
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let full = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(full, table, &mut ctx);
+
+    let key = get_item("key", col("nested"));
+    let literal = |bytes: [u8; 3]| {
+        lit(Scalar::fixed_size_binary(
+            ByteBuffer::copy_from(bytes),
+            Nullability::NonNullable,
+        ))
+    };
+    let filter = gt(key.clone(), literal([0x80, 0, 0]));
+    assert!(!file.can_prune(&filter)?);
+    assert!(file.can_prune(&gt(key, literal([0xff, 0xff, 0xff])))?);
+
+    let selected = file
+        .scan()?
+        .with_filter(bind_scan_expr(&file, filter))
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    let expected = make_chunk(&[just_above_boundary, higher_first_byte])?;
+    assert_arrays_eq!(selected, expected, &mut ctx);
+
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_integer_widen_file_round_trip() -> VortexResult<()> {
+    let values = buffer![-7i8, 0, 42].into_array();
+    let array = WidenArray::try_new(values, DType::from(PType::I64))?.into_array();
+    let mut file_bytes = ByteBufferMut::empty();
+
+    // Bypass compression so the writer sees the Widen supplied by the caller.
+    SESSION
+        .write_options()
+        .with_strategy(Arc::new(FlatLayoutStrategy::default()))
+        .write(&mut file_bytes, array.to_array_stream())
+        .await?;
+
+    let actual = SESSION
+        .open_options()
+        .open_buffer(file_bytes)?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+
+    assert!(
+        actual
+            .depth_first_traversal()
+            .any(|array| array.is::<Widen>())
+    );
+    assert_arrays_eq!(
+        actual,
+        buffer![-7i64, 0, 42].into_array(),
+        &mut SESSION.create_execution_ctx()
+    );
+
+    Ok(())
 }
 
 /// Wide decimals split into multi-part arrays only when the writer allows the v2 format. The
@@ -248,7 +501,7 @@ async fn decimal_writer_uses_default_or_session_restrictions(
     #[case] custom_strategy: bool,
     #[case] explicit_compressor: bool,
 ) -> VortexResult<()> {
-    let session = array_session()
+    let session = VortexSession::empty()
         .with::<EditionSession>()
         .with::<LayoutSession>()
         .with::<RuntimeSession>();
@@ -265,6 +518,7 @@ async fn decimal_writer_uses_default_or_session_restrictions(
                 .collect::<Buffer<i256>>(),
             DecimalDType::new(76, 2),
             Validity::NonNullable,
+            &mut session.create_execution_ctx(),
         )
     } else {
         DecimalArray::new(
@@ -273,6 +527,7 @@ async fn decimal_writer_uses_default_or_session_restrictions(
                 .collect::<Buffer<i128>>(),
             DecimalDType::new(38, 2),
             Validity::NonNullable,
+            &mut session.create_execution_ctx(),
         )
     }
     .into_array();
@@ -318,9 +573,113 @@ async fn decimal_writer_uses_default_or_session_restrictions(
     Ok(())
 }
 
+/// Low-cardinality decimal columns of every values width are written as dict layouts and read back
+/// unchanged, including their nulls.
+#[rstest]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn low_cardinality_decimal_uses_dict_layout(
+    #[values(2, 4, 9, 18, 38, 76)] precision: u8,
+    #[values(false, true)] nullable: bool,
+) -> VortexResult<()> {
+    const LEN: usize = 16_384;
+    let decimal_dtype = DecimalDType::new(precision, 2);
+    let distinct = [12i64, -98, 42, 55];
+    let validity = if nullable {
+        Validity::from_iter((0..LEN).map(|i| i % 11 != 0))
+    } else {
+        Validity::NonNullable
+    };
+    let decimal = match_each_decimal_value_type!(decimal_dtype.canonical_values_type(), |T| {
+        let values = (0..LEN)
+            .map(|i| {
+                <T as BigCast>::from(distinct[(i * 7 + i / 3) % distinct.len()])
+                    .vortex_expect("value fits the precision")
+            })
+            .collect::<Buffer<T>>();
+        DecimalArray::new(
+            values,
+            decimal_dtype,
+            validity,
+            &mut SESSION.create_execution_ctx(),
+        )
+    });
+    let array = StructArray::from_fields(&[("decimal", decimal.into_array())])?.into_array();
+
+    let mut buffer = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .write(&mut buffer, array.clone().to_array_stream())
+        .await?;
+    assert!(layout_has_dict(summary.footer().layout().as_ref()));
+
+    let actual = SESSION
+        .open_options()
+        .open_buffer(buffer)?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_arrays_eq!(actual, array, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+/// A wide decimal with unique values is not dictionary encoded by the dict layout, but its byte
+/// parts are still compressed with every scheme. The low-cardinality most significant part is a
+/// [`Widen`] over narrow values, and those values can use an integer dictionary.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn rejected_decimal_keeps_nested_int_dict() -> VortexResult<()> {
+    let distinct = [3i128, -5, 7, 11];
+    let values = (0..16_384usize)
+        .map(|i| {
+            (distinct[(i * 7 + i / 3) % distinct.len()] << 64) + i128::try_from(i * 31).unwrap()
+        })
+        .collect::<Buffer<i128>>();
+    let decimal = DecimalArray::new(
+        values,
+        DecimalDType::new(38, 2),
+        Validity::NonNullable,
+        &mut SESSION.create_execution_ctx(),
+    );
+    let array = StructArray::from_fields(&[("decimal", decimal.into_array())])?.into_array();
+
+    let mut buffer = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .disable_editions()
+        .write(&mut buffer, array.clone().to_array_stream())
+        .await?;
+    assert!(!layout_has_dict(summary.footer().layout().as_ref()));
+
+    let actual = SESSION
+        .open_options()
+        .open_buffer(buffer)?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    let has_dict_msp = actual.depth_first_traversal().any(|array| {
+        array.as_opt::<DecimalByteParts>().is_some_and(|parts| {
+            parts
+                .msp()
+                .as_opt::<Widen>()
+                .is_some_and(|msp| msp.values().is::<Dict>())
+        })
+    });
+    assert!(
+        has_dict_msp,
+        "expected a Widen msp over dict-encoded values in {}",
+        actual.display_tree()
+    );
+    assert_arrays_eq!(actual, array, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
 async fn test_round_trip_many_types() {
+    let mut ctx = SESSION.create_execution_ctx();
     let strings = VarBinArray::from(vec!["ab", "foo", "bar"]).into_array();
 
     let numbers = buffer![1u32, 2, 3].into_array();
@@ -329,6 +688,7 @@ async fn test_round_trip_many_types() {
         buffer![100i8, 10i8, 2i8],
         DecimalDType::new(2, 1),
         Validity::from_iter([false, true, false]),
+        &mut ctx,
     )
     .into_array();
 
@@ -336,6 +696,7 @@ async fn test_round_trip_many_types() {
         buffer![100i16, 10i16, 2i16],
         DecimalDType::new(4, 2),
         Validity::from_iter([false, true, false]),
+        &mut ctx,
     )
     .into_array();
 
@@ -343,6 +704,7 @@ async fn test_round_trip_many_types() {
         buffer![100i32, 10i32, 2i32],
         DecimalDType::new(9, 2),
         Validity::from_iter([false, true, false]),
+        &mut ctx,
     )
     .into_array();
 
@@ -350,6 +712,7 @@ async fn test_round_trip_many_types() {
         buffer![100i64, 10i64, 20234i64],
         DecimalDType::new(17, 2),
         Validity::from_iter([false, true, false]),
+        &mut ctx,
     )
     .into_array();
 
@@ -357,6 +720,7 @@ async fn test_round_trip_many_types() {
         buffer![100i128, 139348340i128, 23943942i128],
         DecimalDType::new(35, 2),
         Validity::from_iter([true, false, false]),
+        &mut ctx,
     )
     .into_array();
 
@@ -375,7 +739,7 @@ async fn test_round_trip_many_types() {
 
     SESSION
         .write_options()
-        .write(&mut buf, st.into_array().to_array_stream())
+        .write(&mut buf, st.clone().into_array().to_array_stream())
         .await
         .unwrap();
 
@@ -393,12 +757,12 @@ async fn test_round_trip_many_types() {
 
     let read = ChunkedArray::try_new(chunks, dtype).unwrap();
 
-    assert_eq!(read.len(), 3);
+    assert_arrays_eq!(read, st, &mut ctx);
 }
 
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
-async fn test_read_simple_with_spawn() {
+async fn test_read_chunked_lists() {
     let strings = ChunkedArray::from_iter([
         VarBinArray::from(vec!["ab", "foo", "bar", "baz"]).into_array(),
         VarBinArray::from(vec!["ab", "foo", "bar", "baz"]).into_array(),
@@ -434,11 +798,22 @@ async fn test_read_simple_with_spawn() {
     let mut buf = ByteBufferMut::empty();
     SESSION
         .write_options()
-        .write(&mut buf, st.into_array().to_array_stream())
+        .write(&mut buf, st.clone().into_array().to_array_stream())
         .await
         .unwrap();
 
-    assert!(!buf.is_empty());
+    let result = SESSION
+        .open_options()
+        .open_buffer(buf)
+        .unwrap()
+        .scan()
+        .unwrap()
+        .into_array_stream()
+        .unwrap()
+        .read_all()
+        .await
+        .unwrap();
+    assert_arrays_eq!(result, st, &mut SESSION.create_execution_ctx());
 }
 
 #[tokio::test]
@@ -544,7 +919,7 @@ async fn unequal_batches() {
     let mut buf = ByteBufferMut::empty();
     SESSION
         .write_options()
-        .write(&mut buf, st.into_array().to_array_stream())
+        .write(&mut buf, st.clone().into_array().to_array_stream())
         .await
         .unwrap();
 
@@ -558,11 +933,11 @@ async fn unequal_batches() {
         .unwrap();
     pin_mut!(stream);
 
-    let mut item_count = 0;
+    let mut chunks = Vec::new();
 
     while let Some(array) = stream.next().await {
         let array = array.unwrap();
-        item_count += array.len();
+        chunks.push(array.clone());
 
         let numbers = array
             .execute::<StructArray>(&mut ctx)
@@ -574,7 +949,8 @@ async fn unequal_batches() {
             .unwrap();
         assert_eq!(numbers.ptype(), PType::U32);
     }
-    assert_eq!(item_count, 10);
+    let result = ChunkedArray::try_new(chunks, st.dtype().clone()).unwrap();
+    assert_arrays_eq!(result, st, &mut ctx);
 }
 
 #[tokio::test]
@@ -606,7 +982,7 @@ async fn write_chunked() {
     let mut buf = ByteBufferMut::empty();
     SESSION
         .write_options()
-        .write(&mut buf, chunked_st.into_array().to_array_stream())
+        .write(&mut buf, chunked_st.to_array_stream())
         .await
         .unwrap();
 
@@ -620,11 +996,12 @@ async fn write_chunked() {
         .unwrap();
     pin_mut!(stream);
 
-    let mut array_len: usize = 0;
+    let mut chunks = Vec::new();
     while let Some(array) = stream.next().await {
-        array_len += array.unwrap().len();
+        chunks.push(array.unwrap());
     }
-    assert_eq!(array_len, 48);
+    let result = ChunkedArray::try_new(chunks, chunked_st.dtype().clone()).unwrap();
+    assert_arrays_eq!(result, chunked_st, &mut SESSION.create_execution_ctx());
 }
 
 #[tokio::test]
@@ -951,11 +1328,7 @@ async fn test_with_indices_simple() {
         .unwrap()
         .execute::<StructArray>(&mut ctx)
         .unwrap();
-    let actual_kept_numbers_array = actual_kept_array
-        .unmasked_field(0)
-        .clone()
-        .execute::<PrimitiveArray>(&mut ctx)
-        .unwrap();
+    let actual_kept_numbers_array = actual_kept_array.unmasked_field(0);
 
     let expected_kept_numbers: Vec<i16> = kept_indices
         .iter()
@@ -1103,11 +1476,7 @@ async fn test_with_indices_and_with_row_filter_simple() {
         .execute::<StructArray>(&mut ctx)
         .unwrap();
 
-    let actual_kept_numbers_array = actual_kept_array
-        .unmasked_field(0)
-        .clone()
-        .execute::<PrimitiveArray>(&mut ctx)
-        .unwrap();
+    let actual_kept_numbers_array = actual_kept_array.unmasked_field(0);
 
     let expected_kept_numbers: Buffer<i16> = kept_indices
         .iter()
@@ -1365,8 +1734,6 @@ async fn test_repeated_projection() {
         .unwrap()
         .read_all()
         .await
-        .unwrap()
-        .execute::<StructArray>(&mut ctx)
         .unwrap();
 
     assert_arrays_eq!(actual, expected, &mut ctx);
@@ -1433,6 +1800,49 @@ async fn file_excluding_dtype() -> VortexResult<()> {
 }
 
 #[tokio::test]
+async fn open_with_unknown_field_dtype_tag_fails() -> VortexResult<()> {
+    use vortex_array::dtype::flatbuffers as dtype_fb;
+
+    let array = StructArray::try_new(
+        [""].into(),
+        vec![BoolArray::from_iter(Vec::<bool>::new()).into_array()],
+        0,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let mut writer = vec![];
+    SESSION
+        .write_options()
+        .write(&mut writer, array.to_array_stream())
+        .await?;
+
+    let dtype_bytes = array.dtype().write_flatbuffer_bytes()?;
+    let dtype_bytes: &[u8] = dtype_bytes.as_ref();
+    let segment = writer
+        .windows(dtype_bytes.len())
+        .position(|window| window == dtype_bytes)
+        .expect("the dtype segment is written verbatim");
+    let field = flatbuffers::root::<dtype_fb::DType>(dtype_bytes)?
+        .type__as_struct_()
+        .and_then(|struct_| struct_.dtypes())
+        .expect("a struct dtype")
+        .get(0);
+    let tag =
+        field._tab.loc() + usize::from(field._tab.vtable().get(dtype_fb::DType::VT_TYPE_TYPE));
+    assert_eq!(dtype_bytes[tag], dtype_fb::Type::Bool.0);
+
+    writer[segment + tag] = 200;
+    let err = SESSION
+        .open_options()
+        .open_buffer(Bytes::from(writer))
+        .err()
+        .expect("a corrupt field dtype must fail to open, not panic on scan");
+    assert!(err.to_string().contains("Unknown DType variant"), "{err}");
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn file_take() -> VortexResult<()> {
     let vxf = chunked_file().await?;
     let result = vxf
@@ -1448,28 +1858,288 @@ async fn file_take() -> VortexResult<()> {
     Ok(())
 }
 
+/// A filtered scan over a field of a nullable struct returns the rows of the logical column. The
+/// field stores values under the struct's null rows that would match each predicate, and its zone
+/// maps leave them out, so no zone is kept or pruned because of a hidden value.
 #[tokio::test]
-#[should_panic(
-    expected = "FileStatsAccumulator temporarily does not support nullable top-level structs"
-)]
-async fn write_nullable_top_level_struct() {
-    let ages = PrimitiveArray::from_option_iter([Some(25), Some(31), None, Some(57), None]);
+#[cfg_attr(miri, ignore)]
+async fn scan_filters_nullable_struct_field_by_logical_values() -> VortexResult<()> {
+    const ROWS: i32 = 20_000;
+    // `s` is null in the last 5,000 rows except the very last, so `s.a > 15_000` matches one row
+    // and `is_null(s.a)` matches 4,999.
+    let values = PrimitiveArray::from_iter(0..ROWS).into_array();
+    let s_validity = Validity::from_iter((0..ROWS).map(|i| i < 15_000 || i == ROWS - 1));
+    let s = StructArray::try_new(["a"].into(), vec![values], ROWS as usize, s_validity)?;
+    let array = StructArray::from_fields(&[("s", s.into_array())])?.into_array();
+
+    let s_a = get_item("a", get_item("s", root()));
+    let count = |filter: Expression| {
+        let array = array.clone();
+        async move {
+            let result = round_trip(&array, |scan| {
+                Ok(scan.with_filter(filter.bind(array.dtype())?.optimize_recursive()?))
+            })
+            .await?;
+            VortexResult::Ok(result.len())
+        }
+    };
+    assert_eq!(count(gt(s_a.clone(), lit(15_000i32))).await?, 1);
+    assert_eq!(count(is_null(s_a)).await?, 4_999);
+    Ok(())
+}
+
+/// The fields of a nullable top-level struct are null wherever the struct is null, so `age`'s 99
+/// under the struct's last null row is left out of its statistics and counted as null.
+#[tokio::test]
+async fn write_nullable_top_level_struct() -> VortexResult<()> {
+    let ages = PrimitiveArray::from_option_iter([Some(25), Some(31), None, Some(57), Some(99)]);
+    let row_validity = BoolArray::from_iter([true, true, false, true, false]).into_array();
 
     let array = StructArray::try_new(
         ["age"].into(),
         vec![ages.into_array()],
         5,
-        Validity::AllValid,
-    )
-    .unwrap()
+        Validity::Array(row_validity),
+    )?
     .into_array();
 
-    let mut writer = vec![];
+    let mut buf = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .include_nested_statistics()
+        .with_file_statistics(pruning_aggregate_fns())
+        .write(&mut buf, array.to_array_stream())
+        .await?;
+
+    let stats = summary
+        .footer()
+        .statistics()
+        .expect("file statistics should be present");
+    let (root_stats, _) = stats
+        .get_by_path(&FieldPath::root())
+        .expect("root struct should have its own null-count stats entry");
+    assert_eq!(
+        stat_value(root_stats, Stat::NullCount),
+        Precision::exact(ScalarValue::from(2u64))
+    );
+    let (age, _) = stats.get_by_path(&field_path!(age)).expect("age entry");
+    assert_logical_age_stats(age);
+
+    let file = SESSION.open_options().open_buffer(ByteBuffer::from(buf))?;
+    let stats = file
+        .file_stats()
+        .expect("file statistics should be present");
+    let (age, _) = stats.get_by_path(&field_path!(age)).expect("age entry");
+    assert_logical_age_stats(age);
+
+    Ok(())
+}
+
+/// `age` is `[25, 31, null, 57, null]` once the struct's null rows are null.
+fn assert_logical_age_stats(age: &AggregateStats) {
+    assert_eq!(
+        stat_value(age, Stat::NullCount),
+        Precision::exact(ScalarValue::from(2u64))
+    );
+    assert_eq!(
+        stat_value(age, Stat::Min),
+        Precision::exact(ScalarValue::from(25i32))
+    );
+    assert_eq!(
+        stat_value(age, Stat::Max),
+        Precision::exact(ScalarValue::from(57i32))
+    );
+}
+
+#[tokio::test]
+async fn exclude_legacy_statistics_empties_legacy_but_keeps_nested() -> VortexResult<()> {
+    let inner = StructArray::try_new(
+        ["b"].into(),
+        vec![PrimitiveArray::from_option_iter([Some(1i32), None, Some(3)]).into_array()],
+        3,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let c = PrimitiveArray::from_iter([4i32, 5, 6]).into_array();
+    let array = StructArray::try_new(["a", "c"].into(), vec![inner, c], 3, Validity::NonNullable)?
+        .into_array();
+
+    let mut buf_with_legacy = ByteBufferMut::empty();
     SESSION
         .write_options()
-        .write(&mut writer, array.to_array_stream())
-        .await
-        .unwrap();
+        .include_nested_statistics()
+        .with_file_statistics(pruning_aggregate_fns())
+        .write(&mut buf_with_legacy, array.to_array_stream())
+        .await?;
+
+    let mut buf_without_legacy = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .include_nested_statistics()
+        .with_file_statistics(pruning_aggregate_fns())
+        .exclude_legacy_statistics()
+        .write(&mut buf_without_legacy, array.to_array_stream())
+        .await?;
+
+    assert!(
+        buf_without_legacy.len() < buf_with_legacy.len(),
+        "excluding legacy statistics should shrink the footer"
+    );
+
+    // Nested stats should still be fully populated and resolvable by path.
+    let stats = summary
+        .footer()
+        .statistics()
+        .expect("file statistics should be present");
+    let (b_stats, _) = stats
+        .get_by_path(&field_path!(a.b))
+        .expect("nested field stats should still resolve by path");
+    assert_eq!(
+        stat_value(b_stats, Stat::NullCount),
+        Precision::exact(ScalarValue::from(1u64))
+    );
+
+    // Readers that predate nested stats reject a file whose `field_stats` doesn't have one entry
+    // per top-level field, so the excluded legacy stats are still written, empty.
+    let bytes = stats.write_flatbuffer_bytes()?;
+    let fb =
+        flatbuffers::root::<fb::FileStatistics>(bytes.as_ref()).vortex_expect("valid flatbuffer");
+    let field_stats = fb.field_stats().vortex_expect("field_stats is written");
+    assert_eq!(field_stats.len(), 2);
+    assert!(
+        field_stats
+            .iter()
+            .all(|stats| stats.min().is_none() && stats.null_count().is_none())
+    );
+
+    Ok(())
+}
+
+/// Both the nested and the legacy file statistics record the uncompressed size only when the
+/// enabled editions include it, or when editions are disabled.
+#[rstest]
+#[case::core(false, false, false)]
+#[case::preview(true, false, true)]
+#[case::editions_disabled(false, true, true)]
+#[tokio::test]
+async fn uncompressed_size_follows_editions(
+    #[case] preview: bool,
+    #[case] disable_editions: bool,
+    #[case] recorded: bool,
+) -> VortexResult<()> {
+    let session = VortexSession::empty()
+        .with::<EditionSession>()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>();
+    crate::register_default_encodings(&session);
+    for declaration in EDITION_DECLARATIONS {
+        session.register_edition(declaration)?;
+    }
+    session.enable_edition(CORE_2026_08_3)?;
+    if preview {
+        session.enable_edition(PREVIEW_2026_08_0)?;
+    }
+
+    let c = PrimitiveArray::from_iter([4i32, 5, 6]).into_array();
+    let array = StructArray::try_new(["c"].into(), vec![c], 3, Validity::NonNullable)?.into_array();
+    let options = session.write_options().include_nested_statistics();
+    let options = if disable_editions {
+        options.disable_editions()
+    } else {
+        options
+    };
+    let mut buf = ByteBufferMut::empty();
+    let summary = options.write(&mut buf, array.to_array_stream()).await?;
+
+    let three_i32 = recorded.then_some(12u64);
+    let stats = summary
+        .footer()
+        .statistics()
+        .expect("file statistics should be present");
+    let (c_stats, _) = stats.get_by_path(&field_path!(c)).expect("c entry");
+    assert_eq!(
+        stat_value(c_stats, Stat::UncompressedSizeInBytes),
+        three_i32.map_or(Precision::Absent, |size| Precision::exact(
+            ScalarValue::from(size)
+        ))
+    );
+
+    let bytes = stats.write_flatbuffer_bytes()?;
+    let fb =
+        flatbuffers::root::<fb::FileStatistics>(bytes.as_ref()).vortex_expect("valid flatbuffer");
+    let field_stats = fb.field_stats().vortex_expect("field_stats is written");
+    assert_eq!(field_stats.get(0).uncompressed_size_in_bytes(), three_i32);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_statistics_are_excluded_by_default() -> VortexResult<()> {
+    let inner = StructArray::try_new(
+        ["b"].into(),
+        vec![PrimitiveArray::from_option_iter([Some(1i32), None, Some(3)]).into_array()],
+        3,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let c = PrimitiveArray::from_iter([4i32, 5, 6]).into_array();
+    let array = StructArray::try_new(["a", "c"].into(), vec![inner, c], 3, Validity::NonNullable)?
+        .into_array();
+
+    let mut buf = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .with_file_statistics(pruning_aggregate_fns())
+        .write(&mut buf, array.to_array_stream())
+        .await?;
+
+    let stats = summary
+        .footer()
+        .statistics()
+        .expect("file statistics should be present");
+    let bytes = stats.write_flatbuffer_bytes()?;
+    let fb =
+        flatbuffers::root::<fb::FileStatistics>(bytes.as_ref()).vortex_expect("valid flatbuffer");
+    assert!(fb.entry_sets().is_none());
+    assert!(fb.partials().is_none());
+    assert_eq!(
+        fb.field_stats()
+            .vortex_expect("field_stats is written")
+            .len(),
+        2
+    );
+
+    // Readers fall back to the legacy layout: top-level fields only.
+    let file = SESSION.open_options().open_buffer(ByteBuffer::from(buf))?;
+    let stats = file
+        .file_stats()
+        .expect("file statistics should be present");
+    assert!(stats.get_by_path(&field_path!(a.b)).is_none());
+    let (a_stats, _) = stats.get_by_path(&field_path!(a)).expect("a entry");
+    assert_eq!(
+        stat_value(a_stats, Stat::NullCount),
+        Precision::exact(ScalarValue::from(0u64))
+    );
+    let (c_stats, _) = stats.get_by_path(&field_path!(c)).expect("c entry");
+    assert_eq!(
+        stat_value(c_stats, Stat::Min),
+        Precision::exact(ScalarValue::from(4i32))
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn exclude_legacy_statistics_without_nested_omits_statistics() -> VortexResult<()> {
+    let array = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
+    let mut buf = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .exclude_legacy_statistics()
+        .write(&mut buf, array.to_array_stream())
+        .await?;
+    assert!(summary.footer().statistics().is_none());
+    Ok(())
 }
 
 async fn round_trip(
@@ -1553,7 +2223,9 @@ async fn scan_empty_fields() -> VortexResult<()> {
     })
     .await?;
 
-    assert_eq!(result.len(), array.len());
+    let expected =
+        StructArray::try_new(Default::default(), vec![], array.len(), Validity::AllValid)?;
+    assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
 
     Ok(())
 }
@@ -1576,14 +2248,14 @@ async fn test_into_tokio_array_stream() -> VortexResult<()> {
     let mut buf = ByteBufferMut::empty();
     SESSION
         .write_options()
-        .write(&mut buf, st.into_array().to_array_stream())
+        .write(&mut buf, st.clone().into_array().to_array_stream())
         .await?;
 
     let file = SESSION.open_options().open_buffer(buf)?;
     let stream = file.scan().unwrap().into_array_stream()?;
     let array = stream.read_all().await?;
 
-    assert_eq!(array.len(), 8);
+    assert_arrays_eq!(array, st, &mut SESSION.create_execution_ctx());
 
     Ok(())
 }
@@ -1591,12 +2263,11 @@ async fn test_into_tokio_array_stream() -> VortexResult<()> {
 #[tokio::test]
 async fn test_array_stream_no_double_dict_encode() -> VortexResult<()> {
     let num_vals = 2048;
-    let mut values = Vec::<i64>::with_capacity(num_vals);
-    // Far apart, so per-block bit widths can't pack them tighter than a dictionary.
-    values.extend(iter::repeat_n(1_000_000_000, num_vals / 2));
-    values.extend(iter::repeat_n(2_000_000_000, num_vals / 2));
-
-    let array = PrimitiveArray::from_iter(values).into_array();
+    // Alternating and far apart, so neither runs nor bit widths pack them tighter than a
+    // dictionary.
+    let array =
+        PrimitiveArray::from_iter((0..num_vals).map(|i| [1_000_000_000i64, 2_000_000_000][i % 2]))
+            .into_array();
     let mut buf = Vec::new();
     SESSION
         .write_options()
@@ -1633,8 +2304,7 @@ async fn test_writer_basic_push() -> VortexResult<()> {
     let file = SESSION.open_options().open_buffer(buf)?;
     let result = file.scan()?.into_array_stream()?.read_all().await?;
 
-    assert_eq!(result.len(), 4);
-    assert_eq!(result.dtype(), &dtype);
+    assert_arrays_eq!(result, st, &mut SESSION.create_execution_ctx());
 
     Ok(())
 }
@@ -1710,131 +2380,122 @@ async fn test_writer_push_stream() -> VortexResult<()> {
     Ok(())
 }
 
+/// Publishes how many bytes it has received.
+struct WatchedWrite(watch::Sender<u64>);
+
+impl VortexWrite for WatchedWrite {
+    async fn write_all<B: IoBuf>(&mut self, buffer: B) -> io::Result<B> {
+        let len = buffer.as_slice().len() as u64;
+        self.0.send_modify(|bytes| *bytes += len);
+        Ok(buffer)
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[tokio::test]
-async fn test_writer_bytes_written() -> VortexResult<()> {
-    let array = StructArray::from_fields(&[("numbers", buffer![1u32, 2, 3, 4, 5].into_array())])?
-        .into_array();
-    let dtype = array.dtype().clone();
+async fn test_spawn_writer_writes_between_pushes() -> VortexResult<()> {
+    let chunks: Vec<ArrayRef> = (0..8u32)
+        .map(|chunk| PrimitiveArray::from_iter(chunk * 1024..(chunk + 1) * 1024).into_array())
+        .collect();
+    let dtype = chunks[0].dtype().clone();
+    // Writes each chunk as one segment as soon as the chunk arrives.
+    let strategy: Arc<dyn LayoutStrategy> =
+        Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
 
-    let mut buf = ByteBufferMut::empty();
-    let mut writer = SESSION.write_options().writer(&mut buf, dtype);
+    let mut expected = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .with_strategy(Arc::clone(&strategy))
+        .write(
+            &mut expected,
+            ChunkedArray::from_iter(chunks.clone())
+                .into_array()
+                .to_array_stream(),
+        )
+        .await?;
+    let segments_end = summary
+        .footer()
+        .segments_end()
+        .vortex_expect("segment ends fit in u64");
 
-    assert_eq!(writer.bytes_written(), 0);
+    let (bytes_send, mut bytes_received) = watch::channel(0);
+    let mut writer = SESSION
+        .write_options()
+        .with_strategy(strategy)
+        .spawn_writer(WatchedWrite(bytes_send), dtype);
+    for chunk in chunks {
+        writer.push(chunk).await?;
+    }
 
-    writer.push(array.clone()).await?;
-    writer.push(array).await?;
-
-    let bytes_after_push = writer.bytes_written();
-    assert!(
-        bytes_after_push > 0,
-        "Bytes should have been written after pushing twice"
-    );
+    bytes_received
+        .wait_for(|bytes| *bytes >= segments_end)
+        .await
+        .map_err(|_| vortex_err!("The write dropped its sink"))?;
 
     let summary = writer.finish().await?;
-    assert_eq!(summary.row_count(), 10);
-
-    assert!(!buf.is_empty(), "Buffer should contain data");
-
+    assert_eq!(summary.size(), expected.len() as u64);
     Ok(())
 }
 
 #[rstest]
-#[case::table_one_leaf(true, 1, false, 32)]
-#[case::table_two_shared_leaves(true, 2, false, 64)]
-#[case::table_field_override(true, 2, true, 64)]
-#[case::struct_default(false, 1, false, 32)]
+#[case::default_buffer(None, false)]
+#[case::small_buffer(Some(16 << 10), true)]
+#[case::no_buffer(Some(0), true)]
 #[tokio::test]
-async fn test_writer_buffered_bytes(
-    #[case] use_table_strategy: bool,
-    #[case] leaf_count: usize,
-    #[case] field_override: bool,
-    #[case] expected_buffered_bytes: u64,
+#[cfg_attr(miri, ignore)]
+async fn test_column_buffer_bytes_writes_chunks_while_open(
+    #[case] column_buffer_bytes: Option<u64>,
+    #[case] expect_written_while_open: bool,
 ) -> VortexResult<()> {
-    const BUFFER_SIZE: u64 = 16;
+    const CHUNK_ROWS: u64 = 1024;
 
-    let fields = [
-        ("a", buffer![1u32, 2, 3, 4].into_array()),
-        ("b", buffer![5u32, 6, 7, 8].into_array()),
-    ];
-    let array = StructArray::from_fields(&fields[..leaf_count])?.into_array();
+    fn keep_uncompressed(chunk: &ArrayRef, _ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        Ok(chunk.clone())
+    }
 
-    let new_leaf = || -> Arc<dyn LayoutStrategy> {
-        Arc::new(BufferedStrategy::new(
-            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
-            BUFFER_SIZE,
-        ))
-    };
-    let validity: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
-    let strategy: Arc<dyn LayoutStrategy> = if use_table_strategy {
-        let mut table = TableStrategy::new(validity, new_leaf());
-        if field_override {
-            table = table.with_field_writer(field_path!(b), new_leaf());
-        }
-        Arc::new(table)
-    } else {
-        Arc::new(StructStrategy::new(validity, new_leaf()))
-    };
+    // A single column of 64 chunks of 8 KiB, 512 KiB in all: less than twice the default buffer,
+    // which therefore holds every chunk until the write finishes.
+    let chunks: Vec<ArrayRef> = (0..64)
+        .map(|i| PrimitiveArray::from_iter(i * CHUNK_ROWS..(i + 1) * CHUNK_ROWS).into_array())
+        .collect();
+    let dtype = chunks[0].dtype().clone();
+
+    let mut builder = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+        .with_compressor(keep_uncompressed)
+        .with_row_block_size(CHUNK_ROWS as usize)
+        .with_data_block_target_bytes(None);
+    if let Some(bytes) = column_buffer_bytes {
+        builder = builder.with_column_buffer_bytes(bytes);
+    }
 
     let mut buf = ByteBufferMut::empty();
-    let options = SESSION.write_options().with_strategy(Arc::clone(&strategy));
-    let buffered_bytes = options.buffered_bytes_tracker();
-    let mut writer = options.writer(&mut buf, array.dtype().clone());
-
-    assert_eq!(writer.buffered_bytes(), 0);
-
-    // The third push forces two chunks through the capacity-one input channel while keeping the
-    // writer open. Each physical leaf retains two BUFFER_SIZE chunks while peeking for more input.
-    writer.push(array.clone()).await?;
-    writer.push(array.clone()).await?;
-    writer.push(array).await?;
-
-    assert_eq!(writer.buffered_bytes(), expected_buffered_bytes);
-
-    let summary = writer.finish().await?;
-    assert_eq!(summary.row_count(), 12);
-    assert_eq!(buffered_bytes.buffered_bytes(), 0);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_buffered_bytes_are_writer_scoped() -> VortexResult<()> {
-    const BUFFER_SIZE: u64 = 16;
-
-    let array =
-        StructArray::from_fields(&[("a", buffer![1u32, 2, 3, 4].into_array())])?.into_array();
-    let leaf = Arc::new(BufferedStrategy::new(
-        ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
-        BUFFER_SIZE,
-    ));
-    let strategy: Arc<dyn LayoutStrategy> = Arc::new(TableStrategy::new(
-        Arc::new(FlatLayoutStrategy::default()),
-        leaf,
-    ));
-
-    let mut first_buf = ByteBufferMut::empty();
-    let mut first = SESSION
+    let mut writer = SESSION
         .write_options()
-        .with_strategy(Arc::clone(&strategy))
-        .writer(&mut first_buf, array.dtype().clone());
-    let mut second_buf = ByteBufferMut::empty();
-    let mut second = SESSION
-        .write_options()
-        .with_strategy(strategy)
-        .writer(&mut second_buf, array.dtype().clone());
+        .with_strategy(builder.build())
+        .writer(&mut buf, dtype.clone());
+    for chunk in &chunks {
+        writer.push(chunk.clone()).await?;
+    }
+    let written_while_open = writer.bytes_written() > crate::MAGIC_BYTES.len() as u64;
+    writer.finish().await?;
+    assert_eq!(written_while_open, expect_written_while_open);
 
-    first.push(array.clone()).await?;
-    first.push(array.clone()).await?;
-    first.push(array.clone()).await?;
-    second.push(array.clone()).await?;
-    second.push(array.clone()).await?;
-    second.push(array).await?;
-
-    assert_eq!(first.buffered_bytes(), 2 * BUFFER_SIZE);
-    assert_eq!(second.buffered_bytes(), 2 * BUFFER_SIZE);
-
-    first.finish().await?;
-    second.finish().await?;
+    let actual = SESSION
+        .open_options()
+        .open_buffer(buf)?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    let expected = ChunkedArray::try_new(chunks, dtype)?;
+    assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
 
     Ok(())
 }
@@ -1842,7 +2503,7 @@ async fn test_buffered_bytes_are_writer_scoped() -> VortexResult<()> {
 #[tokio::test]
 async fn test_encoding_registered_after_write_options() -> VortexResult<()> {
     // A session that does not know about ZigZag yet.
-    let session = array_session()
+    let session = VortexSession::empty()
         .with::<EditionSession>()
         .with::<LayoutSession>()
         .with::<RuntimeSession>();
@@ -1973,7 +2634,7 @@ async fn test_writer_with_complex_types() -> VortexResult<()> {
     let mut buf = ByteBufferMut::empty();
     let mut writer = SESSION.write_options().writer(&mut buf, dtype.clone());
 
-    writer.push(chunk).await?;
+    writer.push(chunk.clone()).await?;
     let footer = writer.finish().await?;
 
     assert_eq!(footer.row_count(), 3);
@@ -1981,61 +2642,19 @@ async fn test_writer_with_complex_types() -> VortexResult<()> {
     let file = SESSION.open_options().open_buffer(buf)?;
     let result = file.scan()?.into_array_stream()?.read_all().await?;
 
-    assert_eq!(result.len(), 3);
-    assert_eq!(result.dtype(), &dtype);
-
-    let strings_field = result
-        .execute::<StructArray>(&mut ctx)?
-        .unmasked_field_by_name("strings")
-        .cloned()?;
-    let strings_view = strings_field.execute::<VarBinViewArray>(&mut ctx)?;
-    let mask = strings_view
-        .validity()?
-        .execute_mask(strings_view.len(), &mut ctx)?;
-    let strings = (0..strings_view.len())
-        .map(|i| {
-            mask.value(i)
-                .then(|| unsafe { String::from_utf8_unchecked(strings_view.bytes_at(i).to_vec()) })
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        strings,
-        vec![
-            Some("hello".to_string()),
-            Some("world".to_string()),
-            Some("test".to_string())
-        ]
-    );
+    assert_arrays_eq!(result, chunk, &mut ctx);
 
     Ok(())
 }
 
-/// Write `array` with list decomposition forced on (through the full compress/zone pipeline) and
-/// read the whole thing back.
+/// Write `array` through the full compress/zone pipeline and read the whole thing back. `SESSION`
+/// enables the `vortex.list` layout, so lists are decomposed.
 async fn write_read_roundtrip(array: ArrayRef) -> VortexResult<ArrayRef> {
-    write_read_roundtrip_with_layout(array, true).await
-}
-
-async fn write_read_roundtrip_with_layout(
-    array: ArrayRef,
-    use_list_layout: bool,
-) -> VortexResult<ArrayRef> {
-    let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
-        .with_list_layout()
-        .build();
     let mut buf = ByteBufferMut::empty();
-    if use_list_layout {
-        SESSION
-            .write_options()
-            .with_strategy(strategy)
-            .write(&mut buf, array.to_array_stream())
-            .await?;
-    } else {
-        SESSION
-            .write_options()
-            .write(&mut buf, array.to_array_stream())
-            .await?;
-    }
+    SESSION
+        .write_options()
+        .write(&mut buf, array.to_array_stream())
+        .await?;
     SESSION
         .open_options()
         .open_buffer(buf)?
@@ -2050,22 +2669,93 @@ async fn write_read_roundtrip_with_layout(
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
 async fn nested_list_of_list_roundtrip() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     let inner = ListArray::try_new(
         buffer![1i32, 2, 3, 4, 5, 6].into_array(),
         buffer![0u32, 2, 5, 5, 6].into_array(),
         Validity::NonNullable,
+        &mut ctx,
     )?
     .into_array();
     let outer = ListArray::try_new(
         inner,
         buffer![0u32, 2, 4].into_array(),
         Validity::NonNullable,
+        &mut ctx,
     )?
     .into_array();
     let st = StructArray::from_fields(&[("nested", outer)])?.into_array();
 
     let result = write_read_roundtrip(st.clone()).await?;
     assert_arrays_eq!(result, st, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+#[rstest]
+#[case::empty_lists(Validity::NonNullable)]
+#[case::nullable_empty_lists(Validity::AllValid)]
+#[case::null_lists(Validity::AllInvalid)]
+#[case::mixed_empty_and_null(
+    Validity::Array(BoolArray::from_iter([true, false]).into_array())
+)]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn nested_empty_list_roundtrip(#[case] validity: Validity) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let inner = ListArray::try_new(
+        PrimitiveArray::new::<i32>(buffer![], Validity::NonNullable).into_array(),
+        buffer![0u32].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+    let outer = ListArray::try_new(inner, buffer![0u32, 0, 0].into_array(), validity, &mut ctx)?
+        .into_array();
+    let array = StructArray::from_fields(&[("nested", outer)])?.into_array();
+
+    let result = write_read_roundtrip(array.clone()).await?;
+    assert_arrays_eq!(result, array, &mut ctx);
+    Ok(())
+}
+
+/// The list writer drops the elements of null lists, of lists under null struct rows, and
+/// elements no list references, and writes those lists as empty. The column reads back
+/// unchanged.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn lists_with_absent_elements_roundtrip() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // Lists [1, 2], [null, 3] (null), [4], [5, 6] over elements that start and end with an
+    // unreferenced element.
+    let elements = PrimitiveArray::from_option_iter([
+        Some(0i32),
+        Some(1),
+        Some(2),
+        None,
+        Some(3),
+        Some(4),
+        Some(5),
+        Some(6),
+        Some(7),
+    ])
+    .into_array();
+    let lists = ListArray::try_new(
+        elements,
+        buffer![1u32, 3, 5, 6, 8].into_array(),
+        Validity::from_iter([true, false, true, true]),
+        &mut ctx,
+    )?
+    .into_array();
+    let array = StructArray::try_new(
+        ["lists"].into(),
+        vec![lists],
+        4,
+        Validity::from_iter([true, true, false, true]),
+    )?
+    .into_array();
+
+    let result = write_read_roundtrip(array.clone()).await?;
+    assert_arrays_eq!(result, array, &mut SESSION.create_execution_ctx());
     Ok(())
 }
 
@@ -2110,30 +2800,28 @@ fn map_array_from_rows(rows: &[MapRowFixture<'_>], keys_sorted: bool) -> VortexR
     Ok(builder.finish_into_map().into_array())
 }
 
-/// A struct containing a Map column crosses both the default flat writer and the list layout
-/// strategy without changing map nullability, empty rows, duplicate keys, or scalar values.
+/// A struct containing a Map column crosses the list layout strategy without changing map
+/// nullability, empty rows, duplicate keys, or scalar values.
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
 async fn struct_with_map_column_roundtrip() -> VortexResult<()> {
-    for use_list_layout in [false, true] {
-        let maps = map_array_from_rows(
-            &[
-                Some(vec![(1, Some("one")), (2, None)]),
-                None,
-                Some(vec![]),
-                Some(vec![(1, Some("dup-old")), (1, Some("dup-new"))]),
-            ],
-            false,
-        )?;
-        let st = StructArray::from_fields(&[
-            ("id", buffer![10i32, 20, 30, 40].into_array()),
-            ("attrs", maps),
-        ])?
-        .into_array();
+    let maps = map_array_from_rows(
+        &[
+            Some(vec![(1, Some("one")), (2, None)]),
+            None,
+            Some(vec![]),
+            Some(vec![(1, Some("dup-old")), (1, Some("dup-new"))]),
+        ],
+        false,
+    )?;
+    let st = StructArray::from_fields(&[
+        ("id", buffer![10i32, 20, 30, 40].into_array()),
+        ("attrs", maps),
+    ])?
+    .into_array();
 
-        let result = write_read_roundtrip_with_layout(st.clone(), use_list_layout).await?;
-        assert_arrays_eq!(result, st, &mut SESSION.create_execution_ctx());
-    }
+    let result = write_read_roundtrip(st.clone()).await?;
+    assert_arrays_eq!(result, st, &mut SESSION.create_execution_ctx());
 
     Ok(())
 }
@@ -2144,6 +2832,7 @@ async fn struct_with_map_column_roundtrip() -> VortexResult<()> {
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
 async fn nested_struct_list_struct_roundtrip() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
     let inner_struct = StructArray::from_fields(&[
         ("a", buffer![1i32, 2, 3, 4, 5].into_array()),
         ("b", buffer![10i32, 20, 30, 40, 50].into_array()),
@@ -2153,12 +2842,71 @@ async fn nested_struct_list_struct_roundtrip() -> VortexResult<()> {
         inner_struct,
         buffer![0u32, 2, 5, 5].into_array(),
         Validity::Array(BoolArray::from_iter([true, false, true]).into_array()),
+        &mut ctx,
     )?
     .into_array();
     let st = StructArray::from_fields(&[("items", items)])?.into_array();
 
     let result = write_read_roundtrip(st.clone()).await?;
     assert_arrays_eq!(result, st, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreadable_file_statistics_do_not_fail_the_open() -> VortexResult<()> {
+    let array =
+        StructArray::from_fields(&[("numbers", buffer![1u32, 2, 3].into_array())])?.into_array();
+    let mut buf = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .write(&mut buf, array.to_array_stream())
+        .await?;
+
+    // Overwrite the statistics segment so it no longer parses.
+    let stats = summary
+        .footer()
+        .statistics()
+        .vortex_expect("file statistics were written")
+        .write_flatbuffer_bytes()?;
+    let start = buf
+        .windows(stats.len())
+        .position(|window| window == stats.as_slice())
+        .vortex_expect("statistics segment is in the file");
+    buf[start..start + stats.len()].fill(0xff);
+
+    let file = SESSION.open_options().open_buffer(buf)?;
+    assert!(file.file_stats().is_none());
+    let actual = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(actual, array, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_data_source_returns_mergeable_partials() -> VortexResult<()> {
+    let sum = SumV2.bind(NumericalAggregateOpts::default());
+    let array =
+        StructArray::from_fields(&[("numbers", buffer![1_i32, 2, 3].into_array())])?.into_array();
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .include_nested_statistics()
+        .disable_editions()
+        .with_file_statistics(vec![sum.clone()])
+        .write(&mut buf, array.to_array_stream())
+        .await?;
+    let source = SESSION.open_options().open_buffer(buf)?.data_source()?;
+    let partial = source
+        .field_statistic(&field_path!(numbers), &sum)
+        .await?
+        .as_exact()
+        .expect("stored partial");
+    let mut accumulator = sum.accumulator(&I32.into())?;
+    accumulator.combine_partials(&partial)?;
+    accumulator.combine_partials(&partial)?;
+    assert_eq!(
+        accumulator.final_scalar()?,
+        Scalar::primitive(12_i64, Nullability::Nullable)
+    );
     Ok(())
 }
 
@@ -2170,14 +2918,210 @@ async fn test_writer_with_statistics() -> VortexResult<()> {
     let mut buf = ByteBufferMut::empty();
     let mut writer = SESSION
         .write_options()
-        .with_file_statistics(PRUNING_STATS.to_vec())
+        .with_file_statistics(pruning_aggregate_fns())
         .writer(&mut buf, array.dtype().clone());
 
     writer.push(array).await?;
     let summary = writer.finish().await?;
 
-    assert!(summary.footer().statistics().is_some());
+    let statistics = summary.footer().statistics().expect("requested statistics");
+    assert_eq!(statistics.aggregates().len(), 1);
+    let (stats, _) = statistics.get(0);
+    assert_eq!(
+        stat_value(stats, Stat::Min),
+        Precision::exact(ScalarValue::from(1u32))
+    );
+    assert_eq!(
+        stat_value(stats, Stat::Max),
+        Precision::exact(ScalarValue::from(5u32))
+    );
+    assert_eq!(
+        stat_value(stats, Stat::NullCount),
+        Precision::exact(ScalarValue::from(0u64))
+    );
     assert_eq!(summary.row_count(), 5);
+
+    Ok(())
+}
+
+#[cfg(feature = "object_store")]
+#[rstest]
+#[case::empty(0)]
+#[case::small(17)]
+#[case::multipart(10 * 1024 * 1024 + 13)]
+#[tokio::test]
+async fn test_object_store_deferred_publication(#[case] rows: u64) -> VortexResult<()> {
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let path = Path::from("deferred.vortex");
+    let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+        .await?
+        .with_concurrency(4);
+    let array =
+        StructArray::from_fields(&[("numbers", Buffer::from_iter(7..rows + 7).into_array())])?
+            .into_array();
+    let summary = SESSION
+        .write_options()
+        .with_strategy(Arc::new(FlatLayoutStrategy::default()))
+        .with_file_statistics(pruning_aggregate_fns())
+        .write(&mut writer, array.clone().to_array_stream())
+        .await?;
+
+    assert_eq!(summary.row_count(), rows);
+    assert!(store.head(&path).await.is_err());
+    assert!(writer.put_result().is_none());
+    if rows == 0 {
+        writer.abort().await?;
+        assert!(store.head(&path).await.is_err());
+        return Ok(());
+    }
+    let statistics = summary.footer().statistics().expect("requested statistics");
+    let (stats, _) = statistics.get(0);
+    assert_eq!(
+        stat_value(stats, Stat::Min),
+        Precision::exact(ScalarValue::from(7u64))
+    );
+    assert_eq!(
+        stat_value(stats, Stat::Max),
+        Precision::exact(ScalarValue::from(rows + 6))
+    );
+    assert_eq!(
+        stat_value(stats, Stat::NullCount),
+        Precision::exact(ScalarValue::from(0u64))
+    );
+
+    writer.shutdown().await?;
+    let bytes = store.get(&path).await?.bytes().await?;
+    assert_eq!(bytes.len() as u64, summary.size());
+    let file = SESSION
+        .open_options()
+        .open_buffer(ByteBuffer::copy_from(bytes))?;
+    let actual = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(actual, array, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+#[rstest]
+#[case::legacy_only(false)]
+#[case::nested(true)]
+#[tokio::test]
+async fn field_file_statistics_record_only_the_selected_fields(
+    #[case] nested: bool,
+) -> VortexResult<()> {
+    let array = StructArray::from_fields(&[
+        ("a", buffer![1u32, 2, 3].into_array()),
+        ("b", buffer![4u32, 5, 6].into_array()),
+    ])?
+    .into_array();
+
+    let mut buf = ByteBufferMut::empty();
+    let mut options = SESSION
+        .write_options()
+        .with_file_statistics(vec![])
+        .with_field_file_statistics(
+            FieldPath::from_name("a"),
+            vec![
+                vortex_aggregates::stat_aggregate_fn(Stat::Max)
+                    .vortex_expect("max has an aggregate fn"),
+            ],
+        );
+    if nested {
+        options = options.include_nested_statistics();
+    }
+    options.write(&mut buf, array.to_array_stream()).await?;
+
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let file_stats = file
+        .file_stats()
+        .vortex_expect("file statistics were written");
+    let (a, _) = file_stats.get(0);
+    assert_eq!(
+        stat_value(a, Stat::Max),
+        Precision::exact(ScalarValue::from(3u32))
+    );
+    assert!(stat_value(a, Stat::Min).is_absent());
+    assert!(stat_value(a, Stat::NullCount).is_absent());
+    let (b, _) = file_stats.get(1);
+    assert!(b.is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn field_file_statistics_reject_unknown_fields() -> VortexResult<()> {
+    let array = StructArray::from_fields(&[("a", buffer![1u32, 2, 3].into_array())])?.into_array();
+
+    let result = SESSION
+        .write_options()
+        .with_field_file_statistics(FieldPath::from_name("missing"), pruning_aggregate_fns())
+        .write(ByteBufferMut::empty(), array.to_array_stream())
+        .await;
+    assert!(result.is_err());
+
+    Ok(())
+}
+
+/// Assert that `IsCompoundSorted` is written in the
+/// file stats, and also check that nothing was written
+/// as zone stats.
+#[tokio::test]
+async fn file_footer_contains_is_compound_sorted() -> VortexResult<()> {
+    let session = VortexSession::empty()
+        .with::<EditionSession>()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>();
+
+    crate::register_default_encodings(&session);
+    session.aggregate_fns().register(IsCompoundSorted);
+    for declaration in EDITION_DECLARATIONS {
+        session.register_edition(declaration)?;
+    }
+    session.enable_edition(CORE_2026_08_3)?;
+
+    let numbers = [1u32, 2, 3, 4, 5];
+    let array = StructArray::new(
+        FieldNames::from(["numbers"]),
+        [Buffer::copy_from(numbers).into_array()],
+        numbers.len(),
+        Validity::AllValid,
+    )
+    .into_array();
+
+    let aggregate = IsCompoundSorted.bind(IsCompoundSortedOptions::new([(
+        "numbers",
+        SortDirection::Asc,
+    )]));
+
+    let mut buf = ByteBufferMut::empty();
+    let mut writer = session
+        .write_options()
+        .with_file_statistics(vec![aggregate.clone()])
+        .include_nested_statistics()
+        .disable_editions()
+        .writer(&mut buf, array.dtype().clone());
+
+    for chunk in numbers.chunks(2) {
+        let chunk = StructArray::new(
+            FieldNames::from(["numbers"]),
+            [Buffer::copy_from(chunk).into_array()],
+            chunk.len(),
+            Validity::AllValid,
+        );
+        writer.push(chunk.into_array()).await?;
+    }
+
+    let summary = writer.finish().await?;
+    let statistics = summary
+        .footer()
+        .statistics()
+        .vortex_expect("statistics were written");
+    let (root_stats, _) = statistics
+        .get_by_path(&FieldPath::root())
+        .vortex_expect("root statistics were written");
+
+    assert_eq!(
+        root_stats.get(&aggregate),
+        Precision::exact(Scalar::bool(true, Nullability::NonNullable)),
+    );
 
     Ok(())
 }
@@ -2189,9 +3133,14 @@ async fn file_sum_is_absent_when_a_chunk_overflows() -> VortexResult<()> {
         Nullability::NonNullable,
     );
     let mut buf = ByteBufferMut::empty();
+    // `Sum` is not in the core editions.
     let mut writer = SESSION
         .write_options()
-        .with_file_statistics(vec![Stat::Sum])
+        .disable_editions()
+        .with_file_statistics(vec![
+            vortex_aggregates::stat_aggregate_fn(Stat::Sum)
+                .vortex_expect("sum has an aggregate fn"),
+        ])
         .writer(&mut buf, dtype);
 
     // The first chunk overflows, so the file sum must not be the second chunk's sum of 2.
@@ -2206,13 +3155,63 @@ async fn file_sum_is_absent_when_a_chunk_overflows() -> VortexResult<()> {
         .footer()
         .statistics()
         .vortex_expect("file statistics were requested");
-    assert!(footer_stats.stats_sets()[0].get(Stat::Sum).is_absent());
+    let (numbers, _) = footer_stats.get(0);
+    assert!(stat_value(numbers, Stat::Sum).is_absent());
 
     let file = SESSION.open_options().open_buffer(buf)?;
     let file_stats = file
         .file_stats()
         .vortex_expect("file statistics were written");
-    assert!(file_stats.stats_sets()[0].get(Stat::Sum).is_absent());
+    let (numbers, _) = file_stats.get(0);
+    assert!(stat_value(numbers, Stat::Sum).is_absent());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_string_stats_are_inexact_bounds_after_reopening() -> VortexResult<()> {
+    // The default string min/max are byte-bounded, and the footer doesn't record whether a bound
+    // was truncated, so even a value within the bound reads back as inexact.
+    let long = "x".repeat(100);
+    let array = StructArray::from_fields(&[
+        (
+            "short",
+            VarBinViewArray::from_iter_str(["apple", "banana"]).into_array(),
+        ),
+        (
+            "long",
+            VarBinViewArray::from_iter_str(["a", long.as_str()]).into_array(),
+        ),
+    ])?
+    .into_array();
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .include_nested_statistics()
+        .write(&mut buf, array.to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(ByteBuffer::from(buf))?;
+    let stats = file
+        .file_stats()
+        .expect("file statistics should be present");
+
+    let (short, _) = stats.get_by_path(&field_path!(short)).expect("short stats");
+    assert_eq!(
+        stat_value(short, Stat::Max),
+        Precision::inexact(ScalarValue::from("banana"))
+    );
+    assert_eq!(
+        stat_value(short, Stat::Min),
+        Precision::inexact(ScalarValue::from("apple"))
+    );
+
+    let (long, _) = stats.get_by_path(&field_path!(long)).expect("long stats");
+    assert!(stat_value(long, Stat::Max).as_inexact().is_some());
+    assert_eq!(
+        stat_value(long, Stat::Min),
+        Precision::inexact(ScalarValue::from("a"))
+    );
 
     Ok(())
 }
@@ -2251,6 +3250,25 @@ async fn test_file_metadata_roundtrip() -> VortexResult<()> {
     assert_eq!(default.metadata_segments().count(), 0);
     assert!(default.metadata_segment("json").is_none());
 
+    let segments_end = summary
+        .footer()
+        .segments_end()
+        .expect("valid segment ranges");
+    assert_eq!(
+        segments_end,
+        summary.footer().metadata_segment("large").unwrap().offset + large.len() as u64
+    );
+    let mut deserializer = crate::Footer::deserializer(
+        ByteBuffer::copy_from(&bytes[segments_end as usize..]),
+        SESSION.clone(),
+    )
+    .with_size(summary.size());
+    let crate::footer::DeserializeStep::Done(footer) = deserializer.deserialize()? else {
+        panic!("the tail after the segments must contain the footer");
+    };
+    assert_eq!(footer.segments_end(), Some(segments_end));
+    assert_eq!(footer.metadata_segments().count(), 4);
+
     let file = SESSION
         .open_options()
         .include_metadata()
@@ -2281,6 +3299,123 @@ async fn test_file_metadata_roundtrip() -> VortexResult<()> {
     };
     let resolved = file.metadata_segment("json").vortex_expect("json");
     assert!(!file_range.contains(&(resolved.as_ptr() as usize)));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_file_metadata_added_at_finish() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::from_iter([("numbers", DType::from(PType::U32))]),
+        Nullability::NonNullable,
+    );
+
+    let mut buf = ByteBufferMut::empty();
+    let mut writer = SESSION
+        .write_options()
+        .with_metadata_segment("schema", ByteBuffer::copy_from(b"create"))
+        .with_metadata_segment("bloom", ByteBuffer::copy_from(b"placeholder"))
+        .writer(&mut buf, dtype);
+
+    writer
+        .push(
+            StructArray::from_fields(&[("numbers", buffer![1u32, 2, 3].into_array())])?
+                .into_array(),
+        )
+        .await?;
+
+    // The finish-time value replaces the create-time value for the same key.
+    let summary = writer
+        .finish_with_metadata([
+            ("bloom", ByteBuffer::copy_from(b"bloom-bits")),
+            ("min_key", ByteBuffer::copy_from(b"a")),
+        ])
+        .await?;
+    assert_eq!(summary.footer().metadata_segments().count(), 3);
+
+    let file = SESSION
+        .open_options()
+        .include_metadata()
+        .open_buffer(ByteBuffer::from(buf))?;
+    assert_eq!(file.row_count(), 3);
+    assert_eq!(file.metadata_segments().count(), 3);
+    assert_eq!(
+        file.metadata_segment("schema").map(ByteBuffer::as_slice),
+        Some(b"create".as_slice())
+    );
+    assert_eq!(
+        file.metadata_segment("bloom").map(ByteBuffer::as_slice),
+        Some(b"bloom-bits".as_slice())
+    );
+    assert_eq!(
+        file.metadata_segment("min_key").map(ByteBuffer::as_slice),
+        Some(b"a".as_slice())
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_deferred_metadata_with_stream_write() -> VortexResult<()> {
+    let array =
+        StructArray::from_fields(&[("numbers", buffer![1u32, 2, 3].into_array())])?.into_array();
+
+    let options = SESSION.write_options();
+    let deferred = options.deferred_metadata();
+
+    // The write reads the handle only after the input stream ends, so a stream can add segments
+    // while it produces chunks.
+    let stream = array.to_array_stream().map(move |chunk| {
+        deferred.insert("seen", ByteBuffer::copy_from(b"yes"));
+        chunk
+    });
+    let stream = ArrayStreamAdapter::new(array.dtype().clone(), stream);
+
+    let mut buf = ByteBufferMut::empty();
+    options.write(&mut buf, stream).await?;
+
+    let file = SESSION
+        .open_options()
+        .include_metadata()
+        .open_buffer(ByteBuffer::from(buf))?;
+    assert_eq!(
+        file.metadata_segment("seen").map(ByteBuffer::as_slice),
+        Some(b"yes".as_slice())
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_file_metadata_added_at_finish_is_validated() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::from_iter([("numbers", DType::from(PType::U32))]),
+        Nullability::NonNullable,
+    );
+
+    // Each set is in the limits, but the merged set has one segment too many.
+    let mut buf = ByteBufferMut::empty();
+    let mut writer = SESSION
+        .write_options()
+        .with_metadata_segments(
+            (0..MAX_METADATA_SEGMENTS).map(|idx| (format!("create-{idx}"), ByteBuffer::empty())),
+        )
+        .writer(&mut buf, dtype);
+
+    writer
+        .push(StructArray::from_fields(&[("numbers", buffer![1u32].into_array())])?.into_array())
+        .await?;
+
+    let Err(error) = writer
+        .finish_with_metadata([("finish", ByteBuffer::empty())])
+        .await
+    else {
+        panic!("the merged metadata must be rejected");
+    };
+    assert!(
+        error.to_string().contains("metadata segments"),
+        "unexpected error: {error}"
+    );
 
     Ok(())
 }
@@ -2389,10 +3524,8 @@ async fn test_file_metadata_malformed_alignment_returns_error_on_default_open() 
 }
 
 #[tokio::test]
-async fn timestamp_unit_mismatch() -> Result<(), Box<dyn std::error::Error>> {
-    // Write file with MILLISECONDS timestamps
-    let ts_array = PrimitiveArray::from_iter(vec![1704067200000i64, 1704153600000, 1704240000000])
-        .into_array();
+async fn test_timestamp_unit_mismatch_fails_binding() -> VortexResult<()> {
+    let ts_array = buffer![1000i64].into_array();
     let temporal = TemporalArray::new_timestamp(ts_array, TimeUnit::Milliseconds, None);
 
     let mut buf = ByteBufferMut::empty();
@@ -2401,7 +3534,6 @@ async fn timestamp_unit_mismatch() -> Result<(), Box<dyn std::error::Error>> {
         .write(&mut buf, temporal.into_array().to_array_stream())
         .await?;
 
-    // Read with SECONDS filter scalar
     let filter_expr = gt(
         root(),
         lit(Scalar::extension::<Timestamp>(
@@ -2409,70 +3541,18 @@ async fn timestamp_unit_mismatch() -> Result<(), Box<dyn std::error::Error>> {
                 unit: TimeUnit::Seconds,
                 tz: None,
             },
-            Scalar::from(1704153600i64),
+            Scalar::from(1i64),
         )),
     );
 
     let file = SESSION.open_options().open_buffer(buf)?;
-    let filter = filter_expr.bind(file.dtype())?.optimize_recursive()?;
-    let mut stream = file.scan()?.with_filter(filter).into_array_stream()?;
-    let result = stream.try_next().await;
-
-    assert!(result.is_err());
-
-    Ok(())
-}
-
-/// Regression test: filtering a milliseconds timestamp column with a seconds scalar should
-/// always error, regardless of how the internal children of `DateTimePartsArray` are encoded.
-///
-/// The compressor's built-in constant detection encodes the seconds/subseconds children
-/// (`[0, 0, 0]`) as `ConstantArray`s. The scanner should still detect the time unit
-/// mismatch and error, not silently return wrong results.
-#[tokio::test]
-async fn timestamp_unit_mismatch_errors_with_constant_children()
--> Result<(), Box<dyn std::error::Error>> {
-    let compressor = vortex_btrblocks::BtrBlocksCompressor::from_session(&SESSION);
-
-    // Write file with MILLISECONDS timestamps using this compressor.
-    let ts_array = PrimitiveArray::from_iter(vec![1704067200000i64, 1704153600000, 1704240000000])
-        .into_array();
-    let temporal = TemporalArray::new_timestamp(ts_array, TimeUnit::Milliseconds, None);
-
-    let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
-        .with_compressor(compressor)
-        .build();
-
-    let mut buf = ByteBufferMut::empty();
-    SESSION
-        .write_options()
-        .with_strategy(strategy)
-        .write(&mut buf, temporal.into_array().to_array_stream())
-        .await?;
-
-    // Read with SECONDS filter scalar — should error due to time unit mismatch.
-    let filter_expr = gt(
-        root(),
-        lit(Scalar::extension::<Timestamp>(
-            TimestampOptions {
-                unit: TimeUnit::Seconds,
-                tz: None,
-            },
-            Scalar::from(1704153600i64),
-        )),
-    );
-
-    let file = SESSION.open_options().open_buffer(buf)?;
-    let filter = filter_expr.bind(file.dtype())?.optimize_recursive()?;
-    let stream = file.scan()?.with_filter(filter).into_array_stream()?;
-    let results = stream.try_collect::<Vec<_>>().await;
-
+    let error = filter_expr
+        .bind(file.dtype())
+        .expect_err("timestamp filter units must match the file dtype when binding");
     assert!(
-        results.is_err(),
-        "Expected error from timestamp unit mismatch (ms vs s), but got {} results. \
-         This indicates the scanner silently applied the filter incorrectly when \
-         DateTimePartsArray children use ConstantArray encoding.",
-        results?.len()
+        error
+            .to_string()
+            .contains("Comparison requires equal dtypes ignoring nullability")
     );
 
     Ok(())
@@ -2500,13 +3580,15 @@ fn collect_segment_offsets_inner(
 
 /// Assert that all offsets in `before` are less than all offsets in `after`.
 fn assert_offsets_ordered(before: &[u64], after: &[u64], context: &str) {
-    if let (Some(&max_before), Some(&min_after)) = (before.iter().max(), after.iter().min()) {
-        assert!(
-            max_before < min_after,
-            "{context}: expected all 'before' offsets < all 'after' offsets, \
-             but max before = {max_before} >= min after = {min_after}"
-        );
-    }
+    let max_before = before
+        .iter()
+        .max()
+        .expect("before segments must be present");
+    let min_after = after.iter().min().expect("after segments must be present");
+    assert!(
+        max_before < min_after,
+        "{context}: expected all 'before' offsets < all 'after' offsets, but max before = {max_before} >= min after = {min_after}"
+    );
 }
 
 /// Whether any node in the layout tree is a dict layout.
@@ -2602,7 +3684,7 @@ async fn test_layout_split_keeps_large_chunk_whole() -> VortexResult<()> {
 async fn test_sub_splitting_max_rows_caps_scan_batches() -> VortexResult<()> {
     // A custom `max_rows` tiles the 250k-row chunk into five evenly sized batches.
     const MAX_ROWS: u64 = 50_000;
-    let (file, _) = large_flat_file().await?;
+    let (file, values) = large_flat_file().await?;
 
     let chunks: Vec<ArrayRef> = file
         .scan()?
@@ -2613,6 +3695,8 @@ async fn test_sub_splitting_max_rows_caps_scan_batches() -> VortexResult<()> {
     assert_eq!(chunks.len(), (FLAT_N_ROWS / MAX_ROWS) as usize);
     assert!(chunks.iter().all(|c| c.len() as u64 <= MAX_ROWS));
 
+    let result = ChunkedArray::try_new(chunks, file.dtype().clone())?;
+    assert_arrays_eq!(result, values, &mut SESSION.create_execution_ctx());
     Ok(())
 }
 
@@ -2739,6 +3823,10 @@ async fn test_segment_ordering_dict_codes_before_values() -> VortexResult<()> {
         }
     }
 
+    assert!(
+        layout_has_dict(root.as_ref()),
+        "fixture must produce a dict layout"
+    );
     check_dict_ordering(root.as_ref(), segment_specs);
 
     Ok(())
@@ -2813,9 +3901,14 @@ async fn probe_compressor_override_is_independent() -> VortexResult<()> {
     Ok(())
 }
 
+#[rstest]
+#[case::embedded_dtype(false)]
+#[case::external_dtype(true)]
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
-async fn test_segment_ordering_zonemaps_after_data() -> VortexResult<()> {
+async fn test_segment_ordering_zonemaps_after_data(
+    #[case] exclude_dtype: bool,
+) -> VortexResult<()> {
     // Create a multi-column struct with enough rows to produce zone maps.
     let n = 100_000;
     let values: Vec<&str> = (0..n).map(|i| ["alpha", "beta", "gamma"][i % 3]).collect();
@@ -2828,10 +3921,14 @@ async fn test_segment_ordering_zonemaps_after_data() -> VortexResult<()> {
         ("numbers", numbers),
         ("floats", floats),
     ])?;
+    let dtype = st.dtype().clone();
 
     let mut buf = ByteBufferMut::empty();
-    let summary = SESSION
-        .write_options()
+    let mut options = SESSION.write_options();
+    if exclude_dtype {
+        options = options.exclude_dtype();
+    }
+    let summary = options
         .write(&mut buf, st.into_array().to_array_stream())
         .await?;
 
@@ -2903,6 +4000,33 @@ async fn test_segment_ordering_zonemaps_after_data() -> VortexResult<()> {
         "global: all data segments should come before all zone map segments",
     );
 
+    let segments_end = footer.segments_end().expect("valid segment ranges");
+    assert!(
+        all_zones_offsets
+            .iter()
+            .all(|offset| *offset < segments_end)
+    );
+    assert_eq!(buf.len() as u64, summary.size());
+    let mut deserializer = crate::Footer::deserializer(
+        ByteBuffer::copy_from(&buf[segments_end as usize..]),
+        SESSION.clone(),
+    )
+    .with_size(summary.size())
+    .with_some_dtype(exclude_dtype.then_some(dtype));
+    let crate::footer::DeserializeStep::Done(footer) = deserializer.deserialize()? else {
+        panic!("the tail after the segments must contain the footer");
+    };
+    let mut recovered_data_offsets = Vec::new();
+    let mut recovered_zones_offsets = Vec::new();
+    collect_all_zoned(
+        footer.layout().as_ref(),
+        footer.segment_map(),
+        &mut recovered_data_offsets,
+        &mut recovered_zones_offsets,
+    );
+    assert_eq!(recovered_data_offsets, all_data_offsets);
+    assert_eq!(recovered_zones_offsets, all_zones_offsets);
+
     Ok(())
 }
 
@@ -2927,6 +4051,16 @@ async fn test_can_prune_composite_predicates() -> VortexResult<()> {
 
     // Bare comparisons: falsified directly by min/max stats.
     assert!(file.can_prune(&gt(col("age"), lit(30)))?);
+    assert!(file.can_prune_bound(&gt(col("age"), lit(30)).bind(file.dtype())?)?);
+    assert!(!file.can_prune_bound(&gt(col("age"), lit(20)).bind(file.dtype())?)?);
+    let other_dtype = DType::struct_(
+        [("age", DType::Primitive(I32, Nullability::NonNullable))],
+        Nullability::NonNullable,
+    );
+    assert!(
+        file.can_prune_bound(&gt(col("age"), lit(30)).bind(&other_dtype)?)
+            .is_err()
+    );
     assert!(file.can_prune(&lt(col("price"), lit(100)))?);
 
     // Composite predicates whose falsifications are boolean trees.
@@ -2938,6 +4072,157 @@ async fn test_can_prune_composite_predicates() -> VortexResult<()> {
     assert!(!file.can_prune(&gt(col("age"), lit(20)))?);
     assert!(!file.can_prune(&eq(col("age"), lit(18)))?);
     assert!(!file.can_prune(&and(gt(col("age"), lit(20)), gt(col("price"), lit(100))))?);
+
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_can_prune_nested_struct_field() -> VortexResult<()> {
+    // Regression test for vortex-data/vortex#6389: whole-file stats now cover nested struct
+    // fields, not just top-level ones, so `can_prune` should resolve `person.age`.
+    let person = StructArray::from_fields(&[("age", buffer![15i32, 18, 22, 25].into_array())])?;
+    let st = StructArray::try_new(
+        ["person"].into(),
+        vec![person.into_array()],
+        4,
+        Validity::NonNullable,
+    )?;
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .include_nested_statistics()
+        .write(&mut buf, st.into_array().to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+
+    let age = get_item("age", col("person"));
+    assert!(file.can_prune(&gt(age.clone(), lit(30)))?);
+    assert!(!file.can_prune(&gt(age, lit(20)))?);
+
+    Ok(())
+}
+
+/// Whole-file pruning over a field of a nullable struct uses logical statistics: values under null
+/// struct rows do not prevent pruning, and null struct rows prevent `is_null` from pruning even
+/// when the stored child field has no nulls.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_can_prune_nullable_struct_field() -> VortexResult<()> {
+    let s = StructArray::try_new(
+        ["a"].into(),
+        vec![buffer![10i32, 100, 20, 200].into_array()],
+        4,
+        Validity::from_iter([true, false, true, false]),
+    )?;
+    let st = StructArray::try_new(["s"].into(), vec![s.into_array()], 4, Validity::NonNullable)?;
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .include_nested_statistics()
+        .write(&mut buf, st.into_array().to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+
+    let s_a = get_item("a", col("s"));
+    assert!(file.can_prune(&gt(s_a.clone(), lit(50)))?);
+    assert!(!file.can_prune(&gt(s_a.clone(), lit(15)))?);
+    assert!(!file.can_prune(&is_null(s_a))?);
+
+    Ok(())
+}
+
+async fn lower_pruning_file(values: Vec<Option<String>>) -> VortexResult<VortexFile> {
+    let array = VarBinViewArray::from_iter_nullable_str(values).into_array();
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, array.to_array_stream())
+        .await?;
+    SESSION.open_options().open_buffer(buf)
+}
+
+#[rstest]
+#[case::constant_final_sigma(&[Some("ΟΣ"), None, Some("ΟΣ")], "οσα", true)]
+#[case::constant_final_sigma_match(&[Some("ΟΣ"), None, Some("ΟΣ")], "ος", false)]
+#[case::constant_expanding_match(&[Some("İ"), None], "i\u{307}", false)]
+#[case::constant_expanding(&[Some("İ"), None], "i", true)]
+#[case::shared_prefix(&[Some("Namespace-000"), Some("Namespace-001")], "namespace-007", true)]
+#[case::shared_prefix_match(&[Some("Namespace-000"), Some("Namespace-001")], "namespace-001", false)]
+#[case::prefix_of_max(&[Some("prefix"), Some("prefix-long")], "other", true)]
+// Lowercase is not monotonic, even on ASCII input.
+#[case::non_monotonic(&[Some("Z"), Some("a")], "a", false)]
+#[case::uppercase_range(&[Some("A"), Some("Z")], "m", false)]
+#[case::mixed_case_range(&[Some("z"), Some("K")], "k", false)]
+#[case::non_ascii_divergence(&[Some("a"), Some("É")], "zzz", false)]
+#[tokio::test]
+async fn test_can_prune_lower_eq(
+    #[case] values: &[Option<&str>],
+    #[case] target: &str,
+    #[case] prunable: bool,
+) -> VortexResult<()> {
+    let file = lower_pruning_file(values.iter().map(|v| v.map(str::to_owned)).collect()).await?;
+    assert_eq!(file.can_prune(&eq(lower(root()), lit(target)))?, prunable);
+    assert_eq!(file.can_prune(&eq(lit(target), lower(root())))?, prunable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_can_prune_lower_range() -> VortexResult<()> {
+    let file = lower_pruning_file(vec![
+        Some("Namespace-000".into()),
+        Some("Namespace-009".into()),
+    ])
+    .await?;
+    assert!(file.can_prune(&lt(lower(root()), lit("namespace-000")))?);
+    assert!(!file.can_prune(&lt_eq(lower(root()), lit("namespace-000")))?);
+    assert!(file.can_prune(&gt(lower(root()), lit("namespace-00:")))?);
+    assert!(!file.can_prune(&gt(lower(root()), lit("namespace-005")))?);
+    Ok(())
+}
+
+/// Long values can have truncated min/max stats, which must not make the bounds unsound.
+#[tokio::test]
+async fn test_can_prune_lower_truncated_stats() -> VortexResult<()> {
+    let value = "X".repeat(200);
+    let file = lower_pruning_file(vec![Some(value.clone()), Some(value)]).await?;
+    assert!(!file.can_prune(&eq(lower(root()), lit("x".repeat(200))))?);
+    assert!(file.can_prune(&eq(lower(root()), lit("y".repeat(200))))?);
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_can_prune_three_level_nested_struct_field() -> VortexResult<()> {
+    // Regression test for vortex-data/vortex#6389: whole-file stats resolve field paths at
+    // arbitrary nesting depth, not just one level.
+    let struct_z = StructArray::from_fields(&[("z", buffer![15i32, 18, 22, 25].into_array())])?;
+    let struct_y = StructArray::try_new(
+        ["y"].into(),
+        vec![struct_z.into_array()],
+        4,
+        Validity::NonNullable,
+    )?;
+    let struct_x = StructArray::try_new(
+        ["x"].into(),
+        vec![struct_y.into_array()],
+        4,
+        Validity::NonNullable,
+    )?;
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .include_nested_statistics()
+        .write(&mut buf, struct_x.into_array().to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+
+    let z_field = get_item("z", get_item("y", col("x")));
+    assert!(file.can_prune(&gt(z_field.clone(), lit(30)))?);
+    assert!(!file.can_prune(&gt(z_field, lit(20)))?);
 
     Ok(())
 }
@@ -2976,7 +4261,7 @@ async fn repro_8166_binary_gt_all_ff_max() -> VortexResult<()> {
     let mut big = vec![0xffu8; 112];
     big[89] = 0x03;
     let mut chunk2: Vec<Vec<u8>> = vec![empty.clone(); 10];
-    chunk2[8] = big;
+    chunk2[8] = big.clone();
 
     let bin = DType::Binary(Nullability::NonNullable);
     let mk_struct = |vals: Vec<Vec<u8>>| -> VortexResult<ArrayRef> {
@@ -3013,9 +4298,286 @@ async fn repro_8166_binary_gt_all_ff_max() -> VortexResult<()> {
         .with_filter(filter)
         .into_array_stream()?
         .read_all()
-        .await?
-        .execute::<StructArray>(&mut ctx)?;
+        .await?;
 
-    assert_eq!(result.len(), 1);
+    assert_arrays_eq!(result, mk_struct(vec![big])?, &mut ctx);
+    Ok(())
+}
+
+/// The sparse values cut from a mostly-null column with runs of nulls must not keep a lazy filter
+/// over its compressed validity as theirs: the writer cannot serialize it.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn null_dominated_clustered_f32_writes() -> VortexResult<()> {
+    let values = PrimitiveArray::from_option_iter(
+        (0..262_144u32).map(|i| ((i / 64) % 20 == 0).then_some(i as f32)),
+    );
+    let st = StructArray::from_fields(&[("v", values.into_array())])?;
+    let stream = st.into_array().to_array_stream();
+    SESSION
+        .write_options()
+        .write(&mut ByteBufferMut::empty(), stream)
+        .await?;
+    Ok(())
+}
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_splits_follow_only_the_masked_fields() -> VortexResult<()> {
+    // The strings chunk at a few thousand rows, and the integers fit in one chunk. The splits of
+    // the integer column alone must not follow the chunks of the strings.
+    const N_ROWS: usize = 40_000;
+    let strings = VarBinArray::from_iter(
+        (0..N_ROWS).map(|i| Some(format!("{i:0>120}"))),
+        DType::Utf8(Nullability::Nullable),
+    )
+    .into_array();
+    let numbers = Buffer::from_iter(0..N_ROWS as i32).into_array();
+    let st = StructArray::from_fields(&[("s", strings), ("n", numbers)])?.into_array();
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, st.to_array_stream())
+        .await?;
+
+    let file = SESSION.open_options().open_buffer(buf)?;
+
+    let strings_only = file.splits_for(&[FieldMask::Prefix(FieldPath::from_name("s"))])?;
+    let numbers_only = file.splits_for(&[FieldMask::Prefix(FieldPath::from_name("n"))])?;
+
+    assert!(
+        strings_only.len() > 1,
+        "expected multiple string chunks: {strings_only:?}"
+    );
+    assert!(
+        numbers_only.len() < strings_only.len(),
+        "the splits of `n` should not follow the chunks of `s`: {numbers_only:?}"
+    );
+
+    for splits in [&strings_only, &numbers_only] {
+        assert_eq!(splits.first().map(|r| r.start), Some(0));
+        assert_eq!(splits.last().map(|r| r.end), Some(N_ROWS as u64));
+        assert!(splits.windows(2).all(|w| w[0].end == w[1].start));
+    }
+
+    Ok(())
+}
+
+mod writer_terminal_error_tests {
+    use std::future::Future;
+    use std::io;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use rstest::rstest;
+    use vortex_array::ArrayRef;
+    use vortex_array::IntoArray;
+    use vortex_array::arrays::StructArray;
+    use vortex_array::stream::ArrayStreamAdapter;
+    use vortex_array::stream::ArrayStreamExt;
+    use vortex_buffer::Buffer;
+    use vortex_error::VortexResult;
+    use vortex_io::IoBuf;
+    use vortex_io::VortexWrite;
+
+    use super::SESSION;
+    use crate::WriteOptionsSessionExt;
+
+    fn make_chunk(values: &[u32]) -> VortexResult<ArrayRef> {
+        Ok(
+            StructArray::from_fields(&[("numbers", Buffer::copy_from(values).into_array())])?
+                .into_array(),
+        )
+    }
+
+    async fn expect_replayed<T>(fut: impl Future<Output = VortexResult<T>>, msg: &str) {
+        let Err(err) = tokio::time::timeout(Duration::from_secs(2), fut)
+            .await
+            .expect("call hung after terminal error")
+        else {
+            panic!("expected replayed error containing {msg:?}, got Ok");
+        };
+        assert!(err.to_string().contains(msg), "unexpected error: {err}");
+    }
+
+    struct FailingWrite {
+        write_calls: Arc<AtomicUsize>,
+        message: &'static str,
+    }
+
+    impl VortexWrite for FailingWrite {
+        async fn write_all<B: IoBuf>(&mut self, _buffer: B) -> io::Result<B> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, self.message))
+        }
+
+        async fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[rstest]
+    #[case::inline(false)]
+    #[case::spawned(true)]
+    #[tokio::test]
+    async fn test_writer_push_replays_terminal_error(#[case] spawn: bool) -> VortexResult<()> {
+        let chunk = make_chunk(&[1, 2, 3])?;
+        let dtype = chunk.dtype().clone();
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let msg = "controlled push sink failure";
+        let sink = FailingWrite {
+            write_calls: Arc::clone(&write_calls),
+            message: msg,
+        };
+
+        let options = SESSION.write_options();
+        let mut writer = if spawn {
+            options.spawn_writer(sink, dtype.clone())
+        } else {
+            options.writer(sink, dtype.clone())
+        };
+        let mut first_err = None;
+        // `bounded(1)` plus `futures::select!` branch order can let the first push buffer before
+        // the writer task polls the failing sink, so push until the terminal error surfaces.
+        for _ in 0..4 {
+            if let Err(err) = writer.push(chunk.clone()).await {
+                first_err = Some(err);
+                break;
+            }
+        }
+        assert!(
+            first_err
+                .expect("expected sink failure")
+                .to_string()
+                .contains(msg)
+        );
+        let calls_after_failure = write_calls.load(Ordering::SeqCst);
+
+        expect_replayed(writer.push(chunk.clone()), msg).await;
+        assert_eq!(write_calls.load(Ordering::SeqCst), calls_after_failure);
+
+        let stream = ArrayStreamExt::boxed(ArrayStreamAdapter::new(
+            dtype,
+            futures::stream::iter(vec![Ok(chunk)]),
+        ));
+        expect_replayed(writer.push_stream(stream), msg).await;
+        assert_eq!(write_calls.load(Ordering::SeqCst), calls_after_failure);
+
+        expect_replayed(writer.finish(), msg).await;
+        assert_eq!(write_calls.load(Ordering::SeqCst), calls_after_failure);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_narrowing_cast_filter_over_row_subset() -> VortexResult<()> {
+    let n = 64u64;
+    let ints: Vec<i64> = (0..n as i64)
+        .map(|i| if i < 32 { i } else { 5_000_000_000 + i })
+        .collect();
+    let table = StructArray::from_fields(&[("a", PrimitiveArray::from_iter(ints).into_array())])?
+        .into_array();
+
+    let filter = eq(
+        cast(col("a"), DType::Primitive(I32, Nullability::NonNullable)),
+        lit(5i32),
+    );
+
+    for with_file_stats in [true, false] {
+        let mut buf = ByteBufferMut::empty();
+        let mut options = SESSION.write_options();
+        if !with_file_stats {
+            options = options.with_file_statistics(Vec::new());
+        }
+        options
+            .with_strategy(
+                crate::WriteStrategyBuilder::from_session(&SESSION)
+                    .with_row_block_size(16)
+                    .with_data_block_target_bytes(None)
+                    .build(),
+            )
+            .write(&mut buf, table.to_array_stream())
+            .await?;
+        let file = SESSION.open_options().open_buffer(buf)?;
+        let bound = filter.bind(file.dtype())?.optimize_recursive()?;
+        let projection = col("a").bind(file.dtype())?.optimize_recursive()?;
+
+        let in_range = file
+            .scan()?
+            .with_filter(bound.clone())
+            .with_projection(projection.clone())
+            .with_row_range(0..32)
+            .into_array_stream()?
+            .read_all()
+            .await?
+            .execute::<PrimitiveArray>(&mut SESSION.create_execution_ctx())?;
+        assert_eq!(in_range.as_slice::<i64>(), &[5]);
+
+        let indices = StrictSortedBuffer::try_new(Buffer::from_iter([3u64, 5, 9]))?;
+        let by_indices = file
+            .scan()?
+            .with_filter(bound.clone())
+            .with_projection(projection.clone())
+            .with_row_indices(indices)
+            .into_array_stream()?
+            .read_all()
+            .await?
+            .execute::<PrimitiveArray>(&mut SESSION.create_execution_ctx())?;
+        assert_eq!(by_indices.as_slice::<i64>(), &[5]);
+
+        let overflow_err = file
+            .scan()?
+            .with_filter(bound)
+            .with_projection(projection)
+            .with_row_range(32..64)
+            .into_array_stream()?
+            .read_all()
+            .await
+            .expect_err("selecting overflowing rows must still fail the narrowing cast");
+        assert!(
+            overflow_err
+                .to_string()
+                .contains("Cannot cast 5000000032i64 to i32"),
+            "unexpected error: {overflow_err}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_fallible_cast_does_not_shortcut_nan_count_satisfier() -> VortexResult<()> {
+    let table =
+        StructArray::from_fields(&[("f", PrimitiveArray::from_iter([f64::NAN; 16]).into_array())])?
+            .into_array();
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, table.to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+
+    let filter = is_nan(cast(
+        cast(col("f"), DType::Primitive(I32, Nullability::NonNullable)),
+        DType::Primitive(PType::F64, Nullability::NonNullable),
+    ));
+    let bound = filter.bind(file.dtype())?.optimize_recursive()?;
+    let err = file
+        .scan()?
+        .with_filter(bound)
+        .into_array_stream()?
+        .read_all()
+        .await
+        .expect_err("is_nan over fallible float-to-int cast must not shortcut via NaNCount");
+    assert!(
+        err.to_string().contains("Cannot cast f64 to i32"),
+        "unexpected error: {err}"
+    );
     Ok(())
 }

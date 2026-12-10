@@ -6,13 +6,13 @@ use vortex_array::ArrayView;
 use vortex_array::IntoArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
-use vortex_array::scalar_fn::fns::cast::CastReduce;
+use vortex_array::scalar_fn::builtin::cast::CastReduce;
 use vortex_array::vtable::child_to_validity;
 use vortex_error::VortexResult;
 
 use crate::Zstd;
+use crate::ZstdArraySlotsExt;
 use crate::ZstdData;
-use crate::ZstdSlots;
 
 impl CastReduce for Zstd {
     fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
@@ -34,17 +34,12 @@ impl CastReduce for Zstd {
             }
             (Nullability::NonNullable, Nullability::Nullable) => {
                 // nonnull => null, trivial cast by altering the validity
-                child_to_validity(
-                    array.slots()[ZstdSlots::VALIDITY].as_ref(),
-                    array.dtype().nullability(),
-                )
+                child_to_validity(array.validity_child(), array.dtype().nullability())
             }
             (Nullability::Nullable, Nullability::NonNullable) => {
                 // null => non-null works if there are no nulls in the sliced range
-                let unsliced_validity = child_to_validity(
-                    array.slots()[ZstdSlots::VALIDITY].as_ref(),
-                    array.dtype().nullability(),
-                );
+                let unsliced_validity =
+                    child_to_validity(array.validity_child(), array.dtype().nullability());
                 let has_nulls = !unsliced_validity
                     .slice(array.slice_start()..array.slice_stop())?
                     .definitely_no_nulls();
@@ -95,7 +90,11 @@ mod tests {
 
     use crate::Zstd;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(vortex_array::array_session);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
 
     #[test]
     fn test_cast_zstd_i32_to_i64() {
@@ -112,9 +111,8 @@ mod tests {
             &DType::Primitive(PType::I64, Nullability::NonNullable)
         );
 
-        let decoded = casted.execute::<PrimitiveArray>(&mut ctx).unwrap();
         assert_arrays_eq!(
-            decoded,
+            casted,
             PrimitiveArray::from_iter([1i64, 2, 3, 4, 5]),
             &mut ctx
         );
@@ -133,6 +131,11 @@ mod tests {
         assert_eq!(
             casted.dtype(),
             &DType::Primitive(PType::U32, Nullability::Nullable)
+        );
+        assert_arrays_eq!(
+            casted,
+            PrimitiveArray::from_option_iter([Some(10u32), Some(20), Some(30), Some(40)]),
+            &mut ctx
         );
     }
 
@@ -153,9 +156,8 @@ mod tests {
             &DType::Primitive(PType::U32, Nullability::NonNullable)
         );
         // Verify the values are correct
-        let decoded = casted.execute::<PrimitiveArray>(&mut ctx).unwrap();
         assert_arrays_eq!(
-            decoded,
+            casted,
             PrimitiveArray::from_iter([20u32, 30, 40, 50]),
             &mut ctx
         );
@@ -181,9 +183,8 @@ mod tests {
             casted.dtype(),
             &DType::Primitive(PType::U32, Nullability::NonNullable)
         );
-        let decoded = casted.execute::<PrimitiveArray>(&mut ctx).unwrap();
         let expected = PrimitiveArray::from_iter([20u32, 30, 40, 50]);
-        assert_arrays_eq!(decoded, expected, &mut ctx);
+        assert_arrays_eq!(casted, expected, &mut ctx);
     }
 
     #[rstest]

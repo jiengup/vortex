@@ -4,9 +4,7 @@
 #include "aggregate_fn_pushdown.hpp"
 #include "data.hpp"
 #include "error.hpp"
-#include "scalar_fn_pushdown.hpp"
 #include "spatial_overrides.hpp"
-#include "cast_pushdown.hpp"
 #include "vortex_duckdb.h"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -16,6 +14,8 @@
 #include "duckdb/common/types/geometry_crs.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/types/vector.hpp"
+#include "duckdb/common/vector/dictionary_vector.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/capi/capi_internal.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
@@ -26,6 +26,7 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 
 #include <cstring>
+#include <new>
 #include <string>
 
 using namespace duckdb;
@@ -81,29 +82,25 @@ extern "C" duckdb_vx_data duckdb_vx_data_create(void *data, duckdb_delete_callba
 }
 
 extern "C" const char *duckdb_data_chunk_to_string(duckdb_data_chunk chunk, duckdb_vx_error *err) {
-    try {
+    char *result = nullptr;
+    TryWrap(err, [&]() {
         auto dchunk = reinterpret_cast<DataChunk *>(chunk);
         auto str = dchunk->ToString();
-        auto result = static_cast<char *>(duckdb_malloc(str.size() + 1));
-        memcpy(result, str.c_str(), str.size() + 1);
-        *err = nullptr;
-        return result;
-    } catch (std::runtime_error &e) {
-        auto s = e.what();
-        *err = duckdb_vx_error_create(s, strlen(s));
-        return nullptr;
-    }
+        auto allocated = static_cast<char *>(duckdb_malloc(str.size() + 1));
+        if (allocated == nullptr) {
+            throw std::bad_alloc();
+        }
+        memcpy(allocated, str.c_str(), str.size() + 1);
+        result = allocated;
+    });
+    return result;
 }
 
-extern "C" void duckdb_data_chunk_verify(duckdb_data_chunk chunk, duckdb_vx_error *err) {
-    try {
+extern "C" duckdb_state duckdb_data_chunk_verify(duckdb_data_chunk chunk, duckdb_vx_error *err) {
+    return TryWrap(err, [&]() {
         auto dchunk = reinterpret_cast<DataChunk *>(chunk);
         dchunk->Verify();
-        *err = nullptr;
-    } catch (std::runtime_error &e) {
-        auto s = e.what();
-        *err = duckdb_vx_error_create(s, strlen(s));
-    }
+    });
 }
 
 extern "C" duckdb_vx_error duckdb_vx_error_create(const char *message, size_t message_length) {
@@ -168,12 +165,12 @@ static unique_ptr<TableRef> VortexScanReplacement(ClientContext &context,
     auto table_function = make_uniq<TableFunctionRef>();
 
     vector<unique_ptr<ParsedExpression>> children(1);
-    children[0] = make_uniq<ConstantExpression>(Value(table_name));
+    children[0] = ConstantExpression::String(table_name);
     table_function->function = make_uniq<FunctionExpression>("read_vortex", std::move(children));
 
     if (!FileSystem::HasGlob(table_name)) {
         auto &fs = FileSystem::GetFileSystem(context);
-        table_function->alias = fs.ExtractBaseName(table_name);
+        table_function->alias = Identifier(fs.ExtractBaseName(table_name));
     }
 
     return table_function;
@@ -197,18 +194,23 @@ extern "C" duckdb_state duckdb_vx_register_scan_replacement(duckdb_database duck
 
 // buffer_ptr is shared_ptr, two pointers long, but duckdb_vx_reusable_dict is
 // one pointer long, so we need a wrapper.
-using Buffer = buffer_ptr<VectorChildBuffer>;
+using Buffer = buffer_ptr<DictionaryEntry>;
 struct ReusableDict {
     Buffer buffer;
     ReusableDict(Buffer buffer) : buffer(std::move(buffer)) {
     }
 };
 
-extern "C" duckdb_vx_reusable_dict duckdb_vx_reusable_dict_create(duckdb_logical_type ffi_type, idx_t size) {
-    const LogicalType &type = *reinterpret_cast<LogicalType *>(ffi_type);
-    auto buffer = DictionaryVector::CreateReusableDictionary(type, size);
-    auto ptr = std::make_unique<ReusableDict>(std::move(buffer));
-    return reinterpret_cast<duckdb_vx_reusable_dict>(ptr.release());
+extern "C" duckdb_vx_reusable_dict
+duckdb_vx_reusable_dict_create(duckdb_logical_type ffi_type, idx_t size, duckdb_vx_error *error_out) {
+    duckdb_vx_reusable_dict result = nullptr;
+    TryWrap(error_out, [&]() {
+        const LogicalType &type = *reinterpret_cast<LogicalType *>(ffi_type);
+        auto buffer = DictionaryVector::CreateReusableDictionary(type, size);
+        auto ptr = std::make_unique<ReusableDict>(std::move(buffer));
+        result = reinterpret_cast<duckdb_vx_reusable_dict>(ptr.release());
+    });
+    return result;
 }
 
 extern "C" void duckdb_vx_reusable_dict_destroy(duckdb_vx_reusable_dict *dict) {
@@ -229,13 +231,17 @@ extern "C" void duckdb_vx_reusable_dict_set_vector(duckdb_vx_reusable_dict reusa
     *out_vector = reinterpret_cast<duckdb_vector>(&wrapper->buffer->data);
 }
 
-extern "C" void duckdb_vx_vector_dictionary_reusable(duckdb_vector ffi_vector,
-                                                     duckdb_vx_reusable_dict reusable,
-                                                     duckdb_selection_vector ffi_sel_vec) {
-    auto vector = reinterpret_cast<Vector *>(ffi_vector);
-    auto *wrapper = reinterpret_cast<ReusableDict *>(reusable);
-    auto sel_vec = reinterpret_cast<SelectionVector *>(ffi_sel_vec);
-    vector->Dictionary(wrapper->buffer, *sel_vec);
+extern "C" duckdb_state duckdb_vx_vector_dictionary_reusable(duckdb_vector ffi_vector,
+                                                             duckdb_vx_reusable_dict reusable,
+                                                             duckdb_selection_vector ffi_sel_vec,
+                                                             idx_t sel_count,
+                                                             duckdb_vx_error *error_out) {
+    return TryWrap(error_out, [&]() {
+        auto vector = reinterpret_cast<Vector *>(ffi_vector);
+        auto *wrapper = reinterpret_cast<ReusableDict *>(reusable);
+        auto sel_vec = reinterpret_cast<SelectionVector *>(ffi_sel_vec);
+        vector->Dictionary(wrapper->buffer, *sel_vec, sel_count);
+    });
 }
 
 extern "C" duckdb_value duckdb_vx_value_create_null(duckdb_logical_type ty) {
@@ -270,9 +276,34 @@ extern "C" duckdb_blob duckdb_vx_value_get_geometry(duckdb_value value) {
     return {buf, size};
 }
 
+extern "C" idx_t duckdb_vx_value_get_array_size(duckdb_value value) {
+    if (value == nullptr) {
+        return 0;
+    }
+    const auto val = reinterpret_cast<Value *>(value);
+    if (val->type().id() != LogicalTypeId::ARRAY || val->IsNull()) {
+        return 0;
+    }
+    return ArrayValue::GetChildren(*val).size();
+}
+
+extern "C" duckdb_value duckdb_vx_value_get_array_child(duckdb_value value, idx_t index) {
+    if (value == nullptr) {
+        return nullptr;
+    }
+    const auto val = reinterpret_cast<Value *>(value);
+    if (val->type().id() != LogicalTypeId::ARRAY || val->IsNull()) {
+        return nullptr;
+    }
+    const auto &children = ArrayValue::GetChildren(*val);
+    if (index >= children.size()) {
+        return nullptr;
+    }
+    auto child = make_uniq<Value>(children[index]);
+    return reinterpret_cast<duckdb_value>(child.release());
+}
+
 static void VortexOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
-    plan = TryPushdown<CastCollect, CastReplace>(input.context, std::move(plan));
-    plan = TryPushdown<ScalarFnCollect, ScalarFnReplace>(input.context, std::move(plan));
     plan = TryPushdownAggregateFunctions(input.context, std::move(plan));
 }
 

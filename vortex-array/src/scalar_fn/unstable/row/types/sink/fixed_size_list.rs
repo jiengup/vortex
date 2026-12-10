@@ -82,7 +82,10 @@ impl<T: Copy + Default> FillDefault for FixedSizeRows<'_, T> {
 
 /// A fixed-size-list sink whose row width is supplied at dispatch time.
 ///
-/// The row closure must return the [`InitializedRow`] from [`InitializedRow::fill`] on success.
+/// On success the row closure must return the [`InitializedRow`] from [`InitializedRow::fill`],
+/// either directly or in a [`VortexResult`]. A callback that returns an error may leave its row
+/// uninitialized.
+///
 /// The width must fit in the `u32` list size stored by [`FixedSizeListArray`]. A dispatch derives
 /// and validates that physical parameter before calling [`RowVisitor::visit_into`].
 ///
@@ -126,7 +129,6 @@ unsafe impl<T: OutputElement + Copy + Default> OutputSink for FixedSizeListSink<
         let width = *params;
         let element_capacity = rows.checked_mul(width).ok_or_else(|| {
             vortex_err!(
-                InvalidArgument:
                 "fixed-size-list sink capacity must fit in usize, got {rows} rows with width {width}"
             )
         })?;

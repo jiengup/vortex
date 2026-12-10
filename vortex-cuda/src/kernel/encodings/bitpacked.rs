@@ -5,10 +5,6 @@ use std::fmt::Debug;
 use std::ops::Range;
 
 use async_trait::async_trait;
-use cudarc::driver::CudaFunction;
-use cudarc::driver::DeviceRepr;
-use cudarc::driver::LaunchConfig;
-use cudarc::driver::PushKernelArg;
 use tracing::instrument;
 use vortex::array::ArrayRef;
 use vortex::array::ArrayVTable;
@@ -33,11 +29,17 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
+use vortex_cuda_driver::CudaFunction;
+use vortex_cuda_driver::DeviceRepr;
+use vortex_cuda_driver::LaunchConfig;
+use vortex_cuda_driver::PushKernelArg;
 
 use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
+use crate::CudaReadGuards;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
+use crate::kernel::checked_grid_dim_x;
 use crate::kernel::patches::build_gpu_patches;
 use crate::kernel::patches::types::load_device_patches;
 use crate::kernel::patches::types::slice_device_patches;
@@ -150,7 +152,7 @@ pub fn bitpacked_cuda_kernel(
 
 pub fn bitpacked_cuda_launch_config(output_width: usize, len: usize) -> VortexResult<LaunchConfig> {
     let thread_count = bitpacked_thread_count(output_width);
-    let num_blocks = u32::try_from(len.div_ceil(1024))?;
+    let num_blocks = checked_grid_dim_x(len.div_ceil(1024))?;
     Ok(LaunchConfig {
         grid_dim: (num_blocks, 1, 1),
         block_dim: (thread_count, 1, 1),
@@ -184,7 +186,7 @@ where
     vortex_ensure!(len > 0, "Non empty array");
     let offset = offset as usize;
 
-    let device_input = ctx.ensure_on_device(packed).await?;
+    let device_input = ctx.ensure_on_device(packed)?;
 
     // Get CUDA view of input
     let input_view = device_input.cuda_view::<A::Physical>()?;
@@ -202,28 +204,27 @@ where
     let device_patches = if let Some(patches) = patches {
         let mut device_patches = load_device_patches(&patches, ctx).await?;
         if let Some(range) = patch_range {
-            slice_device_patches(&patches, range, &mut device_patches);
+            slice_device_patches(range, &mut device_patches);
         }
         Some(device_patches)
     } else {
         None
     };
 
-    let patches_arg = build_gpu_patches(device_patches.as_ref())?;
+    let stream = ctx.stream().clone();
+    let mut guards = CudaReadGuards::new();
+    let patches_arg = build_gpu_patches(device_patches.as_ref(), &stream, &mut guards)?;
 
-    ctx.launch_kernel_config(&cuda_function, config, output_len, |args| {
+    let launch_result = ctx.launch_kernel_config(&cuda_function, config, output_len, |args| {
         args.arg(&input_view)
             .arg(&mut output_slice)
             .arg(&reference)
             .arg(&patches_arg);
-    })?;
+    });
+    guards.finish_after(launch_result, "BitPacked patch buffers")?;
+    drop(device_patches);
 
-    // Patch-free decodes need no host synchronization.
-    if device_patches.is_some() {
-        ctx.synchronize_stream()?;
-    }
-
-    let output_buf = CudaDeviceBuffer::new(output_slice);
+    let output_buf = CudaDeviceBuffer::new(output_slice)?;
     let output_handle =
         BufferHandle::new_device(output_buf.slice_typed::<A>(offset..(offset + len)));
 
@@ -237,34 +238,41 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use futures::executor::block_on;
     use rstest::rstest;
     use vortex::array::IntoArray;
     use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::arrays::slice::SliceKernel;
     use vortex::array::assert_arrays_eq;
     use vortex::array::dtype::NativePType;
+    use vortex::array::optimizer::ArrayOptimizer;
     use vortex::array::validity::Validity::NonNullable;
     use vortex::buffer::Buffer;
     use vortex::buffer::buffer;
     use vortex::encodings::fastlanes::BitPackedArrayExt;
     use vortex::error::VortexExpect;
+    use vortex::session::VortexSession;
     use vortex_array::VortexSessionExecute;
 
     use super::*;
     use crate::CanonicalCudaExt;
     use crate::session::CudaSession;
 
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
     #[rstest]
     #[case::u8((0u8..128u8).cycle().take(2048), 6)]
-    #[case::u32((0u16..128u16).cycle().take(2048), 6)]
-    #[case::u16((0u32..128u32).cycle().take(2048), 6)]
-    #[case::u16((0u64..128u64).cycle().take(2048), 6)]
+    #[case::u16((0u16..128u16).cycle().take(2048), 6)]
+    #[case::u32((0u32..128u32).cycle().take(2048), 6)]
+    #[case::u64((0u64..128u64).cycle().take(2048), 6)]
     #[crate::test]
     fn test_patched<T: NativePType>(
         #[case] iter: impl Iterator<Item = T>,
         #[case] bw: u8,
     ) -> VortexResult<()> {
-        let mut ctx = vortex_array::array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
 
@@ -279,7 +287,7 @@ mod tests {
                 .execute(bp_with_patches.clone().into_array(), &mut cuda_ctx)
                 .await
                 .vortex_expect("GPU decompression failed")
-                .into_host()
+                .into_host(cuda_ctx.execution_ctx())
                 .await
                 .map(|a| a.into_array())
         })?;
@@ -291,7 +299,7 @@ mod tests {
 
     #[crate::test]
     fn test_patches() -> VortexResult<()> {
-        let mut ctx = vortex_array::array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
 
@@ -309,7 +317,7 @@ mod tests {
                 .execute(bp_with_patches.clone().into_array(), &mut cuda_ctx)
                 .await
                 .vortex_expect("GPU decompression failed")
-                .into_host()
+                .into_host(cuda_ctx.execution_ctx())
                 .await
                 .map(|a| a.into_array())
         })?;
@@ -329,7 +337,7 @@ mod tests {
     #[case::bw_7(7)]
     #[crate::test]
     fn test_cuda_bitunpack_u8(#[case] bit_width: u8) -> VortexResult<()> {
-        let mut ctx = vortex_array::array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
 
@@ -349,7 +357,7 @@ mod tests {
                 .execute(bitpacked_array.clone().into_array(), &mut cuda_ctx)
                 .await
                 .vortex_expect("GPU decompression failed")
-                .into_host()
+                .into_host(cuda_ctx.execution_ctx())
                 .await
                 .map(|a| a.into_array())
         })?;
@@ -377,7 +385,7 @@ mod tests {
     #[case::bw_15(15)]
     #[crate::test]
     fn test_cuda_bitunpack_u16(#[case] bit_width: u8) -> VortexResult<()> {
-        let mut ctx = vortex_array::array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
 
@@ -397,7 +405,7 @@ mod tests {
                 .execute(bitpacked_array.clone().into_array(), &mut cuda_ctx)
                 .await
                 .vortex_expect("GPU decompression failed")
-                .into_host()
+                .into_host(cuda_ctx.execution_ctx())
                 .await
                 .map(|a| a.into_array())
         })?;
@@ -441,7 +449,7 @@ mod tests {
     #[case::bw_31(31)]
     #[crate::test]
     fn test_cuda_bitunpack_u32(#[case] bit_width: u8) -> VortexResult<()> {
-        let mut ctx = vortex_array::array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
 
@@ -461,7 +469,7 @@ mod tests {
                 .execute(bitpacked_array.clone().into_array(), &mut cuda_ctx)
                 .await
                 .vortex_expect("GPU decompression failed")
-                .into_host()
+                .into_host(cuda_ctx.execution_ctx())
                 .await
                 .map(|a| a.into_array())
         })?;
@@ -537,7 +545,7 @@ mod tests {
     #[case::bw_63(63)]
     #[crate::test]
     fn test_cuda_bitunpack_u64(#[case] bit_width: u8) -> VortexResult<()> {
-        let mut ctx = vortex_array::array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
 
@@ -557,7 +565,7 @@ mod tests {
                 .execute(bitpacked_array.clone().into_array(), &mut cuda_ctx)
                 .await
                 .vortex_expect("GPU decompression failed")
-                .into_host()
+                .into_host(cuda_ctx.execution_ctx())
                 .await
                 .map(|a| a.into_array())
         })?;
@@ -575,7 +583,7 @@ mod tests {
         #[case] slice_start: usize,
         #[case] slice_end: usize,
     ) -> VortexResult<()> {
-        let mut ctx = vortex_array::array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let bit_width = 32;
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
@@ -597,7 +605,7 @@ mod tests {
                 .execute(sliced_array.clone(), &mut cuda_ctx)
                 .await
                 .vortex_expect("GPU decompression failed")
-                .into_host()
+                .into_host(cuda_ctx.execution_ctx())
                 .await
                 .map(|a| a.into_array())
         })?;
@@ -612,7 +620,6 @@ mod tests {
     #[case::mid_chunk(Some(67..3969), 3902, Some(67..3969), 67, 4096 * 9 / 8)]
     #[case::chunk_aligned(Some(1024..3072), 2048, Some(1024..3072), 0, 2048 * 9 / 8)]
     #[case::tail_chunk(Some(3000..4096), 1096, Some(3000..4096), 952, 2048 * 9 / 8)]
-    #[crate::test]
     fn test_bitunpack_try_specialize_slices(
         #[case] range: Option<Range<usize>>,
         #[case] expected_len: usize,
@@ -620,7 +627,7 @@ mod tests {
         #[case] expected_offset: u16,
         #[case] expected_packed_len: usize,
     ) -> VortexResult<()> {
-        let mut ctx = vortex_array::array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let values = PrimitiveArray::new(
             (0u16..4096)
                 .map(|i| if i % 1000 == 0 { 600 } else { i % 512 })
@@ -652,7 +659,7 @@ mod tests {
     /// offset_within_chunk.
     #[crate::test]
     fn test_cuda_bitunpack_sliced_patches_offset_within_chunk() -> VortexResult<()> {
-        let mut ctx = vortex_array::array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
 
@@ -675,7 +682,7 @@ mod tests {
                 .execute(sliced_array.clone(), &mut cuda_ctx)
                 .await
                 .vortex_expect("GPU decompression failed")
-                .into_host()
+                .into_host(cuda_ctx.execution_ctx())
                 .await
                 .map(|a| a.into_array())
         })?;
@@ -688,7 +695,7 @@ mod tests {
     /// Test slicing a bitpacked array multiple times, accumulating offset_within_chunk.
     #[crate::test]
     fn test_cuda_bitunpack_double_sliced_patches() -> VortexResult<()> {
-        let mut ctx = vortex_array::array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
 
@@ -716,14 +723,16 @@ mod tests {
         // Second slice (relative to first): drop patch at original index 100.
         // The second slice's range is kept wide enough that num_blocks still
         // covers every chunk in the packed buffer.
-        let second_slice = first_slice.slice(50..2900)?;
+        let second_slice = first_slice
+            .slice(50..2900)?
+            .optimize_ctx(cuda_ctx.execution_ctx())?;
 
         let gpu_result = block_on(async {
             BitPackedExecutor
                 .execute(second_slice.clone(), &mut cuda_ctx)
                 .await
                 .vortex_expect("GPU decompression failed")
-                .into_host()
+                .into_host(cuda_ctx.execution_ctx())
                 .await
                 .map(|a| a.into_array())
         })?;
@@ -736,7 +745,7 @@ mod tests {
     /// Test slicing to skip an entire chunk's worth of patches.
     #[crate::test]
     fn test_cuda_bitunpack_sliced_skip_first_chunk_patches() -> VortexResult<()> {
-        let mut ctx = vortex_array::array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
 
@@ -769,13 +778,106 @@ mod tests {
                 .execute(sliced_array.clone(), &mut cuda_ctx)
                 .await
                 .vortex_expect("GPU decompression failed")
-                .into_host()
+                .into_host(cuda_ctx.execution_ctx())
                 .await
                 .map(|a| a.into_array())
         })?;
 
         assert_arrays_eq!(sliced_array, gpu_result, &mut ctx);
 
+        Ok(())
+    }
+
+    /// Decode a lazy slice of a BitPacked array whose patches were already sliced on the CPU,
+    /// exercising `load_device_patches` + `slice_device_patches` end to end on CUDA.
+    #[rstest]
+    #[case::same_chunk_nonzero_within(100..3000, 150..800)]
+    #[case::cross_chunk_nonzero_base_and_within(1200..4500, 1000..2200)]
+    #[case::cross_chunk_aligned_boundary(1200..4500, 848..1872)]
+    #[crate::test]
+    fn test_cuda_bitunpack_gpu_slice_of_cpu_sliced_patches(
+        #[case] cpu_range: Range<usize>,
+        #[case] gpu_range: Range<usize>,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
+            .vortex_expect("failed to create execution context");
+
+        let patch_positions = [
+            50usize, 200, 900, 1050, 1500, 1900, 2100, 2600, 3100, 4100, 4900,
+        ];
+        let values: Buffer<u32> = (0u32..5120)
+            .map(|i| {
+                if patch_positions.contains(&(i as usize)) {
+                    1000 + i
+                } else {
+                    i % 512
+                }
+            })
+            .collect();
+        let bitpacked = BitPacked::encode(
+            &PrimitiveArray::new(values, NonNullable).into_array(),
+            9,
+            &mut ctx,
+        )?;
+
+        // First slice pushed into BitPacked on CPU so its Patches have nonzero offset / base.
+        let cpu_sliced =
+            <BitPacked as SliceKernel>::slice(bitpacked.as_view(), cpu_range, &mut ctx)?
+                .vortex_expect("BitPacked SliceKernel should slice patched array");
+        let cpu_bp = cpu_sliced.as_::<BitPacked>();
+        let cpu_patches = cpu_bp
+            .patches()
+            .vortex_expect("CPU-sliced BitPacked should retain patches");
+        assert!(cpu_patches.offset() > 0);
+        assert!(cpu_patches.offset_within_chunk().unwrap_or_default() > 0);
+
+        // Second slice stays lazy so BitPackedExecutor routes it through slice_device_patches.
+        let gpu_sliced = cpu_sliced.slice(gpu_range)?;
+
+        let gpu_result = block_on(async {
+            BitPackedExecutor
+                .execute(gpu_sliced.clone(), &mut cuda_ctx)
+                .await
+                .vortex_expect("GPU decompression failed")
+                .into_host(cuda_ctx.execution_ctx())
+                .await
+                .map(|a| a.into_array())
+        })?;
+
+        assert_arrays_eq!(gpu_result, gpu_sliced, &mut ctx);
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::empty(32, 0, Ok((0, 32)))]
+    #[case::single_chunk_u32(32, 1024, Ok((1, 32)))]
+    #[case::single_chunk_u64(64, 1024, Ok((1, 16)))]
+    #[case::u32_max_elements(32, u32::MAX as usize, Ok((4_194_304, 32)))]
+    #[cfg_attr(
+        target_pointer_width = "64",
+        case::max_grid_dim(32, (i32::MAX as usize) * 1024, Ok((i32::MAX as u32, 32)))
+    )]
+    #[cfg_attr(
+        target_pointer_width = "64",
+        case::over_max_grid_dim(32, (i32::MAX as usize) * 1024 + 1, Err(()))
+    )]
+    fn test_bitpacked_cuda_launch_config_grid_bounds(
+        #[case] output_width: usize,
+        #[case] len: usize,
+        #[case] expected: Result<(u32, u32), ()>,
+    ) -> VortexResult<()> {
+        let actual = bitpacked_cuda_launch_config(output_width, len);
+        match expected {
+            Ok((blocks, threads)) => {
+                let config = actual?;
+                assert_eq!(config.grid_dim, (blocks, 1, 1));
+                assert_eq!(config.block_dim, (threads, 1, 1));
+                assert_eq!(config.shared_mem_bytes, 0);
+            }
+            Err(()) => assert!(actual.is_err()),
+        }
         Ok(())
     }
 }

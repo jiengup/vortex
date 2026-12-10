@@ -7,17 +7,17 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::PValue;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
-use vortex_array::scalar_fn::fns::between::BetweenKernel;
-use vortex_array::scalar_fn::fns::between::BetweenOptions;
-use vortex_array::scalar_fn::fns::between::StrictComparison;
 use vortex_buffer::BitBuffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_functions::between::BetweenKernel;
+use vortex_functions::between::BetweenOptions;
+use vortex_functions::between::StrictComparison;
+use vortex_functions::builtins::ArrayFunctions;
 
 use crate::DecimalByteParts;
 use crate::decimal_byte_parts::DecimalBytePartsArraySlotsExt;
@@ -116,24 +116,25 @@ mod tests {
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
-    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::Nullability;
     use vortex_array::scalar::DecimalValue;
     use vortex_array::scalar::Scalar;
-    use vortex_array::scalar_fn::fns::between::BetweenOptions;
-    use vortex_array::scalar_fn::fns::between::StrictComparison;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_functions::between::BetweenOptions;
+    use vortex_functions::between::StrictComparison;
+    use vortex_functions::builtins::ArrayFunctions;
     use vortex_session::VortexSession;
 
     use crate::DecimalByteParts;
     use crate::decimal_byte_parts::testing::i128_parts;
+    use crate::decimal_byte_parts::testing::widen_msp;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        let session = vortex_array::array_session();
+        let session = VortexSession::empty();
         crate::initialize(&session);
         session
     });
@@ -164,17 +165,21 @@ mod tests {
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let decimal_dtype = DecimalDType::new(10, 2);
-        let values = [100i32, 200, 300, 400, 500];
+        let values = buffer![100i32, 200, 300, 400, 500];
         let validity = Validity::from_iter([true, false, true, true, true]);
         let parts = DecimalByteParts::try_new(
-            PrimitiveArray::new(buffer![100i32, 200, 300, 400, 500], validity.clone()).into_array(),
+            widen_msp(
+                PrimitiveArray::new(values.clone(), validity.clone()).into_array(),
+                decimal_dtype,
+            )?,
             decimal_dtype,
         )?
         .into_array();
         let canonical = DecimalArray::new(
-            Buffer::from_iter(values.iter().map(|v| *v as i128)),
+            Buffer::from_iter(values.into_iter().map(i64::from)),
             decimal_dtype,
             validity,
+            &mut ctx,
         )
         .into_array();
 
@@ -182,12 +187,8 @@ mod tests {
         let upper = bound(400, decimal_dtype, parts.len());
         let options = opts(lower_strict, upper_strict);
 
-        let expected = canonical
-            .between(lower.clone(), upper.clone(), options.clone())?
-            .execute::<BoolArray>(&mut ctx)?;
-        let actual = parts
-            .between(lower, upper, options)?
-            .execute::<BoolArray>(&mut ctx)?;
+        let expected = canonical.between(lower.clone(), upper.clone(), options.clone())?;
+        let actual = parts.between(lower, upper, options)?;
         assert_arrays_eq!(actual, expected, &mut ctx);
         Ok(())
     }
@@ -207,17 +208,17 @@ mod tests {
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let decimal_dtype = DecimalDType::new(38, 2);
-        let parts =
-            DecimalByteParts::try_new(buffer![100i32, 200, 400].into_array(), decimal_dtype)?
-                .into_array();
+        let parts = DecimalByteParts::try_new(
+            widen_msp(buffer![100i32, 200, 400].into_array(), decimal_dtype)?,
+            decimal_dtype,
+        )?
+        .into_array();
 
-        let actual = parts
-            .between(
-                bound(lower, decimal_dtype, 3),
-                bound(upper, decimal_dtype, 3),
-                opts(StrictComparison::NonStrict, StrictComparison::NonStrict),
-            )?
-            .execute::<BoolArray>(&mut ctx)?;
+        let actual = parts.between(
+            bound(lower, decimal_dtype, 3),
+            bound(upper, decimal_dtype, 3),
+            opts(StrictComparison::NonStrict, StrictComparison::NonStrict),
+        )?;
         assert_arrays_eq!(actual, BoolArray::from_iter(expected), &mut ctx);
         Ok(())
     }
@@ -227,18 +228,19 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let decimal_dtype = DecimalDType::new(38, 2);
         let parts = DecimalByteParts::try_new(
-            PrimitiveArray::from_option_iter([Some(100i32), None, Some(400)]).into_array(),
+            widen_msp(
+                PrimitiveArray::from_option_iter([Some(100i32), None, Some(400)]).into_array(),
+                decimal_dtype,
+            )?,
             decimal_dtype,
         )?
         .into_array();
 
-        let actual = parts
-            .between(
-                bound(i32::MAX as i128 + 1, decimal_dtype, 3),
-                bound(i32::MAX as i128 + 2, decimal_dtype, 3),
-                opts(StrictComparison::NonStrict, StrictComparison::NonStrict),
-            )?
-            .execute::<BoolArray>(&mut ctx)?;
+        let actual = parts.between(
+            bound(i32::MAX as i128 + 1, decimal_dtype, 3),
+            bound(i32::MAX as i128 + 2, decimal_dtype, 3),
+            opts(StrictComparison::NonStrict, StrictComparison::NonStrict),
+        )?;
         let expected = BoolArray::from_iter([Some(false), None, Some(false)]);
         assert_arrays_eq!(actual, expected, &mut ctx);
         Ok(())
@@ -251,13 +253,11 @@ mod tests {
         let parts = i128_parts(values, Validity::NonNullable).into_array();
         let decimal_dtype = *parts.dtype().as_decimal_opt().unwrap();
 
-        let actual = parts
-            .between(
-                bound(5, decimal_dtype, 4),
-                bound(1i128 << 70, decimal_dtype, 4),
-                opts(StrictComparison::NonStrict, StrictComparison::Strict),
-            )?
-            .execute::<BoolArray>(&mut ctx)?;
+        let actual = parts.between(
+            bound(5, decimal_dtype, 4),
+            bound(1i128 << 70, decimal_dtype, 4),
+            opts(StrictComparison::NonStrict, StrictComparison::Strict),
+        )?;
         let expected = BoolArray::from_iter([false, false, true, false]);
         assert_arrays_eq!(actual, expected, &mut ctx);
         Ok(())

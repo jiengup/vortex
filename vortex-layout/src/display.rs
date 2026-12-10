@@ -114,6 +114,15 @@ pub struct DisplayLayoutTree {
     verbose: bool,
 }
 
+/// Displays the layout-specific data of a layout, as `metadata_fmt` formats it.
+struct MetadataDisplay<'a>(&'a LayoutRef);
+
+impl std::fmt::Display for MetadataDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.metadata_fmt(f)
+    }
+}
+
 impl DisplayLayoutTree {
     /// Create a new display tree without pre-fetched segment buffer sizes.
     pub fn new(layout: LayoutRef, verbose: bool) -> Self {
@@ -137,11 +146,11 @@ impl DisplayLayoutTree {
             node_parts.push(format!("children: {}", nchildren));
         }
 
-        // Add metadata and row count if verbose
+        // Add the layout's own description and row count if verbose
         if self.verbose {
-            let metadata = layout.metadata();
+            let metadata = MetadataDisplay(&layout).to_string();
             if !metadata.is_empty() {
-                node_parts.push(format!("metadata: {} bytes", metadata.len()));
+                node_parts.push(format!("metadata: {metadata}"));
             }
             node_parts.push(format!("rows: {}", layout.row_count()));
         }
@@ -337,8 +346,8 @@ mod tests {
                     let expected = "\
 vortex.struct, dtype: {numbers=i64?, strings=utf8}, children: 2, rows: 5
 ├── numbers: vortex.chunked, dtype: i64?, children: 1, rows: 5
-│   └── [0]: vortex.flat, dtype: i64?, metadata: 171 bytes, rows: 5, segment 0, buffers=[40B, 1B], total=41B
-└── strings: vortex.flat, dtype: utf8, metadata: 110 bytes, rows: 5, segment 1, buffers=[43B, 80B], total=123B
+│   └── [0]: vortex.flat, dtype: i64?, rows: 5, segment 0, buffers=[40B, 1B], total=41B
+└── strings: vortex.flat, dtype: utf8, rows: 5, segment 1, buffers=[43B, 80B], total=123B
 ";
                     assert_eq!(output, expected);
                 })
@@ -459,7 +468,7 @@ vortex.flat, dtype: i32?, segment 0, buffers=[20B], total=20B
     #[test]
     fn test_display_tree_without_inline_node() {
         if std::env::var("NEXTEST_RUN_ID").is_ok() {
-            temp_env::with_var("FLAT_LAYOUT_INLINE_ARRAY_NODE", Some("1"), || {
+            temp_env::with_var("FLAT_LAYOUT_INLINE_ARRAY_NODE", None::<&str>, || {
                 let ctx = ArrayContext::empty();
                 let segments = Arc::new(TestSegments::default());
                 let (ptr, eof) = SequenceId::root().split();
@@ -480,11 +489,11 @@ vortex.flat, dtype: i32?, segment 0, buffers=[20B], total=20B
                         .unwrap()
                 });
 
-                // Test display_tree exact output (with inline array_tree enabled by env var from other test)
+                // Without inline metadata or a segment source, only the segment ID is available.
                 assert_eq!(
                     layout.display_tree().to_string(),
                     "\
-vortex.flat, dtype: i64, segment 0, buffers=[24B], total=24B
+vortex.flat, dtype: i64, segment: 0
 "
                 );
             })

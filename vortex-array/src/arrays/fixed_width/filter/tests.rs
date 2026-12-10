@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
 
 use rstest::rstest;
@@ -8,12 +9,12 @@ use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::buffer;
 use vortex_mask::Mask;
+use vortex_session::VortexSession;
 
 use super::filter_records;
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
-use crate::array_session;
 use crate::arrays::DecimalArray;
 use crate::arrays::PrimitiveArray;
 use crate::compute::conformance::filter::LARGE_SIZE;
@@ -24,6 +25,8 @@ use crate::dtype::i256;
 use crate::memory::test_allocator::counting_allocator;
 use crate::validity::Validity;
 
+static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
 #[test]
 fn filter_fallback_width_records() {
     let Mask::Values(mask) = Mask::from_iter([true, false, true, false]) else {
@@ -33,13 +36,16 @@ fn filter_fallback_width_records() {
 
     // A uniquely owned buffer takes the in-place `copy_within` path.
     let owned = Buffer::from_iter(0u8..12);
+    let original_ptr = owned.as_ptr();
     let filtered = filter_records(owned, 3, &mask, BufferAllocatorRef::static_ref());
+    assert_eq!(filtered.as_ptr(), original_ptr);
     assert_eq!(filtered.as_slice(), &expected);
 
     // Retaining a second reference forces the copying path instead.
     let shared = Buffer::from_iter(0u8..12);
-    let _retained = shared.clone();
+    let retained = shared.clone();
     let filtered = filter_records(shared, 3, &mask, BufferAllocatorRef::static_ref());
+    assert_eq!(retained.as_slice(), &(0u8..12).collect::<Vec<_>>());
     assert_eq!(filtered.as_slice(), &expected);
 }
 
@@ -67,37 +73,22 @@ fn filter_records_use_execution_allocator() {
 ).into_array())]
 #[case::primitive_large(PrimitiveArray::from_iter(0..LARGE_SIZE as u32).into_array())]
 #[case::primitive_medium(PrimitiveArray::from_iter(0..MEDIUM_SIZE as i64).into_array())]
-#[case::decimal_i8(DecimalArray::new(
-    buffer![1i8, 2, 3, 4, 5],
-    DecimalDType::new(2, 0),
-    Validity::NonNullable,
-).into_array())]
-#[case::decimal_i32(DecimalArray::new(
-    buffer![123i32, 456, -123, 0, 999],
-    DecimalDType::new(8, 2),
-    Validity::NonNullable,
-).into_array())]
-#[case::decimal_i64(DecimalArray::new(
-    buffer![12345i64, 67890, -12345, 0, 99999],
-    DecimalDType::new(18, 2),
-    Validity::NonNullable,
-).into_array())]
+#[case::decimal_i8(DecimalArray::from_iter([1i8, 2, 3, 4, 5], DecimalDType::new(2, 0)).into_array())]
+#[case::decimal_i32(DecimalArray::from_iter([123i32, 456, -123, 0, 999], DecimalDType::new(8, 2)).into_array())]
+#[case::decimal_i64(DecimalArray::from_iter([12345i64, 67890, -12345, 0, 99999], DecimalDType::new(18, 2)).into_array())]
 #[case::decimal_i128(DecimalArray::new(
     buffer![12345i128, 67890, -12345, 0, 99999],
     DecimalDType::new(38, 4),
     Validity::from_iter([true, false, true, true, false]),
+    &mut SESSION.create_execution_ctx(),
 ).into_array())]
-#[case::decimal_i256(DecimalArray::new(
-    buffer![
+#[case::decimal_i256(DecimalArray::from_iter([
         i256::from_i128(12345),
         i256::from_i128(67890),
         i256::from_i128(-12345),
         i256::ZERO,
         i256::from_i128(99999),
-    ],
-    DecimalDType::new(76, 4),
-    Validity::NonNullable,
-).into_array())]
+    ], DecimalDType::new(76, 4)).into_array())]
 fn fixed_width_filter_conformance(#[case] array: ArrayRef) {
-    test_filter_conformance(&array, &mut array_session().create_execution_ctx());
+    test_filter_conformance(&array, &mut SESSION.create_execution_ctx());
 }

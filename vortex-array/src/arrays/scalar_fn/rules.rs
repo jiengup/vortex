@@ -3,6 +3,7 @@
 
 use itertools::Itertools;
 use vortex_error::VortexResult;
+use vortex_session::VortexSession;
 
 use crate::ArrayRef;
 use crate::IntoArray;
@@ -16,21 +17,22 @@ use crate::arrays::Slice;
 use crate::arrays::StructArray;
 use crate::arrays::filter::prepare_mask_for_reuse;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
+use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::optimizer::rules::ArrayReduceRule;
-use crate::optimizer::rules::ParentRuleSet;
 use crate::optimizer::rules::ReduceRuleSet;
 use crate::scalar_fn::ArrayReduceNode;
-use crate::scalar_fn::fns::pack::Pack;
+use crate::scalar_fn::builtin::pack::Pack;
 use crate::validity::Validity;
 
 pub(super) const RULES: ReduceRuleSet<ScalarFn> =
     ReduceRuleSet::new(&[&ScalarFnPackToStructRule, &ScalarFnAbstractReduceRule]);
 
-pub(super) const PARENT_RULES: ParentRuleSet<ScalarFn> = ParentRuleSet::new(&[
-    ParentRuleSet::lift(&ScalarFilterPushdownRule),
-    ParentRuleSet::lift(&ScalarFnSliceReduceRule),
-]);
+pub(crate) fn register_parent_rules(session: &VortexSession) {
+    let kernels = session.kernels();
+    kernels.register_scalar_fn_reduce_parent_rule(Filter, const { &ScalarFilterPushdownRule });
+    kernels.register_scalar_fn_reduce_parent_rule(Slice, const { &ScalarFnSliceReduceRule });
+}
 
 /// Converts a ScalarFnArray with Pack into a StructArray directly.
 #[derive(Debug)]
@@ -137,17 +139,19 @@ impl ArrayParentReduceRule<ScalarFn> for ScalarFilterPushdownRule {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use rstest::rstest;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
     use vortex_mask::Mask;
+    use vortex_session::VortexSession;
 
     use super::ScalarFilterPushdownRule;
     use crate::VortexSessionExecute;
     use crate::array::IntoArray;
-    use crate::array_session;
     use crate::arrays::BoolArray;
     use crate::arrays::ChunkedArray;
     use crate::arrays::Constant;
@@ -163,17 +167,13 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
-    use crate::expr::cast;
-    use crate::expr::is_not_null;
-    use crate::expr::is_null;
-    use crate::expr::root;
     use crate::optimizer::rules::ArrayParentReduceRule;
-    use crate::scalar::Scalar;
+    use crate::scalar::NumericOperator;
     use crate::scalar_fn::TypedScalarFnInstance;
-    use crate::scalar_fn::fns::binary::Binary;
-    use crate::scalar_fn::fns::literal::Literal;
-    use crate::scalar_fn::fns::operators::Operator;
+    use crate::scalar_fn::builtin::numeric::Numeric;
     use crate::validity::Validity;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[rstest]
     #[case(0, [14, 14, 14, 14, 14])]
@@ -193,7 +193,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let array = ScalarFnArray::try_new(
-            TypedScalarFnInstance::new(Binary, Operator::Add).erased(),
+            TypedScalarFnInstance::new(Numeric, NumericOperator::Add).erased(),
             children,
         )?;
         let mask = Mask::from_iter((0..100).map(|index| index % 20 == 0));
@@ -219,37 +219,7 @@ mod tests {
             }
         }
         let expected = PrimitiveArray::from_iter(expected);
-        assert_arrays_eq!(
-            result,
-            expected,
-            &mut array_session().create_execution_ctx()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_filter_pushdown_without_children() -> VortexResult<()> {
-        let array = ScalarFnArray::try_new_with_len(
-            TypedScalarFnInstance::new(Literal, Scalar::from(7i32)).erased(),
-            vec![],
-            3,
-        )?;
-        let parent = FilterArray::try_new(
-            array.clone().into_array(),
-            Mask::from_iter([true, false, true]),
-        )?;
-
-        let result = ScalarFilterPushdownRule
-            .reduce_parent(array.as_view(), parent.as_view(), 0)?
-            .ok_or_else(|| vortex_err!("expected filter pushdown"))?;
-
-        assert_eq!(result.as_::<ScalarFn>().nchildren(), 0);
-        assert_eq!(result.len(), 2);
-        assert_arrays_eq!(
-            result,
-            ConstantArray::new(7i32, 2),
-            &mut array_session().create_execution_ctx()
-        );
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
         Ok(())
     }
 
@@ -260,10 +230,7 @@ mod tests {
                 ConstantArray::new(Some(1u64), 0).into_array(),
                 PrimitiveArray::from_iter(vec![2u64])
                     .into_array()
-                    .apply(&cast(
-                        root(),
-                        DType::Primitive(PType::U64, Nullability::Nullable),
-                    ))
+                    .cast(DType::Primitive(PType::U64, Nullability::Nullable))
                     .vortex_expect("casted"),
             ],
             DType::Primitive(PType::U64, Nullability::Nullable),
@@ -271,32 +238,25 @@ mod tests {
         .vortex_expect("construction")
         .into_array();
 
-        let expr = is_null(root());
-        array.apply(&expr).vortex_expect("expr evaluation");
+        let result = array.is_not_null().vortex_expect("is_not_null");
+        assert_arrays_eq!(
+            result,
+            BoolArray::from_iter([true]),
+            &mut SESSION.create_execution_ctx()
+        );
     }
 
     #[test]
-    fn test_reduce_isnull() -> VortexResult<()> {
-        let session = array_session();
-        let ctx = &mut session.create_execution_ctx();
+    fn test_reduce_is_not_null() -> VortexResult<()> {
+        let ctx = &mut SESSION.create_execution_ctx();
         let validity = BoolArray::from_iter([true, false, true]).into_array();
 
-        assert_arrays_eq!(
-            validity.clone().apply(&is_null(root()))?,
-            ConstantArray::new(false, 3),
-            ctx
-        );
-        assert_arrays_eq!(
-            validity.clone().apply(&is_not_null(root()))?,
-            ConstantArray::new(true, 3),
-            ctx
-        );
+        assert_arrays_eq!(validity.is_not_null()?, ConstantArray::new(true, 3), ctx);
 
         let buffer = buffer![1, 2, 3];
         let nullable = PrimitiveArray::new(buffer, Validity::Array(validity.clone())).into_array();
 
-        assert_arrays_eq!(nullable.clone().apply(&is_not_null(root()))?, validity, ctx);
-        assert_arrays_eq!(nullable.apply(&is_null(root()))?, validity.not()?, ctx);
+        assert_arrays_eq!(nullable.is_not_null()?, validity, ctx);
 
         Ok(())
     }

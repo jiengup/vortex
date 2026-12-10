@@ -77,9 +77,10 @@
 //! [`SliceArray`]: arrays::SliceArray
 //! [`ScalarFnArray`]: arrays::ScalarFnArray
 
-extern crate self as vortex_array;
+#[cfg(not(target_endian = "little"))]
+compile_error!("vortex-array requires a little-endian target");
 
-use std::sync::LazyLock;
+extern crate self as vortex_array;
 
 pub use array::*;
 pub use canonical::*;
@@ -90,17 +91,12 @@ pub use mask_future::*;
 pub use metadata::*;
 pub use smallvec;
 pub use vortex_array_macros::array_slots;
+pub use vortex_buffer::match_each_power_of_two_width;
 use vortex_session::SessionExt;
 use vortex_session::VortexSession;
 use vortex_session::registry::Interner;
 
-use crate::aggregate_fn::session::AggregateFnSession;
-use crate::dtype::session::DTypeSession;
-use crate::memory::MemorySession;
 use crate::optimizer::kernels::KernelSession;
-use crate::scalar_fn::session::ScalarFnSession;
-use crate::session::ArraySession;
-use crate::stats::session::StatsSession;
 
 pub mod aggregate_fn;
 #[doc(hidden)]
@@ -109,6 +105,7 @@ mod trace_macros;
 pub(crate) use trace_macros::trace_op;
 mod array;
 pub mod arrays;
+pub mod block;
 pub mod buffer;
 pub mod builders;
 pub mod builtins;
@@ -116,10 +113,10 @@ mod canonical;
 mod columnar;
 pub mod compute;
 pub mod display;
+mod drop_guard;
 pub mod dtype;
 mod executor;
 pub mod expr;
-mod expression;
 pub mod extension;
 pub mod flatbuffers;
 mod hash;
@@ -132,7 +129,8 @@ pub mod memory;
 mod metadata;
 pub mod normalize;
 pub mod optimizer;
-mod partial_ord;
+#[doc(hidden)]
+pub mod partial_ord;
 pub mod patches;
 pub mod proto;
 pub mod scalar;
@@ -155,37 +153,6 @@ pub fn initialize(session: &VortexSession) {
     if session.get_opt::<KernelSession>().is_some() {
         arrays::initialize(session);
     }
-}
-
-/// Builds a fresh [`VortexSession`] registered with all of vortex-array's built-in session
-/// variables: arrays, dtypes, scalar functions, stats, optimizer kernels, aggregate functions,
-/// and memory.
-///
-/// Each call returns an independent session (with its own registries), so callers may register
-/// additional encodings or kernels into it without affecting any other session. This does not
-/// register file, layout, or runtime state — those live in higher-level crates. Arrow
-/// interoperability lives in the `vortex-arrow` crate, whose session variables are registered
-/// lazily on first use (or eagerly by consumers).
-pub fn array_session() -> VortexSession {
-    VortexSession::empty()
-        .with::<ArraySession>()
-        .with::<KernelSession>()
-        .with::<DTypeSession>()
-        .with::<ScalarFnSession>()
-        .with::<StatsSession>()
-        .with::<AggregateFnSession>()
-        .with::<MemorySession>()
-}
-
-// TODO(ngates): canonicalize doesn't currently take a session, therefore we cannot invoke execute
-//  from the new array encodings to support back-compat for legacy encodings. So we hold a session
-//  here...
-/// Returns the hidden global [`VortexSession`] used as a back-compat shim for code paths that
-/// cannot yet thread an explicit session through.
-#[inline]
-pub fn legacy_session() -> &'static VortexSession {
-    static LEGACY_SESSION: LazyLock<VortexSession> = LazyLock::new(array_session);
-    &LEGACY_SESSION
 }
 
 pub type ArrayContext = Interner;

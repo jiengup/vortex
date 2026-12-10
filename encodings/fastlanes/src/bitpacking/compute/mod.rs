@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::mem::MaybeUninit;
 use std::mem::size_of;
 
 use fastlanes::BitPacking;
-use vortex_array::dtype::NativePType;
-use vortex_buffer::BufferMut;
+use vortex_buffer::filter::ChunkDecoder;
+use vortex_buffer::filter::FILTER_CHUNK_LEN;
+
+use crate::FL_CHUNK_SIZE;
 
 mod between;
 mod cast;
@@ -13,6 +16,8 @@ mod compare;
 mod compare_fused;
 mod filter;
 pub(crate) mod is_constant;
+mod list_contains;
+mod packed_range;
 mod slice;
 mod stream_predicate;
 mod take;
@@ -28,88 +33,80 @@ const fn unpack_chunk_threshold<T>() -> usize {
     }
 }
 
-fn unpack_indices_into<T: NativePType + BitPacking>(
-    output: &mut BufferMut<T>,
+/// The packed FastLanes chunks of a bit-packed array.
+pub(super) struct PackedChunks<'a, T> {
+    packed: &'a [T],
     bit_width: usize,
-    packed: &[T],
-    indices: &[usize],
-) {
-    let output_len = output.len();
-    let destination = &mut output.spare_capacity_mut()[..indices.len()];
+    /// Number of `T` words that hold each packed chunk.
+    packed_chunk_len: usize,
+}
 
-    // SAFETY: `bit_width` comes from validated data and fits `T`.
-    // `packed` contains one complete block, and each index is block-relative.
-    // The destination length equals the index length, and `output` reserves enough space.
-    unsafe {
-        T::unchecked_unpack_indices(bit_width, packed, indices, destination);
-        output.set_len(output_len + indices.len());
+impl<'a, T> PackedChunks<'a, T> {
+    /// The chunks of `packed`, at `bit_width` bits per value.
+    pub(super) fn new(packed: &'a [T], bit_width: usize) -> Self {
+        Self {
+            packed,
+            bit_width,
+            packed_chunk_len: FL_CHUNK_SIZE * bit_width / (8 * size_of::<T>()),
+        }
+    }
+
+    #[inline]
+    fn chunk(&self, chunk_idx: usize) -> &[T] {
+        &self.packed[chunk_idx * self.packed_chunk_len..][..self.packed_chunk_len]
     }
 }
 
-// TODO(connor): This is duplicated in `encodings/fastlanes/src/bitpacking/kernels/mod.rs`.
-fn chunked_indices<F: FnMut(usize, &[usize])>(
-    mut indices: impl Iterator<Item = usize>,
-    offset: usize,
-    mut chunk_fn: F,
-) {
-    let mut indices_within_chunk: Vec<usize> = Vec::with_capacity(1024);
-
-    let Some(first_idx) = indices.next() else {
-        return;
-    };
-
-    let mut current_chunk_idx = (first_idx + offset) / 1024;
-    indices_within_chunk.push((first_idx + offset) % 1024);
-    for idx in indices {
-        let new_chunk_idx = (idx + offset) / 1024;
-
-        if new_chunk_idx != current_chunk_idx {
-            chunk_fn(current_chunk_idx, &indices_within_chunk);
-            indices_within_chunk.clear();
+// SAFETY: the FastLanes unpack kernels initialize every value of `dst`.
+unsafe impl<T: BitPacking> ChunkDecoder<T> for PackedChunks<'_, T> {
+    #[inline]
+    fn decode_chunk(&self, chunk_idx: usize, dst: &mut [MaybeUninit<T>; FILTER_CHUNK_LEN]) {
+        // SAFETY: the unpack only writes to `dst`, and the packed chunk holds `FL_CHUNK_SIZE`
+        // values of `bit_width` bits.
+        unsafe {
+            BitPacking::unchecked_unpack_uninit(self.bit_width, self.chunk(chunk_idx), dst);
         }
-
-        current_chunk_idx = new_chunk_idx;
-        indices_within_chunk.push((idx + offset) % 1024);
     }
 
-    if !indices_within_chunk.is_empty() {
-        chunk_fn(current_chunk_idx, &indices_within_chunk);
+    #[inline]
+    fn decode_indices(&self, chunk_idx: usize, indices: &[usize], dst: &mut [MaybeUninit<T>]) {
+        debug_assert!(indices.iter().all(|&index| index < FL_CHUNK_SIZE));
+        // SAFETY: every index is within the chunk, and `dst` holds one value for each index.
+        unsafe {
+            BitPacking::unchecked_unpack_indices(
+                self.bit_width,
+                self.chunk(chunk_idx),
+                indices,
+                dst,
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::array_session;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::compute::conformance::binary_numeric::test_binary_numeric_array;
     use vortex_array::compute::conformance::consistency::test_array_consistency;
+    use vortex_session::VortexSession;
 
     use crate::BitPackedArray;
     use crate::bitpack_compress::bitpack_encode;
-    use crate::bitpacking::compute::chunked_indices;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        vortex_aggregates::initialize(&session);
+        session
+    });
 
     fn bp(array: &PrimitiveArray, bit_width: u8) -> BitPackedArray {
-        bitpack_encode(
-            array,
-            bit_width,
-            None,
-            &mut array_session().create_execution_ctx(),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn chunk_indices_repeated() {
-        let mut called = false;
-        chunked_indices([0; 1025].into_iter(), 0, |chunk_idx, idxs| {
-            assert_eq!(chunk_idx, 0);
-            assert_eq!(idxs, [0; 1025]);
-            called = true;
-        });
-        assert!(called);
+        bitpack_encode(array, bit_width, None, &mut SESSION.create_execution_ctx()).unwrap()
     }
 
     #[rstest]
@@ -133,7 +130,7 @@ mod tests {
     #[case::alternating_bits(bp(&PrimitiveArray::from_iter([0u16, 255, 0, 255, 0, 255]), 8))]
 
     fn test_bitpacked_consistency(#[case] array: BitPackedArray) {
-        let ctx = &mut array_session().create_execution_ctx();
+        let ctx = &mut SESSION.create_execution_ctx();
         test_array_consistency(&array.into_array(), ctx);
     }
 
@@ -145,9 +142,6 @@ mod tests {
     #[case::i32_basic(bp(&PrimitiveArray::from_iter([10i32, 20, 30, 40, 50]), 7))]
     #[case::large_u32(bp(&PrimitiveArray::from_iter((0..100).map(|i| i as u32)), 7))]
     fn test_bitpacked_binary_numeric(#[case] array: BitPackedArray) {
-        test_binary_numeric_array(
-            &array.into_array(),
-            &mut array_session().create_execution_ctx(),
-        );
+        test_binary_numeric_array(&array.into_array(), &mut SESSION.create_execution_ctx());
     }
 }

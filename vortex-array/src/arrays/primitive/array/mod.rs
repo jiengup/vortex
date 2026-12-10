@@ -12,6 +12,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 
@@ -23,6 +24,8 @@ use crate::array::TypedArrayRef;
 use crate::arrays::BoolArray;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::primitive::integer_bounds;
+use crate::buffer::BoundedBufferMut;
 use crate::dtype::DType;
 use crate::dtype::NativePType;
 use crate::dtype::Nullability;
@@ -32,15 +35,13 @@ use crate::validity::Validity;
 
 mod cast;
 mod conversion;
+mod majority_candidate;
 mod patch;
-mod top_value;
 
 pub use patch::chunk_range;
 pub use patch::patch_chunk;
 
 use crate::ArrayRef;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::min_max::min_max;
 use crate::array::child_to_validity;
 use crate::array::validity_to_child;
 use crate::array_slots;
@@ -52,7 +53,7 @@ use crate::builtins::ArrayBuiltins;
 pub struct PrimitiveSlots {
     /// The validity bitmap indicating which elements are non-null.
     #[slot(0)]
-    pub validity: Option<ArrayRef>,
+    pub validity_child: Option<ArrayRef>,
 }
 
 /// A primitive array that stores [native types][crate::dtype::NativePType] in a contiguous buffer
@@ -71,7 +72,8 @@ pub struct PrimitiveSlots {
 /// ```
 /// # fn main() -> vortex_error::VortexResult<()> {
 /// use vortex_array::arrays::PrimitiveArray;
-/// use vortex_array::{VortexSessionExecute, array_session};
+/// use vortex_array::{VortexSessionExecute};
+/// use vortex_session::VortexSession;
 ///
 /// // Create from iterator using FromIterator impl
 /// let array: PrimitiveArray = [1i32, 2, 3, 4, 5].into_iter().collect();
@@ -80,7 +82,7 @@ pub struct PrimitiveSlots {
 /// let sliced = array.slice(1..3)?;
 ///
 /// // Access individual values
-/// let mut ctx = array_session().create_execution_ctx();
+/// let mut ctx = VortexSession::empty().create_execution_ctx();
 /// let value = sliced.execute_scalar(0, &mut ctx).unwrap();
 /// assert_eq!(value, 2i32.into());
 ///
@@ -120,15 +122,8 @@ pub trait PrimitiveArrayExt: TypedArrayRef<Primitive> {
         }
     }
 
-    fn validity_child(&self) -> Option<&ArrayRef> {
-        self.slots()[PrimitiveSlots::VALIDITY].as_ref()
-    }
-
     fn validity(&self) -> Validity {
-        child_to_validity(
-            self.slots()[PrimitiveSlots::VALIDITY].as_ref(),
-            self.nullability(),
-        )
+        child_to_validity(self.validity_child(), self.nullability())
     }
 
     fn buffer_handle(&self) -> &BufferHandle {
@@ -159,7 +154,7 @@ pub trait PrimitiveArrayExt: TypedArrayRef<Primitive> {
             return Ok(self.to_owned());
         }
 
-        let Some(min_max) = min_max(self.as_ref(), ctx, NumericalAggregateOpts::default())? else {
+        let Some(bounds) = integer_bounds(self.as_ref(), ctx)? else {
             return Ok(PrimitiveArray::new(
                 Buffer::<u8>::zeroed(self.len()),
                 PrimitiveArrayExt::validity(self),
@@ -168,18 +163,10 @@ pub trait PrimitiveArrayExt: TypedArrayRef<Primitive> {
 
         // If we can't cast to i64, then leave the array as its original type.
         // It's too big to downcast anyway.
-        let Ok(min) = min_max
-            .min
-            .cast(&PType::I64.into())
-            .and_then(|s| i64::try_from(&s))
-        else {
+        let Ok(min) = i64::try_from(bounds.min) else {
             return Ok(self.to_owned());
         };
-        let Ok(max) = min_max
-            .max
-            .cast(&PType::I64.into())
-            .and_then(|s| i64::try_from(&s))
-        else {
+        let Ok(max) = i64::try_from(bounds.max) else {
             return Ok(self.to_owned());
         };
 
@@ -253,8 +240,8 @@ impl PrimitiveData {
     ///
     /// # Safety
     ///
-    /// Should ensure that the provided BufferHandle points at sufficiently large region of aligned
-    /// memory to hold the `ptype` values.
+    /// Should ensure that `handle.len()` is a multiple of `ptype.byte_width()` and that `handle`
+    /// points at a sufficiently large region of aligned memory to hold the `ptype` values.
     pub unsafe fn new_unchecked_from_handle(
         handle: BufferHandle,
         ptype: PType,
@@ -326,7 +313,6 @@ impl PrimitiveData {
             && buffer.len() != len
         {
             return Err(vortex_err!(
-                InvalidArgument:
                 "Buffer and validity length mismatch: buffer={}, validity={}",
                 buffer.len(),
                 len
@@ -346,7 +332,11 @@ impl Array<Primitive> {
         let len = 0;
         let data = PrimitiveData::empty::<T>(nullability);
         let slots = PrimitiveData::make_slots(&Validity::from(nullability), len);
-        unsafe { Array::from_parts_unchecked(ArrayParts::new(Primitive, dtype, len, data, slots)) }
+        unsafe {
+            Self::from_primitive_parts_unchecked(ArrayParts::new(
+                Primitive, dtype, len, data, slots,
+            ))
+        }
     }
 
     /// Creates a new `PrimitiveArray`.
@@ -360,7 +350,11 @@ impl Array<Primitive> {
         let len = buffer.len();
         let slots = PrimitiveData::make_slots(&validity, len);
         let data = PrimitiveData::new(buffer, validity);
-        unsafe { Array::from_parts_unchecked(ArrayParts::new(Primitive, dtype, len, data, slots)) }
+        unsafe {
+            Self::from_primitive_parts_unchecked(ArrayParts::new(
+                Primitive, dtype, len, data, slots,
+            ))
+        }
     }
 
     /// Constructs a new `PrimitiveArray`.
@@ -370,7 +364,9 @@ impl Array<Primitive> {
         let slots = PrimitiveData::make_slots(&validity, len);
         let data = PrimitiveData::try_new(buffer, validity)?;
         Ok(unsafe {
-            Array::from_parts_unchecked(ArrayParts::new(Primitive, dtype, len, data, slots))
+            Self::from_primitive_parts_unchecked(ArrayParts::new(
+                Primitive, dtype, len, data, slots,
+            ))
         })
     }
 
@@ -384,7 +380,23 @@ impl Array<Primitive> {
         let len = buffer.len();
         let slots = PrimitiveData::make_slots(&validity, len);
         let data = unsafe { PrimitiveData::new_unchecked(buffer, validity) };
-        unsafe { Array::from_parts_unchecked(ArrayParts::new(Primitive, dtype, len, data, slots)) }
+        unsafe {
+            Self::from_primitive_parts_unchecked(ArrayParts::new(
+                Primitive, dtype, len, data, slots,
+            ))
+        }
+    }
+
+    /// Creates the array from parts without validation.
+    ///
+    /// The generic constructors call this function. It is not generic, so crates that call those
+    /// constructors do not each compile the `Primitive` array vtable.
+    ///
+    /// # Safety
+    ///
+    /// The parts must be logically consistent.
+    unsafe fn from_primitive_parts_unchecked(parts: ArrayParts<Primitive>) -> Self {
+        unsafe { Array::from_parts_unchecked(parts) }
     }
 
     /// Create a new array from a buffer handle.
@@ -404,14 +416,32 @@ impl Array<Primitive> {
         unsafe { Array::from_parts_unchecked(ArrayParts::new(Primitive, dtype, len, data, slots)) }
     }
 
-    /// Creates a new `PrimitiveArray` from a [`BufferHandle`].
-    pub fn from_buffer_handle(handle: BufferHandle, ptype: PType, validity: Validity) -> Self {
+    /// Creates a new `PrimitiveArray` from a [`BufferHandle`], returning an error if the buffer
+    /// layout or validity is invalid.
+    pub fn try_from_buffer_handle(
+        handle: BufferHandle,
+        ptype: PType,
+        validity: Validity,
+    ) -> VortexResult<Self> {
         let dtype = DType::Primitive(ptype, validity.nullability());
         let len = handle.len() / ptype.byte_width();
         let slots = PrimitiveData::make_slots(&validity, len);
-        let data = PrimitiveData::from_buffer_handle(handle, ptype, validity);
+        let data = PrimitiveData {
+            ptype,
+            buffer: handle,
+        };
         Array::try_from_parts(ArrayParts::new(Primitive, dtype, len, data, slots))
-            .vortex_expect("PrimitiveData is always valid")
+    }
+
+    /// Creates a new `PrimitiveArray` from a [`BufferHandle`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `handle.len()` is not a multiple of `ptype.byte_width()`, if `handle` is not
+    /// aligned to `ptype.byte_width()`, or if `validity` does not match the element count.
+    pub fn from_buffer_handle(handle: BufferHandle, ptype: PType, validity: Validity) -> Self {
+        Self::try_from_buffer_handle(handle, ptype, validity)
+            .vortex_expect("PrimitiveArray buffer layout and validity must be valid for ptype")
     }
 
     /// Creates a new `PrimitiveArray` from a [`ByteBuffer`].
@@ -480,7 +510,30 @@ impl PrimitiveData {
         &self.buffer
     }
 
+    pub(super) fn validate_buffer_layout(handle: &BufferHandle, ptype: PType) -> VortexResult<()> {
+        let byte_width = ptype.byte_width();
+        vortex_ensure!(
+            handle.len().is_multiple_of(byte_width),
+            "PrimitiveArray buffer length {} is not a multiple of element width {byte_width} for {ptype}",
+            handle.len(),
+        );
+        let required = Alignment::new(byte_width);
+        vortex_ensure!(
+            handle.is_ptr_aligned(required),
+            "PrimitiveArray buffer is not aligned to {required} for {ptype}",
+        );
+        Ok(())
+    }
+
+    /// Creates a new [`PrimitiveData`] from a [`BufferHandle`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `handle.len()` is not a multiple of `ptype.byte_width()` or if `handle` is not
+    /// aligned to `ptype.byte_width()`.
     pub fn from_buffer_handle(handle: BufferHandle, ptype: PType, _validity: Validity) -> Self {
+        Self::validate_buffer_layout(&handle, ptype)
+            .vortex_expect("PrimitiveData buffer layout must be valid for ptype");
         Self {
             ptype,
             buffer: handle,
@@ -548,6 +601,19 @@ impl PrimitiveData {
             )
         }
         Buffer::from_byte_buffer(self.buffer.into_host_sync())
+    }
+
+    /// Get mutable access to this array's elements.
+    /// Returns None if Array is not uniquely owned.
+    pub fn try_buffer_mut<T: NativePType>(&mut self) -> Option<BoundedBufferMut<'_, T>> {
+        if T::PTYPE != self.ptype() {
+            vortex_panic!(
+                "Attempted to get buffer_mut of type {} from array of type {}",
+                T::PTYPE,
+                self.ptype()
+            )
+        }
+        self.buffer.try_bounded_mut()
     }
 
     /// Extract a mutable buffer from the PrimitiveData. Attempts to do this with zero-copy

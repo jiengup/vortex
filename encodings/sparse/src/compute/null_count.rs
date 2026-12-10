@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_aggregates::null_count::NullCount;
+use vortex_aggregates::null_count::null_count;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::aggregate_fn::fns::null_count::null_count;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::dtype::Nullability::NonNullable;
 use vortex_array::scalar::Scalar;
@@ -58,9 +58,9 @@ mod tests {
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_aggregates::null_count::null_count;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::aggregate_fn::fns::null_count::null_count;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
@@ -76,13 +76,13 @@ mod tests {
     use crate::initialize;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        let session = vortex_array::array_session();
+        let session = VortexSession::empty();
         initialize(&session);
         session
     });
 
     static CANONICAL_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        let session = vortex_array::array_session();
+        let session = VortexSession::empty();
         session.arrays().register(Sparse);
         session
     });
@@ -93,13 +93,14 @@ mod tests {
 
     #[rstest]
     // non-null fill, no null patches → 0
-    #[case(Sparse::try_new(buffer![1u64, 3].into_array(), buffer![10i32, 20].into_array(), 5, Scalar::from(1i32)).unwrap())]
+    #[case(Sparse::try_new(buffer![1u64, 3].into_array(), buffer![10i32, 20].into_array(), 5, Scalar::from(1i32), &mut SESSION.create_execution_ctx()).unwrap())]
     // null fill (8 - 2 = 6 fill nulls), patches non-null
     #[case(Sparse::try_new(
         buffer![1u64, 3].into_array(),
         PrimitiveArray::from_option_iter([Some(10i32), Some(20)]).into_array().cast(nullable_i32()).unwrap(),
         8,
         Scalar::null(nullable_i32()),
+        &mut SESSION.create_execution_ctx(),
     ).unwrap())]
     // null fill + some null patches
     #[case(Sparse::try_new(
@@ -107,6 +108,7 @@ mod tests {
         PrimitiveArray::from_option_iter([Some(10i32), None, Some(30)]).into_array().cast(nullable_i32()).unwrap(),
         6,
         Scalar::null(nullable_i32()),
+        &mut SESSION.create_execution_ctx(),
     ).unwrap())]
     fn null_count_matches_canonical(#[case] array: SparseArray) {
         let arr = array.into_array();

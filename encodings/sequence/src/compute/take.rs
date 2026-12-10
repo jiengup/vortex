@@ -8,13 +8,16 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::dict::TakeExecute;
+use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::IntegerPType;
 use vortex_array::dtype::Nullability;
-use vortex_array::match_each_integer_ptype;
+use vortex_array::dtype::UnsignedPType;
+use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
-use vortex_buffer::Buffer;
+use vortex_buffer::BufferAllocatorRef;
+use vortex_buffer::BufferMut;
+use vortex_compute::lane_kernels::IndexedSourceExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 use vortex_mask::AllOr;
@@ -24,65 +27,64 @@ use crate::Sequence;
 use crate::eval;
 use crate::eval::SequenceValue;
 
-fn take_inner<T: IntegerPType, O: SequenceValue>(
-    base: O,
-    multiplier: O,
-    indices: &[T],
-    indices_mask: Mask,
-    result_nullability: Nullability,
-    len: usize,
-) -> ArrayRef {
-    match indices_mask.bit_buffer() {
-        AllOr::All => PrimitiveArray::new(
-            Buffer::from_trusted_len_iter(indices.iter().map(|i| {
-                if i.as_() >= len {
-                    vortex_panic!(OutOfBounds: i.as_(), 0, len);
-                }
-                eval::wrapping_value(base, multiplier, i.as_())
-            })),
-            Validity::from(result_nullability),
-        )
-        .into_array(),
-        AllOr::None => ConstantArray::new(
-            Scalar::null(DType::Primitive(O::PTYPE, Nullability::Nullable)),
-            indices.len(),
-        )
-        .into_array(),
-        AllOr::Some(b) => {
-            let buffer =
-                Buffer::from_trusted_len_iter(indices.iter().enumerate().map(|(mask_index, i)| {
-                    if b.value(mask_index) {
-                        if i.as_() >= len {
-                            vortex_panic!(OutOfBounds: i.as_(), 0, len);
-                        }
-
-                        eval::wrapping_value(base, multiplier, i.as_())
-                    } else {
-                        O::zero()
-                    }
-                }));
-            PrimitiveArray::new(buffer, Validity::from(b.clone())).into_array()
-        }
-    }
-}
-
-fn take_with_typed_indices<T: IntegerPType>(
+/// Evaluates the sequence at every index.
+///
+/// `T` and `O` are unsigned to keep 4x4 instantiations, because wrapping arithmetic produces the
+/// same bits in either signedness.
+fn take_inner<T: UnsignedPType, O: SequenceValue + UnsignedPType>(
     array: ArrayView<'_, Sequence>,
     indices: &[T],
     indices_mask: Mask,
     result_nullability: Nullability,
+    allocator: BufferAllocatorRef,
 ) -> VortexResult<ArrayRef> {
-    match_each_integer_ptype!(array.dtype().as_ptype(), |O| {
-        let (base, multiplier) = array.wrapping_parts::<O>()?;
-        Ok(take_inner::<T, O>(
-            base,
-            multiplier,
-            indices,
-            indices_mask,
-            result_nullability,
-            array.len(),
-        ))
-    })
+    let (base, multiplier) = array.wrapping_parts::<O>()?;
+    let ptype = array.dtype().as_ptype();
+    let len = array.len();
+    let value_at = |index: T| {
+        let index: usize = index.as_();
+        (index < len).then(|| eval::wrapping_value(base, multiplier, index))
+    };
+
+    let mut buffer = BufferMut::<O>::with_capacity_in(indices.len(), allocator);
+    let out = &mut buffer.spare_capacity_mut()[..indices.len()];
+    let validity = match indices_mask.bit_buffer() {
+        AllOr::All => {
+            if let Err(position) = indices.try_map_into(out, value_at) {
+                vortex_panic!(
+                    "index {} out of bounds from {} to {}",
+                    indices[position].as_(),
+                    0,
+                    len
+                );
+            }
+            Validity::from(result_nullability)
+        }
+        AllOr::None => {
+            return Ok(ConstantArray::new(
+                Scalar::null(DType::Primitive(ptype, Nullability::Nullable)),
+                indices.len(),
+            )
+            .into_array());
+        }
+        AllOr::Some(bits) => {
+            if let Err(position) = indices.try_map_masked_into(bits, out, value_at) {
+                vortex_panic!(
+                    "index {} out of bounds from {} to {}",
+                    indices[position].as_(),
+                    0,
+                    len
+                );
+            }
+            Validity::from(bits.clone())
+        }
+    };
+    // SAFETY: the lane kernel wrote every lane before returning `Ok`.
+    unsafe { buffer.set_len(indices.len()) };
+
+    Ok(PrimitiveArray::new(buffer.freeze(), validity)
+        .reinterpret_cast(ptype)
+        .into_array())
 }
 
 fn take_sequence(
@@ -90,14 +92,19 @@ fn take_sequence(
     indices: &PrimitiveArray,
     indices_mask: Mask,
     result_nullability: Nullability,
+    allocator: BufferAllocatorRef,
 ) -> VortexResult<ArrayRef> {
-    match_each_integer_ptype!(indices.ptype(), |T| {
-        take_with_typed_indices::<T>(
-            array,
-            indices.as_slice::<T>(),
-            indices_mask,
-            result_nullability,
-        )
+    let indices = indices.reinterpret_cast(indices.ptype().to_unsigned());
+    match_each_unsigned_integer_ptype!(indices.ptype(), |T| {
+        match_each_unsigned_integer_ptype!(array.dtype().as_ptype().to_unsigned(), |O| {
+            take_inner::<T, O>(
+                array,
+                indices.as_slice::<T>(),
+                indices_mask,
+                result_nullability,
+                allocator,
+            )
+        })
     })
 }
 
@@ -111,25 +118,53 @@ impl TakeExecute for Sequence {
         let indices = indices.clone().execute::<PrimitiveArray>(ctx)?;
         let result_nullability = array.dtype().nullability() | indices.dtype().nullability();
 
-        take_sequence(array, &indices, mask, result_nullability).map(Some)
+        take_sequence(
+            array,
+            &indices,
+            mask,
+            result_nullability,
+            ctx.allocator().clone(),
+        )
+        .map(Some)
     }
 }
 
 #[cfg(test)]
 mod test {
+    use std::sync::LazyLock;
+
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use rstest::rstest;
+    use vortex_array::ArrayRef;
     use vortex_array::Canonical;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::array_session;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
+    use vortex_array::compute::conformance::hegel::draw_validity;
     use vortex_array::compute::conformance::take::test_take_conformance;
+    use vortex_array::dtype::IntegerPType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::match_each_integer_ptype;
     use vortex_array::scalar::PValue;
+    use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
+    use vortex_buffer::buffer;
+    use vortex_error::VortexExpect;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
 
     use crate::Sequence;
     use crate::SequenceArray;
+    use crate::model_tests::draw_sequence;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
 
     #[rstest]
     #[case::basic_sequence(Sequence::try_new_typed(
@@ -202,10 +237,7 @@ mod test {
         500
     ).unwrap())]
     fn sequence_take_conformance(#[case] sequence: SequenceArray) {
-        test_take_conformance(
-            &sequence.into_array(),
-            &mut array_session().create_execution_ctx(),
-        );
+        test_take_conformance(&sequence.into_array(), &mut SESSION.create_execution_ctx());
     }
 
     #[test]
@@ -216,7 +248,86 @@ mod test {
         let _array = array
             .take(indices.into_array())
             .unwrap()
-            .execute::<Canonical>(&mut array_session().create_execution_ctx())
+            .execute::<Canonical>(&mut SESSION.create_execution_ctx())
             .unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn test_negative_index_out_of_bounds() {
+        let array = Sequence::try_new_typed(0i32, 1i32, Nullability::NonNullable, 10).unwrap();
+        let indices = PrimitiveArray::from_iter([0i32, -1]);
+        let _array = array
+            .take(indices.into_array())
+            .unwrap()
+            .execute::<Canonical>(&mut SESSION.create_execution_ctx())
+            .unwrap();
+    }
+
+    #[test]
+    fn test_null_negative_index_ignored() -> VortexResult<()> {
+        let array = Sequence::try_new_typed(-5i32, 2i32, Nullability::NonNullable, 10)?;
+        let indices = PrimitiveArray::new(
+            buffer![3i32, -1, 0],
+            Validity::from_iter([true, false, true]),
+        );
+        let taken = array.take(indices.into_array())?;
+        assert_arrays_eq!(
+            taken,
+            PrimitiveArray::from_option_iter([Some(1i32), None, Some(-5)]),
+            &mut SESSION.create_execution_ctx()
+        );
+        Ok(())
+    }
+
+    const INDEX_PTYPES: [PType; 8] = [
+        PType::I8,
+        PType::I16,
+        PType::I32,
+        PType::I64,
+        PType::U8,
+        PType::U16,
+        PType::U32,
+        PType::U64,
+    ];
+
+    /// Taking from any generated sequence across all 8 integer index types (both nullable and
+    /// non-nullable) matches taking from its exact canonical values without rejecting draws.
+    #[vortex_hegel::test(test_cases = 100, print_blob = true)]
+    fn take_matches_canonical(tc: TestCase) {
+        check_take(&tc).vortex_expect("sequence take");
+    }
+
+    fn check_take(tc: &TestCase) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let (sequence, canonical) = draw_sequence(tc)?;
+        let len = sequence.len();
+
+        let indices: Vec<u8> = tc.draw(gs::vecs(
+            gs::integers::<u8>().max_value(u8::try_from(len - 1)?),
+        ));
+        let index_validity = if tc.draw(gs::booleans()) {
+            Validity::NonNullable
+        } else {
+            draw_validity(tc, indices.len())
+        };
+        let index_ptype = tc.draw(gs::sampled_from(&INDEX_PTYPES));
+        let indices = match_each_integer_ptype!(index_ptype, |I| {
+            build_take_indices::<I>(&indices, index_validity)
+        });
+
+        let expected = canonical.into_array().take(indices.clone())?;
+        let taken = sequence.into_array().take(indices)?;
+        assert_arrays_eq!(taken, expected, &mut ctx);
+        Ok(())
+    }
+
+    fn build_take_indices<I: IntegerPType>(indices: &[u8], validity: Validity) -> ArrayRef {
+        let buffer = Buffer::<I>::from_iter(
+            indices
+                .iter()
+                .map(|&index| num_traits::cast::<u8, I>(index).vortex_expect("index fits")),
+        );
+        PrimitiveArray::new(buffer, validity).into_array()
     }
 }

@@ -24,8 +24,6 @@ use crate::dtype::FieldName;
 pub enum Field {
     /// Address a field of a [`crate::dtype::DType::Struct`].
     Name(FieldName),
-    // TODO(connor)[FixedSizeList]: Actually make use of this variant after `FixedSizeList` is
-    // implemented.
     /// Address the element type of a [`crate::dtype::DType::List`] or [`crate::dtype::DType::FixedSizeList`].
     ElementType,
 }
@@ -132,13 +130,9 @@ impl FieldPath {
         self
     }
 
-    /// Whether the path starts with the given field name
-    /// TODO(joe): handle asserts better.
+    /// Whether the path starts with the given field name.
     pub fn starts_with_field(&self, field: &Field) -> bool {
-        assert!(matches!(field, Field::Name(_)));
-        let first = self.0.first();
-        assert!(matches!(first, Some(Field::Name(_))));
-        first.is_some_and(|f| f == field)
+        matches!(field, Field::Name(_)) && matches!(self.0.first(), Some(first) if first == field)
     }
 
     /// Steps into the next field in the path
@@ -190,7 +184,8 @@ impl FieldPath {
         for field in &self.0 {
             dtype = match (dtype, field) {
                 (DType::Struct(fields, _), Field::Name(name)) => fields.field(name)?,
-                (DType::List(element_dtype, _), Field::ElementType) => {
+                (DType::List(element_dtype, _), Field::ElementType)
+                | (DType::FixedSizeList(element_dtype, ..), Field::ElementType) => {
                     element_dtype.as_ref().clone()
                 }
                 (..) => return None,
@@ -309,6 +304,8 @@ impl IntoIterator for FieldPathSet {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::dtype::DType;
     use crate::dtype::Nullability::*;
@@ -416,6 +413,34 @@ mod tests {
     }
 
     #[test]
+    fn nested_field_fixed_size_list() {
+        let dtype = DType::struct_(
+            [(
+                "a",
+                DType::FixedSizeList(
+                    Arc::new(DType::struct_(
+                        [("b", DType::Primitive(PType::F32, NonNullable))],
+                        NonNullable,
+                    )),
+                    4,
+                    Nullable,
+                ),
+            )],
+            NonNullable,
+        );
+
+        let path = FieldPath::from_name("a").push(Field::ElementType).push("b");
+        assert_eq!(
+            path.resolve(dtype.clone()),
+            Some(DType::Primitive(PType::F32, NonNullable))
+        );
+        assert!(path.exists_in(dtype.clone()));
+
+        let path = FieldPath::from_name("a").push("b");
+        assert!(path.resolve(dtype).is_none());
+    }
+
+    #[test]
     fn nested_field_not_found() {
         let dtype = DType::struct_([("a", DType::Bool(NonNullable))], NonNullable);
         let path = field_path!(b);
@@ -477,5 +502,17 @@ mod tests {
             paths.into_iter().collect::<HashSet<_>>(),
             HashSet::from_iter([field_path!(a), field_path!(x)])
         );
+    }
+
+    #[test]
+    fn starts_with_field_is_total() {
+        let a = Field::from("a");
+        let b = Field::from("b");
+
+        assert!(field_path!(a.b).starts_with_field(&a));
+        assert!(!field_path!(a.b).starts_with_field(&b));
+        assert!(!FieldPath::root().starts_with_field(&a));
+        assert!(!FieldPath::from_iter([Field::ElementType]).starts_with_field(&a));
+        assert!(!field_path!(a).starts_with_field(&Field::ElementType));
     }
 }

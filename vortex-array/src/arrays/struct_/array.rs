@@ -35,7 +35,7 @@ use crate::validity::Validity;
 pub struct StructSlots {
     /// The optional row-level validity child.
     #[slot(0)]
-    pub validity: Option<ArrayRef>,
+    pub validity_child: Option<ArrayRef>,
     /// The field arrays, one per struct field, all sharing the outer length.
     #[slot(1..)]
     pub fields: Vec<ArrayRef>,
@@ -64,7 +64,8 @@ pub struct StructSlots {
 /// use vortex_array::arrays::{StructArray, BoolArray};
 /// use vortex_array::validity::Validity;
 /// use vortex_array::dtype::FieldNames;
-/// use vortex_array::{IntoArray, VortexSessionExecute, array_session};
+/// use vortex_array::{IntoArray, VortexSessionExecute};
+/// use vortex_session::VortexSession;
 /// use vortex_buffer::buffer;
 ///
 /// // Create struct with all non-null fields but struct-level nulls
@@ -78,7 +79,7 @@ pub struct StructSlots {
 ///     2,
 ///     Validity::Array(BoolArray::from_iter([true, false]).into_array()), // row 1 is null
 /// ).unwrap();
-/// let mut ctx = array_session().create_execution_ctx();
+/// let mut ctx = VortexSession::empty().create_execution_ctx();
 ///
 /// // Row 0 is valid - returns a struct scalar with field values
 /// let row0 = struct_array.execute_scalar(0, &mut ctx).unwrap();
@@ -99,7 +100,8 @@ pub struct StructSlots {
 /// use vortex_array::arrays::struct_::StructArrayExt;
 /// use vortex_array::validity::Validity;
 /// use vortex_array::dtype::FieldNames;
-/// use vortex_array::{IntoArray, VortexSessionExecute, array_session};
+/// use vortex_array::{IntoArray, VortexSessionExecute};
+/// use vortex_session::VortexSession;
 /// use vortex_buffer::buffer;
 ///
 /// // Create struct with duplicate "data" field names
@@ -115,7 +117,7 @@ pub struct StructSlots {
 ///
 /// // field_by_name returns the FIRST "data" field
 /// let first_data = struct_array.unmasked_field_by_name("data").unwrap();
-/// let mut ctx = array_session().create_execution_ctx();
+/// let mut ctx = VortexSession::empty().create_execution_ctx();
 /// assert_eq!(first_data.execute_scalar(0, &mut ctx).unwrap(), 1i32.into());
 /// ```
 ///
@@ -199,9 +201,9 @@ pub(super) fn make_struct_slots(
 
 /// Struct-specific accessors.
 ///
-/// Slot accessors (`validity`, `fields`, `slots_view`) live on the generated
-/// [`StructArraySlotsExt`] supertrait; this trait layers struct-specific lookups on top.
-pub trait StructArrayExt: StructArraySlotsExt {
+/// Slot accessors (`validity_child`, `fields`, `slots_view`) live on the generated
+/// [`StructArraySlotsExt`] trait; this trait layers struct-specific lookups on top.
+pub trait StructArrayExt: TypedArrayRef<Struct> {
     fn nullability(&self) -> crate::dtype::Nullability {
         match self.dtype() {
             DType::Struct(_, nullability) => *nullability,
@@ -214,7 +216,7 @@ pub trait StructArrayExt: StructArraySlotsExt {
     }
 
     fn struct_validity(&self) -> Validity {
-        child_to_validity(self.validity(), self.nullability())
+        child_to_validity(self.validity_child(), self.nullability())
     }
 
     /// Iterate over the field arrays in declaration order.
@@ -292,7 +294,7 @@ impl Array<Struct> {
             slots.push(Some(field));
         }
         let dtype = StructFields::new(names, field_dtypes);
-        Array::try_from_parts(ArrayParts::new(
+        Self::try_from_struct_parts(ArrayParts::new(
             Struct,
             DType::Struct(dtype, validity.nullability()),
             length,
@@ -315,7 +317,7 @@ impl Array<Struct> {
         let outer_dtype = DType::Struct(dtype, validity.nullability());
         let slots = make_struct_slots(fields, &validity, length);
         unsafe {
-            Array::from_parts_unchecked(ArrayParts::new(
+            Self::from_struct_parts_unchecked(ArrayParts::new(
                 Struct,
                 outer_dtype,
                 length,
@@ -334,13 +336,33 @@ impl Array<Struct> {
     ) -> VortexResult<Self> {
         let outer_dtype = DType::Struct(dtype, validity.nullability());
         let slots = make_struct_slots(fields, &validity, length);
-        Array::try_from_parts(ArrayParts::new(
+        Self::try_from_struct_parts(ArrayParts::new(
             Struct,
             outer_dtype,
             length,
             EmptyArrayData,
             slots,
         ))
+    }
+
+    /// Creates the array from parts after validation.
+    ///
+    /// The generic constructors call this function. It is not generic, so crates that call those
+    /// constructors do not each compile the `Struct` array vtable.
+    fn try_from_struct_parts(parts: ArrayParts<Struct>) -> VortexResult<Self> {
+        Array::try_from_parts(parts)
+    }
+
+    /// Creates the array from parts without validation.
+    ///
+    /// The generic constructors call this function. It is not generic, so crates that call those
+    /// constructors do not each compile the `Struct` array vtable.
+    ///
+    /// # Safety
+    ///
+    /// The parts must be logically consistent.
+    unsafe fn from_struct_parts_unchecked(parts: ArrayParts<Struct>) -> Self {
+        unsafe { Array::from_parts_unchecked(parts) }
     }
 
     /// Construct a `StructArray` from named fields.
@@ -460,7 +482,7 @@ impl Array<Struct> {
 
         let new_dtype = struct_dtype.without_field(position).ok()?;
         let new_array = unsafe {
-            Array::from_parts_unchecked(ArrayParts::new(
+            Self::from_struct_parts_unchecked(ArrayParts::new(
                 Struct,
                 DType::Struct(new_dtype, self.dtype().nullability()),
                 len,
@@ -498,7 +520,6 @@ impl Array<Struct> {
         };
         let first_dtype = first.borrow().dtype().clone();
         let struct_fields = first_dtype.as_struct_fields().clone();
-        let names = struct_fields.names();
 
         let it = [first].into_iter().chain(it);
         let (field_arrays_per_chunk, validities) = it
@@ -512,15 +533,7 @@ impl Array<Struct> {
                     );
                 }
 
-                let fields = names
-                    .iter()
-                    .map(|name| {
-                        chunk
-                            .unmasked_field_by_name(name)
-                            .vortex_expect("field exists because it is in dtype")
-                            .clone()
-                    })
-                    .collect::<Vec<_>>();
+                let fields = chunk.iter_unmasked_fields().cloned().collect::<Vec<_>>();
                 let validity = chunk.validity()?;
 
                 Ok((fields, (validity, chunk.len())))
@@ -537,7 +550,7 @@ impl Array<Struct> {
             })
             .collect::<Vec<_>>();
         let len = validities.iter().map(|(_v, len)| len).sum();
-        let validity = Validity::concat(validities).vortex_expect("verified non-empty above");
+        let validity = Validity::concat(validities)?.vortex_expect("verified non-empty above");
 
         // SAFETY:
         //

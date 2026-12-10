@@ -3,26 +3,31 @@
 
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
-use vortex_array::IntoArray;
-use vortex_array::arrays::PrimitiveArray;
+use vortex_array::ProbeState;
 use vortex_array::scalar::Scalar;
 use vortex_array::vtable::OperationsVTable;
 use vortex_error::VortexResult;
 
 use super::Delta;
+use crate::delta::probe;
+use crate::delta::probe::DeltaProbeState;
 impl OperationsVTable<Delta> for Delta {
-    type ProbeState = ();
+    type ProbeState = DeltaProbeState;
+
+    fn probe_scalar(
+        state: &mut ProbeState<'_, Delta>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Scalar> {
+        probe::scalar_at(state, index, ctx)
+    }
 
     fn scalar_at(
         array: ArrayView<'_, Delta>,
         index: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
-        let decompressed = array
-            .array()
-            .slice(index..index + 1)?
-            .execute::<PrimitiveArray>(ctx)?;
-        decompressed.into_array().execute_scalar(0, ctx)
+        probe::scalar_at(&mut ProbeState::once(array), index, ctx)
     }
 }
 
@@ -33,11 +38,11 @@ mod tests {
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::array_session;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::compute::conformance::binary_numeric::test_binary_numeric_array;
     use vortex_array::compute::conformance::consistency::test_array_consistency;
+    use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
@@ -47,8 +52,9 @@ mod tests {
     use crate::DeltaArray;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        let session = array_session();
+        let session = VortexSession::empty();
         crate::initialize(&session);
+        vortex_aggregates::initialize(&session);
         session
     });
 
@@ -217,6 +223,14 @@ mod tests {
 
         let expected = PrimitiveArray::from_iter(0u32..2048).into_array();
         assert_arrays_eq!(delta, expected, &mut SESSION.create_execution_ctx());
+        for index in [0, 1, 10, 1023, 1024, 1025, 2047] {
+            let scalar = delta
+                .execute_scalar(index, &mut SESSION.create_execution_ctx())
+                .unwrap();
+            let expected = Scalar::from(index as u32);
+            assert_eq!(scalar.dtype(), expected.dtype());
+            assert_eq!(scalar, expected);
+        }
     }
 
     #[test]
@@ -233,6 +247,14 @@ mod tests {
 
         let expected = PrimitiveArray::from_iter(0u32..2000).into_array();
         assert_arrays_eq!(delta, expected, &mut SESSION.create_execution_ctx());
+        for index in [0, 1, 10, 1023, 1024, 1025, 1999] {
+            let scalar = delta
+                .execute_scalar(index, &mut SESSION.create_execution_ctx())
+                .unwrap();
+            let expected = Scalar::from(index as u32);
+            assert_eq!(scalar.dtype(), expected.dtype());
+            assert_eq!(scalar, expected);
+        }
     }
 
     #[test]

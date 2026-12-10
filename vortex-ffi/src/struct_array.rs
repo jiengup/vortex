@@ -8,7 +8,6 @@ use vortex::array::arrays::StructArray;
 use vortex::array::validity::Validity;
 use vortex::dtype::FieldName;
 use vortex::error::vortex_bail;
-use vortex::error::vortex_ensure;
 
 use crate::array::vx_array;
 use crate::array::vx_validity;
@@ -39,10 +38,14 @@ pub unsafe extern "C" fn vx_struct_column_builder_new(
     if validity.is_null() {
         return ptr::null_mut();
     }
-
-    let names = Vec::with_capacity(capacity);
-    let fields = Vec::with_capacity(capacity);
-    let validity = unsafe { &*validity }.into();
+    let Ok(validity) = Validity::try_from(unsafe { &*validity }) else {
+        return ptr::null_mut();
+    };
+    let mut names = Vec::new();
+    let mut fields = Vec::new();
+    if names.try_reserve(capacity).is_err() || fields.try_reserve(capacity).is_err() {
+        return ptr::null_mut();
+    }
     let builder = StructBuilder {
         names,
         fields,
@@ -64,12 +67,9 @@ pub unsafe extern "C" fn vx_struct_column_builder_add_field(
     error: *mut *mut vx_error,
 ) {
     try_or_default(error, || {
-        vortex_ensure!(!builder.is_null());
-        vortex_ensure!(!field.is_null());
-        let builder = vx_struct_column_builder::as_mut(builder);
-
+        let builder = vx_struct_column_builder::try_as_mut(builder)?;
         let name = unsafe { to_field_name(name)? };
-        let field = (*vx_array::as_ref(field)).clone();
+        let field = vx_array::try_as_ref(field)?.clone();
 
         if !builder.fields.is_empty() && field.len() != builder.fields[0].len() {
             vortex_bail!(
@@ -106,13 +106,12 @@ pub unsafe extern "C" fn vx_struct_column_builder_add_field(
 /// vx_array_free(struct_array);
 /// vx_array_free(field_array);
 #[unsafe(no_mangle)]
-pub extern "C-unwind" fn vx_struct_column_builder_finalize(
+pub extern "C" fn vx_struct_column_builder_finalize(
     builder: *mut vx_struct_column_builder,
     error: *mut *mut vx_error,
 ) -> *const vx_array {
     try_or_default(error, || {
-        vortex_ensure!(!builder.is_null());
-        let builder = *vx_struct_column_builder::into_box(builder);
+        let builder = *vx_struct_column_builder::try_into_box(builder)?;
         let rows = if builder.fields.is_empty() {
             0
         } else {
@@ -128,16 +127,17 @@ pub extern "C-unwind" fn vx_struct_column_builder_finalize(
 mod tests {
     use std::ffi::c_void;
     use std::ptr;
+    use std::sync::LazyLock;
 
     use vortex::array::IntoArray;
     use vortex::array::VortexSessionExecute;
-    use vortex::array::array_session;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::StructArray;
     use vortex::array::arrays::VarBinViewArray;
     use vortex::array::assert_arrays_eq;
     use vortex::array::validity::Validity;
     use vortex::buffer::buffer;
+    use vortex::session::VortexSession;
 
     use crate::array::vx_array;
     use crate::array::vx_array_free;
@@ -152,6 +152,8 @@ mod tests {
     use crate::struct_array::vx_struct_column_builder_finalize;
     use crate::struct_array::vx_struct_column_builder_free;
     use crate::struct_array::vx_struct_column_builder_new;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[test]
     fn test_empty() {
@@ -169,7 +171,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_many() {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let names = ["age", "name"];
         let age_field = PrimitiveArray::new(buffer![30u8, 25u8, 35u8], Validity::NonNullable);
         let name_field = VarBinViewArray::from_iter_str(["Alice", "Bob", "Charlie"]);
@@ -237,10 +239,7 @@ mod tests {
             assert!(!array.is_null());
 
             {
-                let array = vx_array::as_ref(array)
-                    .clone()
-                    .execute::<StructArray>(&mut ctx)
-                    .unwrap();
+                let array = vx_array::as_ref(array);
                 assert_arrays_eq!(array, struct_array, &mut ctx);
             }
 

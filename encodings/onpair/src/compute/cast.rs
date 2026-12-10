@@ -6,8 +6,8 @@ use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::dtype::DType;
-use vortex_array::scalar_fn::fns::cast::CastKernel;
-use vortex_array::scalar_fn::fns::cast::CastReduce;
+use vortex_array::scalar_fn::builtin::cast::CastKernel;
+use vortex_array::scalar_fn::builtin::cast::CastReduce;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 
@@ -86,7 +86,7 @@ mod tests {
     use crate::compress::onpair_compress;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        let session = vortex_array::array_session();
+        let session = VortexSession::empty();
         crate::initialize(&session);
         session
     });

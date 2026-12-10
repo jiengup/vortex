@@ -8,6 +8,7 @@
 
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::sync::LazyLock;
 
 use divan::Bencher;
 use divan::counter::ItemsCount;
@@ -16,19 +17,29 @@ use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
-use vortex_array::array_session;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::dtype::FieldNames;
+use vortex_array::memory::MemorySession;
+use vortex_array::optimizer::kernels::KernelSession;
+use vortex_array::test_harness::mark_optimized;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
+use vortex_session::VortexSession;
+
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    VortexSession::empty()
+        .with::<KernelSession>()
+        .with::<MemorySession>()
+});
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() {
+    LazyLock::force(&SESSION);
     divan::main();
 }
 
@@ -65,6 +76,7 @@ enum ValueKind {
     Primitive,
     Struct8,
     FixedSizeList8,
+    StructOfFixedSizeList8,
 }
 
 impl Display for ValueKind {
@@ -73,6 +85,7 @@ impl Display for ValueKind {
             Self::Primitive => "primitive",
             Self::Struct8 => "struct8",
             Self::FixedSizeList8 => "fsl8",
+            Self::StructOfFixedSizeList8 => "struct_fsl8",
         })
     }
 }
@@ -137,7 +150,7 @@ impl Display for Case {
     }
 }
 
-// Chunk and index counts are sized to keep CodSpeed simulation under 1ms per case.
+// Chunk and index counts cover routing costs while keeping each iteration below 1 ms.
 fn cases() -> Vec<Case> {
     let mut cases = Vec::new();
 
@@ -150,7 +163,7 @@ fn cases() -> Vec<Case> {
     }
 
     for chunks in [256, 2_048] {
-        for indices in [1, 16, 64] {
+        for indices in [16, 64] {
             cases.push(Case::new("small_m", Pattern::Shuffled, chunks, indices));
         }
     }
@@ -167,10 +180,17 @@ fn cases() -> Vec<Case> {
             ValueKind::Primitive,
             ValueKind::Struct8,
             ValueKind::FixedSizeList8,
+            ValueKind::StructOfFixedSizeList8,
         ] {
             cases.push(Case::new("value_shape", pattern, 16, 100).with_value_kind(value_kind));
         }
     }
+
+    // Random rows of a file scan: few indices over many struct chunks.
+    cases.push(
+        Case::new("sparse_rows", Pattern::Sorted, 4_096, 64)
+            .with_value_kind(ValueKind::StructOfFixedSizeList8),
+    );
 
     for chunks in [4, 16] {
         for validity in [IndexValidity::AllValid, IndexValidity::TenPercentNull] {
@@ -228,20 +248,28 @@ fn chunk_values(value_kind: ValueKind, start: usize, end: usize) -> ArrayRef {
             )
             .into_array()
         }
+        ValueKind::StructOfFixedSizeList8 => StructArray::try_new(
+            FieldNames::from(["tokens", "id"]),
+            vec![
+                chunk_values(ValueKind::FixedSizeList8, start, end),
+                primitive_values(start, end),
+            ],
+            end - start,
+            Validity::NonNullable,
+        )
+        .unwrap()
+        .into_array(),
     }
 }
 
 fn chunked_values(case: Case) -> ArrayRef {
     let chunk_len = SOURCE_LEN / case.chunks;
-    let chunks = (0..case.chunks)
-        .map(|chunk_idx| {
-            let start = chunk_idx * chunk_len;
-            let end = start + chunk_len;
-            chunk_values(case.value_kind, start, end)
-        })
-        .collect::<Vec<_>>();
-    let dtype = chunks[0].dtype().clone();
-    ChunkedArray::try_new(chunks, dtype).unwrap().into_array()
+    let chunks = (0..case.chunks).map(|chunk_idx| {
+        let start = chunk_idx * chunk_len;
+        let end = start + chunk_len;
+        chunk_values(case.value_kind, start, end)
+    });
+    ChunkedArray::from_iter(chunks).into_array()
 }
 
 fn advance_random(state: &mut u64) -> u64 {
@@ -337,15 +365,19 @@ fn take_indices(case: Case) -> ArrayRef {
     }
 }
 
-#[divan::bench(args = cases())]
+// Materialization can grow mimalloc's page map through system calls. Measure its full cost.
+// The x86 variants still vary between processes with larger samples. Keep those runs local.
+#[vortex_bench_support::cpu_features(exclude = ["avx2", "avx512"])]
+#[divan::bench(args = cases(), sample_size = 16)]
 fn take(bencher: Bencher, case: Case) {
     let values = chunked_values(case);
     let indices = take_indices(case);
-    let session = array_session();
+    mark_optimized(&values, &SESSION).unwrap();
+    mark_optimized(&indices, &SESSION).unwrap();
 
     bencher
         .counter(ItemsCount::new(case.indices))
-        .with_inputs(|| (indices.clone(), session.create_execution_ctx()))
+        .with_inputs(|| (indices.clone(), SESSION.create_execution_ctx()))
         .bench_refs(|(indices, ctx)| {
             values
                 .take(indices.clone())

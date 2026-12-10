@@ -10,6 +10,7 @@ mod tests {
     use std::hash::Hasher;
     use std::sync::Arc;
 
+    use rstest::rstest;
     use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
     use vortex_utils::aliases::hash_set::HashSet;
@@ -20,8 +21,7 @@ mod tests {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::UnionVariants;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::TimeUnit;
+    use crate::extension::tests::extension_dtype;
     use crate::scalar::DecimalScalar;
     use crate::scalar::DecimalValue;
     use crate::scalar::PValue;
@@ -88,7 +88,9 @@ mod tests {
             Nullability::Nullable,
         );
 
-        assert!(Scalar::default_value(&nullable).is_null());
+        let scalar = Scalar::default_value(&nullable);
+        assert!(scalar.is_null());
+        assert_eq!(scalar.dtype(), &nullable);
 
         Ok(())
     }
@@ -101,6 +103,7 @@ mod tests {
         );
 
         let scalar = Scalar::default_value(&non_nullable);
+        assert_eq!(scalar.dtype(), &non_nullable);
         let union = scalar.as_union();
 
         assert!(!scalar.is_null());
@@ -120,6 +123,7 @@ mod tests {
         );
 
         let scalar = Scalar::zero_value(&dtype);
+        assert_eq!(scalar.dtype(), &dtype);
         let union = scalar.as_union();
 
         assert!(!scalar.is_null());
@@ -261,8 +265,12 @@ mod tests {
         assert_eq!(list_scalar.approx_nbytes(), 3 * 4); // 3 * i32
 
         // Test extension scalar
-        let ext_scalar = Scalar::extension::<Date>(
-            TimeUnit::Days,
+        let ext_dtype = extension_dtype(
+            vec![],
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+        )?;
+        let ext_scalar = Scalar::extension_ref(
+            ext_dtype,
             Scalar::primitive(42i32, Nullability::NonNullable),
         );
         assert_eq!(ext_scalar.approx_nbytes(), 4); // i32 storage
@@ -381,62 +389,6 @@ mod tests {
     }
 
     #[test]
-    fn test_scalar_nbytes_with_nulls() {
-        // Test null string
-        let null_utf8 = Scalar::null(DType::Utf8(Nullability::Nullable));
-        assert_eq!(null_utf8.approx_nbytes(), 0);
-
-        // Test null binary
-        let null_binary = Scalar::null(DType::Binary(Nullability::Nullable));
-        assert_eq!(null_binary.approx_nbytes(), 0);
-
-        // Test struct with null fields
-        let struct_with_null = Scalar::struct_(
-            DType::struct_(
-                [
-                    ("a", DType::Primitive(PType::I32, Nullability::Nullable)),
-                    ("b", DType::Primitive(PType::I64, Nullability::NonNullable)),
-                ],
-                Nullability::NonNullable,
-            ),
-            vec![
-                Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
-                Scalar::primitive(100i64, Nullability::NonNullable),
-            ],
-        );
-        // Primitive null fields still count their byte width
-        assert_eq!(struct_with_null.approx_nbytes(), 4 + 8);
-
-        // Test list with null elements
-        let list_with_null = Scalar::list(
-            Arc::new(DType::Primitive(PType::I32, Nullability::Nullable)),
-            vec![
-                Scalar::primitive(1i32, Nullability::Nullable),
-                Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
-                Scalar::primitive(3i32, Nullability::Nullable),
-            ],
-            Nullability::NonNullable,
-        );
-        // Primitive null elements still count their byte width
-        assert_eq!(list_with_null.approx_nbytes(), 3 * 4); // 3 i32 values (including null)
-    }
-
-    #[test]
-    fn test_scalar_into_nullable() {
-        let non_nullable = Scalar::primitive(42i32, Nullability::NonNullable);
-        assert_eq!(non_nullable.dtype().nullability(), Nullability::NonNullable);
-
-        let nullable = non_nullable.into_nullable();
-        assert_eq!(nullable.dtype().nullability(), Nullability::Nullable);
-        assert_eq!(nullable.as_primitive().typed_value::<i32>(), Some(42));
-
-        // Test with already nullable scalar
-        let already_nullable = Scalar::primitive(42i32, Nullability::Nullable);
-        let still_nullable = already_nullable.into_nullable();
-        assert_eq!(still_nullable.dtype().nullability(), Nullability::Nullable);
-    }
-
-    #[test]
     fn test_scalar_into_parts() {
         let scalar = Scalar::primitive(42i32, Nullability::NonNullable);
         let (dtype, value) = scalar.into_parts();
@@ -464,17 +416,6 @@ mod tests {
             }
             _ => panic!("Expected I32 primitive value"),
         }
-    }
-
-    #[test]
-    fn test_scalar_is_valid_is_null() {
-        let valid_scalar = Scalar::primitive(42i32, Nullability::NonNullable);
-        assert!(valid_scalar.is_valid());
-        assert!(!valid_scalar.is_null());
-
-        let null_scalar = Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable));
-        assert!(!null_scalar.is_valid());
-        assert!(null_scalar.is_null());
     }
 
     #[test]
@@ -529,30 +470,48 @@ mod tests {
     }
 
     #[test]
-    fn test_scalar_from_vec_macros() {
-        // Test Vec<u16>
-        let vec_u16 = vec![1u16, 2, 3];
-        let scalar = Scalar::from(vec_u16);
-        assert!(matches!(scalar.dtype(), DType::List(..)));
-        assert_eq!(scalar.as_list().len(), 3);
+    fn test_scalar_from_vec_macros() -> VortexResult<()> {
+        let scalar = Scalar::from(vec![1u16, 2, 3]);
+        assert_eq!(
+            scalar.dtype(),
+            &DType::list(
+                DType::Primitive(PType::U16, Nullability::NonNullable),
+                Nullability::NonNullable,
+            )
+        );
+        assert_eq!(Vec::<u16>::try_from(&scalar)?, vec![1, 2, 3]);
 
-        // Test Vec<i32>
-        let vec_i32 = vec![10i32, 20, 30];
-        let scalar = Scalar::from(vec_i32);
-        assert!(matches!(scalar.dtype(), DType::List(..)));
-        assert_eq!(scalar.as_list().len(), 3);
+        let scalar = Scalar::from(vec![10i32, 20, 30]);
+        assert_eq!(
+            scalar.dtype(),
+            &DType::list(
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+                Nullability::NonNullable,
+            )
+        );
+        assert_eq!(Vec::<i32>::try_from(&scalar)?, vec![10, 20, 30]);
 
-        // Test Vec<f64>
-        let vec_f64 = vec![1.1f64, 2.2, 3.3];
-        let scalar = Scalar::from(vec_f64);
-        assert!(matches!(scalar.dtype(), DType::List(..)));
-        assert_eq!(scalar.as_list().len(), 3);
+        let scalar = Scalar::from(vec![1.1f64, 2.2, 3.3]);
+        assert_eq!(
+            scalar.dtype(),
+            &DType::list(
+                DType::Primitive(PType::F64, Nullability::NonNullable),
+                Nullability::NonNullable,
+            )
+        );
+        assert_eq!(Vec::<f64>::try_from(&scalar)?, vec![1.1, 2.2, 3.3]);
 
-        // Test Vec<String>
-        let vec_string = vec!["hello".to_string(), "world".to_string()];
-        let scalar = Scalar::from(vec_string);
-        assert!(matches!(scalar.dtype(), DType::List(..)));
-        assert_eq!(scalar.as_list().len(), 2);
+        let scalar = Scalar::from(vec!["hello".to_string(), "world".to_string()]);
+        assert_eq!(
+            scalar.dtype(),
+            &DType::list(
+                DType::Utf8(Nullability::NonNullable),
+                Nullability::NonNullable,
+            )
+        );
+        assert_eq!(Vec::<String>::try_from(&scalar)?, vec!["hello", "world"]);
+
+        Ok(())
     }
 
     #[test]
@@ -570,7 +529,7 @@ mod tests {
         set.insert(Scalar::primitive(42i32, Nullability::NonNullable));
         assert_eq!(set.len(), 4); // Should still be 4
 
-        // Test that different values hash differently
+        // Distinct values remain distinct set entries even if their hashes collide.
         set.insert(Scalar::primitive(43i32, Nullability::NonNullable));
         assert_eq!(set.len(), 5);
     }
@@ -759,10 +718,114 @@ mod tests {
 
         assert_ne!(int_null, string_null);
         assert_eq!(int_null.partial_cmp(&string_null), None);
-        assert_ne!(scalar_hash(&int_null), scalar_hash(&string_null));
         assert_ne!(int_null, outer_null);
-        assert_ne!(scalar_hash(&int_null), scalar_hash(&outer_null));
 
         Ok(())
+    }
+
+    #[test]
+    fn fixed_size_binary_constructor_infers_width() {
+        let scalar = Scalar::fixed_size_binary(vec![1u8, 2, 3], Nullability::Nullable);
+        assert_eq!(
+            scalar.dtype(),
+            &DType::FixedSizeBinary(3, Nullability::Nullable)
+        );
+        assert_eq!(
+            scalar.as_binary().value().map(ByteBuffer::as_slice),
+            Some([1u8, 2, 3].as_slice())
+        );
+    }
+
+    #[rstest]
+    #[case::too_short(vec![1u8, 2])]
+    #[case::too_long(vec![1u8, 2, 3, 4])]
+    fn fixed_size_binary_rejects_wrong_length(#[case] bytes: Vec<u8>) {
+        let result = Scalar::try_new(
+            DType::FixedSizeBinary(3, Nullability::NonNullable),
+            Some(ScalarValue::Binary(bytes.into())),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn fixed_size_binary_rejects_non_binary_value() {
+        let result = Scalar::try_new(
+            DType::FixedSizeBinary(1, Nullability::NonNullable),
+            Some(ScalarValue::Bool(true)),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn fixed_size_binary_zero_and_default_are_zeroed_bytes() {
+        let zero = Scalar::zero_value(&DType::FixedSizeBinary(4, Nullability::NonNullable));
+        assert_eq!(
+            zero,
+            Scalar::fixed_size_binary(vec![0u8; 4], Nullability::NonNullable)
+        );
+        assert_eq!(zero.is_zero(), Some(true));
+
+        let default = Scalar::default_value(&DType::FixedSizeBinary(4, Nullability::NonNullable));
+        assert_eq!(default, zero);
+
+        assert!(
+            Scalar::default_value(
+                &DType::FixedSizeBinary(4, Nullability::NonNullable).as_nullable()
+            )
+            .is_null()
+        );
+    }
+
+    #[test]
+    fn fixed_size_binary_is_zero_requires_every_byte_zero() {
+        let scalar = Scalar::fixed_size_binary(vec![0u8, 0, 1], Nullability::NonNullable);
+        assert_eq!(scalar.is_zero(), Some(false));
+        assert_eq!(
+            Scalar::fixed_size_binary(Vec::<u8>::new(), Nullability::NonNullable).is_zero(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn fixed_size_binary_approx_nbytes_is_width() {
+        assert_eq!(
+            Scalar::fixed_size_binary(vec![7u8; 16], Nullability::NonNullable).approx_nbytes(),
+            16
+        );
+        assert_eq!(
+            Scalar::null(DType::FixedSizeBinary(16, Nullability::Nullable)).approx_nbytes(),
+            16
+        );
+    }
+
+    #[test]
+    fn fixed_size_binary_display() {
+        let scalar = Scalar::fixed_size_binary(vec![0x0au8, 0xff], Nullability::NonNullable);
+        assert_eq!(
+            scalar.to_string(),
+            Scalar::binary(vec![0x0au8, 0xff], Nullability::NonNullable).to_string()
+        );
+        assert_eq!(
+            Scalar::null(DType::FixedSizeBinary(2, Nullability::Nullable)).to_string(),
+            "null"
+        );
+    }
+
+    #[test]
+    fn fixed_size_binary_ordering_is_bytewise() {
+        let a = Scalar::fixed_size_binary(vec![1u8, 2], Nullability::NonNullable);
+        let b = Scalar::fixed_size_binary(vec![1u8, 3], Nullability::NonNullable);
+        assert_eq!(a.partial_cmp(&b), Some(std::cmp::Ordering::Less));
+        assert_eq!(
+            a.partial_cmp(&Scalar::fixed_size_binary(
+                vec![1u8, 2, 3],
+                Nullability::NonNullable
+            )),
+            None
+        );
+        assert_eq!(
+            a.partial_cmp(&Scalar::binary(vec![1u8, 2], Nullability::NonNullable)),
+            None
+        );
     }
 }

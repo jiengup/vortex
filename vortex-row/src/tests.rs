@@ -3,77 +3,116 @@
 
 //! Tests for the row encoder.
 
+use std::cmp::Ordering;
 use std::f64::consts::PI;
+use std::sync::LazyLock;
 
 use rstest::rstest;
+use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-use vortex_array::array_session;
 use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::MapArray;
+use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::UnionArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::WidenArray;
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
+use vortex_array::dtype::FieldName;
+use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::MapDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::dtype::StructFields;
+use vortex_array::dtype::UnionVariants;
+use vortex_array::dtype::half::f16;
 use vortex_array::dtype::i256;
-use vortex_array::extension::datetime::Date;
-use vortex_array::extension::datetime::TimeUnit;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
+use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
+use vortex_session::VortexSession;
+use vortex_temporal::datetime::Date;
+use vortex_temporal::datetime::TimeUnit;
 
+use crate::RowEncode;
 use crate::RowEncoder;
 use crate::RowEncodingOptions;
+use crate::RowSize;
 use crate::RowSortField;
+use crate::compute_row_sizes;
 use crate::compute_row_sizes_with_options;
 use crate::convert_columns;
 use crate::convert_columns_with_options;
 
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    vortex_temporal::initialize(&session);
+    session
+});
+
+static ROW_FN_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    crate::initialize(&session);
+    session
+});
+
 fn collect_row_bytes(array: &ListViewArray) -> Vec<Vec<u8>> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
+    assert_eq!(
+        array.dtype(),
+        &DType::list(
+            DType::Primitive(PType::U8, Nullability::NonNullable),
+            Nullability::NonNullable
+        )
+    );
     let nrows = array.len();
     (0..nrows)
         .map(|i| {
-            let slice = array.list_elements_at(i).unwrap();
+            let slice = array.list_elements_at(i, &mut ctx).unwrap();
             let p = slice.execute::<PrimitiveArray>(&mut ctx).unwrap();
             p.as_slice::<u8>().to_vec()
         })
         .collect()
 }
 
-/// Encode each column independently, sort the resulting row bytes, and check the permutation
-/// matches the natural sort order of `values`.
+fn assert_row_order(rows: &[Vec<u8>], len: usize, compare: impl Fn(usize, usize) -> Ordering) {
+    assert_eq!(rows.len(), len);
+    for i in 0..len {
+        for j in 0..len {
+            assert_eq!(rows[i].cmp(&rows[j]), compare(i, j), "rows {i} and {j}");
+        }
+    }
+}
+
 fn assert_sort_order_i64(values: Vec<i64>, descending: bool) -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let col = PrimitiveArray::from_iter(values.clone()).into_array();
     let field = RowSortField::new(descending, true);
     let encoded = convert_columns(&[col], &[field], &mut ctx)?;
     let rows = collect_row_bytes(&encoded);
 
-    // Build expected permutation: sort values naturally then compare to bytes-sorted order.
-    let mut idx: Vec<usize> = (0..values.len()).collect();
-    if descending {
-        idx.sort_by(|a, b| values[*b].cmp(&values[*a]));
-    } else {
-        idx.sort_by(|a, b| values[*a].cmp(&values[*b]));
-    }
-    let expected_order: Vec<Vec<u8>> = idx.iter().map(|&i| rows[i].clone()).collect();
-
-    let mut sorted = rows;
-    sorted.sort();
-    assert_eq!(
-        sorted, expected_order,
-        "Row-encoded bytes do not match natural sort order"
-    );
+    assert_row_order(&rows, values.len(), |i, j| {
+        if descending {
+            values[j].cmp(&values[i])
+        } else {
+            values[i].cmp(&values[j])
+        }
+    });
     Ok(())
 }
 
@@ -87,25 +126,19 @@ fn primitive_i64_roundtrip(#[case] descending: bool) -> VortexResult<()> {
 
 #[test]
 fn primitive_u32_sort_order() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let values: Vec<u32> = vec![0, 1, 100, u32::MAX, 42, 17];
     let col = PrimitiveArray::from_iter(values.clone()).into_array();
     let encoded = convert_columns(&[col], &[RowSortField::default()], &mut ctx)?;
     let rows = collect_row_bytes(&encoded);
 
-    let mut sorted_rows = rows.clone();
-    sorted_rows.sort();
-
-    let mut sorted_idx: Vec<usize> = (0..values.len()).collect();
-    sorted_idx.sort_by(|a, b| values[*a].cmp(&values[*b]));
-    let expected: Vec<Vec<u8>> = sorted_idx.iter().map(|&i| rows[i].clone()).collect();
-    assert_eq!(sorted_rows, expected);
+    assert_row_order(&rows, values.len(), |i, j| values[i].cmp(&values[j]));
     Ok(())
 }
 
 #[test]
 fn reject_temporal_extension_dtype_early() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let storage = PrimitiveArray::from_iter([2i32, -1, 0, 7]).into_array();
     let ext_dtype = Date::new(TimeUnit::Days, Nullability::NonNullable).erased();
     let col = ExtensionArray::new(ext_dtype, storage).into_array();
@@ -121,7 +154,7 @@ fn reject_temporal_extension_dtype_early() -> VortexResult<()> {
 
 #[test]
 fn reject_nested_temporal_extension_dtype_early() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let storage = PrimitiveArray::from_iter([2i32, -1, 0, 7]).into_array();
     let ext_dtype = Date::new(TimeUnit::Days, Nullability::NonNullable).erased();
     let date_col = ExtensionArray::new(ext_dtype, storage).into_array();
@@ -140,45 +173,41 @@ fn reject_nested_temporal_extension_dtype_early() -> VortexResult<()> {
 
 #[test]
 fn primitive_f64_sort_order() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
-    // We use IEEE total-ordering semantics: -0.0 < +0.0 in the byte encoding (matches
-    // `arrow-row`). Avoid -0.0 in the natural-order baseline since partial_cmp says
-    // -0.0 == 0.0.
-    let values: Vec<f64> = vec![-1.5, 0.0, 1.5, f64::INFINITY, f64::NEG_INFINITY, PI];
+    let mut ctx = SESSION.create_execution_ctx();
+    let values: Vec<f64> = vec![
+        -1.5,
+        -0.0,
+        0.0,
+        1.5,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        PI,
+        -f64::NAN,
+        f64::NAN,
+    ];
     let col = PrimitiveArray::from_iter(values.clone()).into_array();
     let encoded = convert_columns(&[col], &[RowSortField::default()], &mut ctx)?;
     let rows = collect_row_bytes(&encoded);
 
-    let mut sorted_rows = rows.clone();
-    sorted_rows.sort();
-
-    let mut sorted_idx: Vec<usize> = (0..values.len()).collect();
-    sorted_idx.sort_by(|a, b| values[*a].partial_cmp(&values[*b]).unwrap());
-    let expected: Vec<Vec<u8>> = sorted_idx.iter().map(|&i| rows[i].clone()).collect();
-    assert_eq!(sorted_rows, expected);
+    assert_row_order(&rows, values.len(), |i, j| values[i].total_cmp(&values[j]));
     Ok(())
 }
 
 #[test]
 fn bool_sort_order() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let col = BoolArray::from_iter([true, false, true, false]).into_array();
     let encoded = convert_columns(&[col], &[RowSortField::default()], &mut ctx)?;
     let rows = collect_row_bytes(&encoded);
 
-    let mut sorted = rows.clone();
-    sorted.sort();
-    // false rows come first (2x), true rows after (2x)
-    assert_eq!(sorted[0], rows[1]);
-    assert_eq!(sorted[1], rows[3]);
-    assert_eq!(sorted[2], rows[0]);
-    assert_eq!(sorted[3], rows[2]);
+    let values = [true, false, true, false];
+    assert_row_order(&rows, values.len(), |i, j| values[i].cmp(&values[j]));
     Ok(())
 }
 
 #[test]
 fn utf8_sort_order() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let values = vec![
         "banana",
         "apple",
@@ -191,19 +220,13 @@ fn utf8_sort_order() -> VortexResult<()> {
     let encoded = convert_columns(&[col], &[RowSortField::default()], &mut ctx)?;
     let rows = collect_row_bytes(&encoded);
 
-    let mut sorted = rows.clone();
-    sorted.sort();
-
-    let mut sorted_idx: Vec<usize> = (0..values.len()).collect();
-    sorted_idx.sort_by(|a, b| values[*a].cmp(values[*b]));
-    let expected: Vec<Vec<u8>> = sorted_idx.iter().map(|&i| rows[i].clone()).collect();
-    assert_eq!(sorted, expected);
+    assert_row_order(&rows, values.len(), |i, j| values[i].cmp(values[j]));
     Ok(())
 }
 
 #[test]
 fn multi_column_sort() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let ints: Vec<i32> = vec![1, 2, 1, 2, 1, 3];
     let strs = vec!["b", "a", "a", "b", "c", "z"];
     let col0 = PrimitiveArray::from_iter(ints.clone()).into_array();
@@ -215,18 +238,15 @@ fn multi_column_sort() -> VortexResult<()> {
     )?;
     let rows = collect_row_bytes(&encoded);
 
-    let mut sorted = rows.clone();
-    sorted.sort();
-    let mut idx: Vec<usize> = (0..ints.len()).collect();
-    idx.sort_by(|a, b| ints[*a].cmp(&ints[*b]).then_with(|| strs[*a].cmp(strs[*b])));
-    let expected: Vec<Vec<u8>> = idx.iter().map(|&i| rows[i].clone()).collect();
-    assert_eq!(sorted, expected);
+    assert_row_order(&rows, ints.len(), |i, j| {
+        ints[i].cmp(&ints[j]).then_with(|| strs[i].cmp(strs[j]))
+    });
     Ok(())
 }
 
 #[test]
 fn nulls_first_and_last() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let values: Vec<Option<i32>> = vec![Some(5), None, Some(1), None, Some(3)];
     let col = PrimitiveArray::from_option_iter(values.clone()).into_array();
 
@@ -237,6 +257,7 @@ fn nulls_first_and_last() -> VortexResult<()> {
         &mut ctx,
     )?;
     let rows = collect_row_bytes(&encoded);
+    assert_row_order(&rows, values.len(), |i, j| values[i].cmp(&values[j]));
     let mut sorted = rows;
     sorted.sort();
     // The first two sorted entries should be nulls
@@ -248,6 +269,12 @@ fn nulls_first_and_last() -> VortexResult<()> {
     // nulls_first=false
     let encoded = convert_columns(&[col], &[RowSortField::ascending().nulls_last()], &mut ctx)?;
     let rows = collect_row_bytes(&encoded);
+    assert_row_order(&rows, values.len(), |i, j| match (values[i], values[j]) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+    });
     let mut sorted = rows;
     sorted.sort();
     // The last two sorted entries should be nulls
@@ -260,7 +287,7 @@ fn nulls_first_and_last() -> VortexResult<()> {
 
 #[test]
 fn reusable_options_helpers() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let options = RowEncodingOptions::new([RowSortField::descending().nulls_last()]);
     assert_eq!(options.len(), 1);
     assert!(!options.is_empty());
@@ -276,46 +303,69 @@ fn reusable_options_helpers() -> VortexResult<()> {
     let encoder = RowEncoder::with_options(options.clone());
     assert_eq!(encoder.options(), Some(&options));
 
+    let expected_rows = vec![
+        vec![1, 127, 255, 255, 254],
+        vec![1, 127, 255, 255, 253],
+        vec![1, 127, 255, 255, 252],
+    ];
+    let expected_sizes = StructArray::from_fields(&[
+        ("fixed", PrimitiveArray::from_iter([5u32; 3]).into_array()),
+        ("var", PrimitiveArray::from_iter([0u32; 3]).into_array()),
+    ])?;
     let encoded = encoder.encode(std::slice::from_ref(&col), &mut ctx)?;
-    assert_eq!(encoded.len(), 3);
+    assert_eq!(collect_row_bytes(&encoded), expected_rows);
 
     let sizes = encoder.row_sizes(std::slice::from_ref(&col), &mut ctx)?;
-    assert_eq!(sizes.len(), 3);
+    assert_arrays_eq!(sizes, &expected_sizes, &mut ctx);
 
     let encoded = convert_columns_with_options(std::slice::from_ref(&col), &options, &mut ctx)?;
-    assert_eq!(encoded.len(), 3);
+    assert_eq!(collect_row_bytes(&encoded), expected_rows);
 
     let sizes = compute_row_sizes_with_options(std::slice::from_ref(&col), &options, &mut ctx)?;
-    assert_eq!(sizes.len(), 3);
+    assert_arrays_eq!(sizes, &expected_sizes, &mut ctx);
     Ok(())
 }
 
 #[test]
 fn row_encoder_new_accepts_sort_fields() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let encoder = RowEncoder::new([RowSortField::ascending()]);
     let col = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
 
     let encoded = encoder.encode(std::slice::from_ref(&col), &mut ctx)?;
-    assert_eq!(encoded.len(), 3);
+    assert_eq!(
+        collect_row_bytes(&encoded),
+        vec![
+            vec![1, 128, 0, 0, 1],
+            vec![1, 128, 0, 0, 2],
+            vec![1, 128, 0, 0, 3]
+        ]
+    );
     Ok(())
 }
 
 #[test]
 fn default_row_encoder_uses_default_fields() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let col0 = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
     let col1 = PrimitiveArray::from_iter([4i32, 5, 6]).into_array();
 
     let encoded = RowEncoder::default().encode(&[col0, col1], &mut ctx)?;
-    assert_eq!(encoded.len(), 3);
+    assert_eq!(
+        collect_row_bytes(&encoded),
+        vec![
+            vec![1, 128, 0, 0, 1, 1, 128, 0, 0, 4],
+            vec![1, 128, 0, 0, 2, 1, 128, 0, 0, 5],
+            vec![1, 128, 0, 0, 3, 1, 128, 0, 0, 6],
+        ]
+    );
     Ok(())
 }
 
 #[test]
 fn struct_sort_order() -> VortexResult<()> {
     use vortex_array::arrays::StructArray;
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let ids: Vec<i64> = vec![3, 1, 3, 1, 2];
     let names = vec!["b", "a", "a", "b", "z"];
     let id_arr = PrimitiveArray::from_iter(ids.clone()).into_array();
@@ -325,12 +375,9 @@ fn struct_sort_order() -> VortexResult<()> {
     let encoded = convert_columns(&[struct_arr], &[RowSortField::default()], &mut ctx)?;
     let rows = collect_row_bytes(&encoded);
 
-    let mut sorted = rows.clone();
-    sorted.sort();
-    let mut idx: Vec<usize> = (0..ids.len()).collect();
-    idx.sort_by(|a, b| ids[*a].cmp(&ids[*b]).then_with(|| names[*a].cmp(names[*b])));
-    let expected: Vec<Vec<u8>> = idx.iter().map(|&i| rows[i].clone()).collect();
-    assert_eq!(sorted, expected);
+    assert_row_order(&rows, ids.len(), |i, j| {
+        ids[i].cmp(&ids[j]).then_with(|| names[i].cmp(names[j]))
+    });
     Ok(())
 }
 
@@ -342,7 +389,7 @@ fn row_size_struct_shape() -> VortexResult<()> {
 
     use crate::compute_row_sizes;
 
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let ints: Vec<i32> = vec![1, 2, 3, 4, 5];
     let strs = vec!["a", "bb", "ccc", "", "eeeee"];
     let col0 = PrimitiveArray::from_iter(ints).into_array();
@@ -365,7 +412,7 @@ fn row_size_struct_shape() -> VortexResult<()> {
         .expect("fixed field should be a ConstantArray");
     assert_eq!(
         fixed_const.scalar(),
-        &vortex_array::scalar::Scalar::from(5u32),
+        &Scalar::from(5u32),
         "fixed scalar should be encoded primitive i32 width"
     );
 
@@ -377,12 +424,20 @@ fn row_size_struct_shape() -> VortexResult<()> {
     // sentinel(1) + 33 bytes (single block).
     let expected: Vec<u32> = vec![34, 34, 34, 1, 34];
     assert_eq!(v, expected.as_slice());
+    let expected = StructArray::from_fields(&[
+        ("fixed", PrimitiveArray::from_iter([5u32; 5]).into_array()),
+        (
+            "var",
+            PrimitiveArray::from_iter([34u32, 34, 34, 1, 34]).into_array(),
+        ),
+    ])?;
+    assert_arrays_eq!(struct_arr, expected, &mut ctx);
     Ok(())
 }
 
 #[test]
 fn single_buffer_invariant() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     // Encoded rows here are all > 12 bytes, forcing the Ref-view path that points back into
     // the shared data buffer.
     let nrows = 64usize;
@@ -399,7 +454,11 @@ fn single_buffer_invariant() -> VortexResult<()> {
     )?;
 
     let rows = collect_row_bytes(&encoded);
-    let expected_total: usize = rows.iter().map(|r| r.len()).sum();
+    assert_eq!(rows.len(), nrows);
+    assert!(rows.iter().all(|row| row.len() == 43));
+    assert!(encoded.elements().is::<Primitive>());
+    assert_eq!(encoded.elements().buffer_handles().len(), 1);
+    let expected_total = 64 * 43;
 
     // The shared data buffer holds the contiguous concatenation of every row's encoded bytes;
     // per-row allocations would produce many small buffers instead of one shared buffer.
@@ -411,6 +470,7 @@ fn single_buffer_invariant() -> VortexResult<()> {
         elements_len, expected_total,
         "elements buffer size mismatch"
     );
+    assert_row_order(&rows, nrows, |i, j| i.cmp(&j));
     Ok(())
 }
 
@@ -421,7 +481,7 @@ fn single_buffer_invariant() -> VortexResult<()> {
 /// boundaries always align.
 #[test]
 fn multi_column_varlen_empty_vs_nul_byte_string() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     // col1: empty vs single 0-byte. col2: same int for all rows.
     let col1 = VarBinViewArray::from_iter_str(["", "\0", "a", "ab"]).into_array();
     let col2 = PrimitiveArray::from_iter([1i32, 1, 1, 1]).into_array();
@@ -432,6 +492,8 @@ fn multi_column_varlen_empty_vs_nul_byte_string() -> VortexResult<()> {
     )?;
     let rows = collect_row_bytes(&encoded);
 
+    let values = ["", "\0", "a", "ab"];
+    assert_row_order(&rows, values.len(), |i, j| values[i].cmp(values[j]));
     // Logical natural order of col1: "" < "\0" < "a" < "ab".
     // Byte sort of the encoded rows must put them in that same order.
     let sorted_indices_by_bytes = {
@@ -452,7 +514,7 @@ fn multi_column_varlen_empty_vs_nul_byte_string() -> VortexResult<()> {
 /// the 3-sentinel scheme null=0x00, empty=0x01 differ at byte 0.
 #[test]
 fn multi_column_varlen_null_vs_empty() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let col1 = VarBinViewArray::from_iter_nullable_str([
         None::<&str>,
         Some(""),
@@ -469,6 +531,8 @@ fn multi_column_varlen_null_vs_empty() -> VortexResult<()> {
     )?;
     let rows = collect_row_bytes(&encoded);
 
+    let values = [None, Some(""), Some("a"), None, Some("")];
+    assert_row_order(&rows, values.len(), |i, j| values[i].cmp(&values[j]));
     // Nulls first, then empties, then non-empties — and all the col2 values are identical
     // so col1 fully determines the order.
     // Categorise each row by the leading byte of col1's encoding.
@@ -515,18 +579,13 @@ fn multi_column_varlen_null_vs_empty() -> VortexResult<()> {
 /// non-empty's first byte is smaller than empty's first byte.
 #[test]
 fn varlen_descending_empty_vs_non_empty() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let col = VarBinViewArray::from_iter_str(["a", "", "abc"]).into_array();
     let encoded = convert_columns(&[col], &[RowSortField::descending()], &mut ctx)?;
     let rows = collect_row_bytes(&encoded);
 
-    // Natural order: "" < "a" < "abc"; descending byte sort: "abc" first, "" last.
-    let mut sorted = rows.clone();
-    sorted.sort();
-    // sorted[0] = encoded("abc"), sorted[1] = encoded("a"), sorted[2] = encoded("")
-    assert_eq!(sorted[0], rows[2], "abc first in descending");
-    assert_eq!(sorted[1], rows[0], "a second");
-    assert_eq!(sorted[2], rows[1], "empty last");
+    let values = ["a", "", "abc"];
+    assert_row_order(&rows, values.len(), |i, j| values[j].cmp(values[i]));
     Ok(())
 }
 
@@ -541,7 +600,7 @@ fn null_struct_rows_with_varying_child_lengths_are_byte_equal() -> VortexResult<
     use vortex_array::validity::Validity;
     use vortex_buffer::BitBuffer;
 
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     // Build a nullable struct{name: utf8} where rows 0 and 2 are null but the underlying
     // child has different length data ("short" vs "much longer text data").
     let names =
@@ -566,40 +625,41 @@ fn null_struct_rows_with_varying_child_lengths_are_byte_equal() -> VortexResult<
 
 #[test]
 fn primitive_f32_sort_order() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
-    let values: Vec<f32> = vec![-1.5, 0.0, 1.5, f32::INFINITY, f32::NEG_INFINITY];
+    let mut ctx = SESSION.create_execution_ctx();
+    let values: Vec<f32> = vec![
+        -1.5,
+        -0.0,
+        0.0,
+        1.5,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -f32::NAN,
+        f32::NAN,
+    ];
     let col = PrimitiveArray::from_iter(values.clone()).into_array();
     let encoded = convert_columns(&[col], &[RowSortField::default()], &mut ctx)?;
     let rows = collect_row_bytes(&encoded);
-    let mut sorted_rows = rows.clone();
-    sorted_rows.sort();
-    let mut sorted_idx: Vec<usize> = (0..values.len()).collect();
-    sorted_idx.sort_by(|a, b| values[*a].partial_cmp(&values[*b]).unwrap());
-    let expected: Vec<Vec<u8>> = sorted_idx.iter().map(|&i| rows[i].clone()).collect();
-    assert_eq!(sorted_rows, expected);
+    assert_row_order(&rows, values.len(), |i, j| values[i].total_cmp(&values[j]));
     Ok(())
 }
 
 #[test]
 fn primitive_f16_sort_order() -> VortexResult<()> {
-    use vortex_array::dtype::half::f16;
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let values: Vec<f16> = vec![
         f16::from_f32(-1.5),
+        f16::from_bits(0x8000), // -0.0
         f16::from_f32(0.0),
         f16::from_f32(1.5),
         f16::INFINITY,
         f16::NEG_INFINITY,
+        f16::from_bits(0xFE00), // -NaN
+        f16::from_bits(0x7E00), // +NaN
     ];
     let col = PrimitiveArray::from_iter(values.clone()).into_array();
     let encoded = convert_columns(&[col], &[RowSortField::default()], &mut ctx)?;
     let rows = collect_row_bytes(&encoded);
-    let mut sorted_rows = rows.clone();
-    sorted_rows.sort();
-    let mut sorted_idx: Vec<usize> = (0..values.len()).collect();
-    sorted_idx.sort_by(|a, b| values[*a].partial_cmp(&values[*b]).unwrap());
-    let expected: Vec<Vec<u8>> = sorted_idx.iter().map(|&i| rows[i].clone()).collect();
-    assert_eq!(sorted_rows, expected);
+    assert_row_order(&rows, values.len(), |i, j| values[i].total_cmp(&values[j]));
     Ok(())
 }
 
@@ -613,7 +673,7 @@ fn variable_list_sort_order(
     #[case] field: RowSortField,
     #[case] expected_indices: Vec<usize>,
 ) -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     // [[1, 2], [1], [], [2], null, [1, 3]]
     let elements = PrimitiveArray::from_iter([1i32, 2, 2, 1, 3]).into_array();
     let offsets = buffer![0u32, 0, 0, 2, 0, 3].into_array();
@@ -623,18 +683,22 @@ fn variable_list_sort_order(
         offsets,
         sizes,
         Validity::from_iter([true, true, true, true, false, true]),
+        &mut ctx,
     );
 
     let rows = collect_row_bytes(&convert_columns(&[list.into_array()], &[field], &mut ctx)?);
     let mut actual_indices: Vec<usize> = (0..rows.len()).collect();
     actual_indices.sort_by(|&a, &b| rows[a].cmp(&rows[b]));
     assert_eq!(actual_indices, expected_indices);
+    for pair in expected_indices.windows(2) {
+        assert!(rows[pair[0]] < rows[pair[1]]);
+    }
     Ok(())
 }
 
 #[test]
 fn variable_list_prefix_order_precedes_following_column() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     // The second column deliberately has the opposite order. The list terminator must decide
     // [1] < [1, 2] before comparison can observe that following column.
     let lists = ListViewArray::new(
@@ -642,6 +706,7 @@ fn variable_list_prefix_order_precedes_following_column() -> VortexResult<()> {
         buffer![0u32, 0].into_array(),
         buffer![1u32, 2].into_array(),
         Validity::NonNullable,
+        &mut ctx,
     )
     .into_array();
     let suffix = PrimitiveArray::from_iter([i64::MAX, i64::MIN]).into_array();
@@ -651,13 +716,14 @@ fn variable_list_prefix_order_precedes_following_column() -> VortexResult<()> {
         &mut ctx,
     )?);
 
+    assert_eq!(rows.len(), 2);
     assert!(rows[0] < rows[1]);
     Ok(())
 }
 
 #[test]
 fn variable_list_null_element_prefix_precedes_following_column() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     // The child null sentinel and ascending list terminator are both zero.
     // The element marker must decide the list prefix before the following column.
     let mut lists = ListViewArray::new(
@@ -665,6 +731,7 @@ fn variable_list_null_element_prefix_precedes_following_column() -> VortexResult
         buffer![0u32, 0].into_array(),
         buffer![1u32, 2].into_array(),
         Validity::NonNullable,
+        &mut ctx,
     )
     .into_array();
     let suffix = PrimitiveArray::from_iter([i64::MAX, i64::MIN]).into_array();
@@ -679,7 +746,15 @@ fn variable_list_null_element_prefix_precedes_following_column() -> VortexResult
                     ],
                     &mut ctx,
                 )?);
-                assert_eq!(rows[0] < rows[1], !descending);
+                assert_eq!(rows.len(), 2);
+                assert_eq!(
+                    rows[0].cmp(&rows[1]),
+                    if descending {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }
+                );
             }
         }
         lists = ListViewArray::new(
@@ -687,6 +762,7 @@ fn variable_list_null_element_prefix_precedes_following_column() -> VortexResult
             buffer![0u32, 1].into_array(),
             buffer![1u32, 1].into_array(),
             Validity::NonNullable,
+            &mut ctx,
         )
         .into_array();
     }
@@ -695,7 +771,7 @@ fn variable_list_null_element_prefix_precedes_following_column() -> VortexResult
 
 #[test]
 fn map_sort_order() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let map_dtype = MapDType::try_new(
         DType::Primitive(PType::I32, Nullability::NonNullable),
         DType::Primitive(PType::I32, Nullability::NonNullable),
@@ -710,6 +786,7 @@ fn map_sort_order() -> VortexResult<()> {
         buffer![0u32, 0, 0, 2, 0].into_array(),
         buffer![2u32, 1, 0, 1, 2].into_array(),
         Validity::from_iter([true, true, true, true, false]),
+        &mut ctx,
     );
     let maps = MapArray::new(map_dtype, entry_lists).into_array();
 
@@ -721,28 +798,31 @@ fn map_sort_order() -> VortexResult<()> {
     let mut actual_indices: Vec<usize> = (0..rows.len()).collect();
     actual_indices.sort_by(|&a, &b| rows[a].cmp(&rows[b]));
     assert_eq!(actual_indices, vec![4, 2, 1, 0, 3]);
+    for pair in [4, 2, 1, 0, 3].windows(2) {
+        assert!(rows[pair[0]] < rows[pair[1]]);
+    }
     Ok(())
 }
 
-/// Chunks of one decimal column can compress to different physical value widths. The key
-/// width must come from the declared dtype, not the chunk's `values_type`, otherwise keys
-/// from different chunks are not memcmp-comparable.
+/// Row keys from chunks with differently compressed values must remain comparable.
 #[rstest]
 #[case::ascending(false)]
 #[case::descending(true)]
 fn decimal_keys_comparable_across_chunk_widths(#[case] descending: bool) -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
-    let dtype = DecimalDType::new(7, 5);
+    let mut ctx = SESSION.create_execution_ctx();
+    let dtype = DType::Decimal(DecimalDType::new(7, 2), Nullability::NonNullable);
     let field = RowSortField::new(descending, true);
 
-    // One logical DECIMAL(7, 5) column whose chunks compressed to different physical widths.
-    let chunk_i8 = DecimalArray::new(buffer![91i8, -5], dtype, Validity::NonNullable).into_array();
-    let chunk_i16 =
-        DecimalArray::new(buffer![484i16, 300], dtype, Validity::NonNullable).into_array();
+    let values_i8 = DecimalArray::from_iter([91i8, -5], DecimalDType::new(2, 2));
+    let chunk_i8 = WidenArray::try_new(values_i8.into_array(), dtype.clone())?.into_array();
+    let values_i16 = DecimalArray::from_iter([484i16, 300], DecimalDType::new(3, 2));
+    let chunk_i16 = WidenArray::try_new(values_i16.into_array(), dtype)?.into_array();
     let values: [i32; 4] = [91, -5, 484, 300];
 
     let keys_i8 = collect_row_bytes(&convert_columns(&[chunk_i8], &[field], &mut ctx)?);
     let keys_i16 = collect_row_bytes(&convert_columns(&[chunk_i16], &[field], &mut ctx)?);
+    assert_eq!(keys_i8.len(), 2);
+    assert_eq!(keys_i16.len(), 2);
     let keys = [keys_i8, keys_i16].concat();
 
     for (i, vi) in values.iter().enumerate() {
@@ -758,49 +838,32 @@ fn decimal_keys_comparable_across_chunk_widths(#[case] descending: bool) -> Vort
     Ok(())
 }
 
-/// A null slot's backing value is unspecified and might not fit the dtype-derived key width;
-/// encoding must ignore it rather than report a spurious overflow.
+/// A null row's key is independent of its raw payload, even when it exceeds the precision.
 #[test]
 fn decimal_null_slot_garbage_does_not_error() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let dtype = DecimalDType::new(7, 5);
     let field = RowSortField::new(false, true);
 
     let chunk = DecimalArray::new(
-        buffer![484i64, 10_000_000_000_000, 91],
+        buffer![484i32, i32::MAX, 91, i32::MIN],
         dtype,
-        Validity::from_iter([true, false, true]),
+        Validity::from_iter([true, false, true, false]),
+        &mut ctx,
     )
     .into_array();
 
     let keys = collect_row_bytes(&convert_columns(&[chunk], &[field], &mut ctx)?);
+    assert_eq!(keys.len(), 4);
+    assert_eq!(keys[1], keys[3]);
     assert!(keys[1] < keys[2], "null must sort before non-nulls");
     assert!(keys[2] < keys[0], "91 must sort before 484");
     Ok(())
 }
 
-/// A valid value too large for the dtype-derived key width must fail loudly instead of
-/// silently encoding a corrupt key.
-#[test]
-fn decimal_value_not_fitting_key_width_errors() {
-    let mut ctx = array_session().create_execution_ctx();
-    let dtype = DecimalDType::new(7, 5);
-    let field = RowSortField::new(false, true);
-
-    let chunk = DecimalArray::new(buffer![10_000_000_000_000i64], dtype, Validity::NonNullable)
-        .into_array();
-
-    let err = convert_columns(&[chunk], &[field], &mut ctx)
-        .expect_err("a valid value wider than the key width must be rejected");
-    assert!(
-        err.to_string().contains("does not fit"),
-        "expected a does-not-fit error, got: {err}"
-    );
-}
-
 #[test]
 fn decimal256_keys_preserve_order_and_physical_width_independence() -> VortexResult<()> {
-    let mut ctx = array_session().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let dtype = DecimalDType::new(76, 4);
     let large = i256::from_parts(0, 1 << 100);
     let values = [
@@ -817,9 +880,11 @@ fn decimal256_keys_preserve_order_and_physical_width_independence() -> VortexRes
                 values.into_iter().chain([i256::MIN]).collect(),
                 dtype,
                 Validity::from_iter([true, true, true, true, true, false]),
+                &mut ctx,
             )
             .into_array();
             let keys = collect_row_bytes(&convert_columns(&[array], &[field], &mut ctx)?);
+            assert_eq!(keys.len(), 6);
             assert!(keys.iter().all(|key| key.len() == 33));
             for (i, left) in values.iter().enumerate() {
                 for (j, right) in values.iter().enumerate() {
@@ -832,8 +897,12 @@ fn decimal256_keys_preserve_order_and_physical_width_independence() -> VortexRes
                 }
                 assert_eq!(keys[5] < keys[i], nulls_first);
             }
-            let narrow =
-                DecimalArray::new(buffer![-1i8, 0, 1], dtype, Validity::NonNullable).into_array();
+            let values = DecimalArray::from_iter([-1i16, 0, 1], DecimalDType::new(4, 4));
+            let narrow = WidenArray::try_new(
+                values.into_array(),
+                DType::Decimal(dtype, Nullability::NonNullable),
+            )?
+            .into_array();
             let narrow_keys = collect_row_bytes(&convert_columns(&[narrow], &[field], &mut ctx)?);
             assert_eq!(
                 narrow_keys,
@@ -841,5 +910,234 @@ fn decimal256_keys_preserve_order_and_physical_width_independence() -> VortexRes
             );
         }
     }
+    Ok(())
+}
+
+pub(super) fn collect_row_sizes(
+    sizes_arr: ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Vec<u32>> {
+    let struct_arr = sizes_arr.execute::<StructArray>(ctx)?;
+    let fixed = struct_arr
+        .unmasked_field(0)
+        .clone()
+        .execute::<PrimitiveArray>(ctx)?;
+    let var = struct_arr
+        .unmasked_field(1)
+        .clone()
+        .execute::<PrimitiveArray>(ctx)?;
+    Ok(fixed
+        .as_slice::<u32>()
+        .iter()
+        .zip(var.as_slice::<u32>().iter())
+        .map(|(&f, &v)| f + v)
+        .collect())
+}
+
+#[rstest]
+#[case::asc(false)]
+#[case::desc(true)]
+fn test_varlen_block_boundaries_and_xor_copy_block(#[case] descending: bool) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // Cover exact 32-byte block boundaries, multiples of 32, and multi-block payloads (0..=128)
+    // to exercise both ascending `copy_nonoverlapping` and descending `xor_copy_block`.
+    let lengths = [0usize, 1, 12, 13, 31, 32, 33, 63, 64, 65, 95, 96, 97, 128];
+    let payloads: Vec<Vec<u8>> = lengths
+        .iter()
+        .map(|&len| {
+            (0..len)
+                .map(|j| u8::try_from((j * 37 + 11) & 0xFF).unwrap())
+                .collect()
+        })
+        .collect();
+    // Prepend a 1-byte u8 column (2 encoded bytes) so varlen destination pointers are unaligned
+    // relative to 8-byte u64 boundaries inside `xor_copy_block`.
+    let prefix = PrimitiveArray::from_iter(vec![7u8; payloads.len()]).into_array();
+    let bin = VarBinViewArray::from_iter_bin(payloads.iter().map(Vec::as_slice)).into_array();
+
+    let fields = [
+        RowSortField::ascending(),
+        RowSortField::new(descending, true),
+    ];
+    let encoded = convert_columns(&[prefix.clone(), bin.clone()], &fields, &mut ctx)?;
+    let rows = collect_row_bytes(&encoded);
+    let sizes = collect_row_sizes(
+        compute_row_sizes(&[prefix, bin], &fields, &mut ctx)?,
+        &mut ctx,
+    )?;
+
+    for (i, payload) in payloads.iter().enumerate() {
+        assert_eq!(rows[i].len(), sizes[i] as usize);
+        let body = &rows[i][2..]; // skip 2-byte prefix column
+        if payload.is_empty() {
+            assert_eq!(body, &[if descending { !0x01u8 } else { 0x01u8 }]);
+            continue;
+        }
+        assert_eq!(body[0], if descending { !0x02u8 } else { 0x02u8 });
+        let blocks = payload.len().div_ceil(32);
+        assert_eq!(body.len(), 1 + blocks * 33);
+
+        let xor = if descending { 0xFFu8 } else { 0x00u8 };
+        for blk in 0..blocks {
+            let src_start = blk * 32;
+            let src_end = (src_start + 32).min(payload.len());
+            let chunk_len = src_end - src_start;
+            let dst_start = 1 + blk * 33;
+            for j in 0..chunk_len {
+                assert_eq!(
+                    body[dst_start + j],
+                    payload[src_start + j] ^ xor,
+                    "byte mismatch for len={} block={} offset={}",
+                    payload.len(),
+                    blk,
+                    j
+                );
+            }
+            for j in chunk_len..32 {
+                assert_eq!(body[dst_start + j], xor);
+            }
+            let expected_marker = if blk + 1 < blocks {
+                0xFFu8 ^ xor
+            } else {
+                u8::try_from(chunk_len)? ^ xor
+            };
+            assert_eq!(body[dst_start + 32], expected_marker);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_reject_unsupported_dtypes_and_invalid_inputs() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+
+    // Variant (top-level and nested).
+    let variant =
+        ConstantArray::new(Scalar::null(DType::Variant(Nullability::Nullable)), 2).into_array();
+    convert_columns(
+        std::slice::from_ref(&variant),
+        &[RowSortField::ascending()],
+        &mut ctx,
+    )
+    .expect_err("Variant must be rejected");
+    let variant_in_struct = StructArray::from_fields(&[("v", variant)])?.into_array();
+    convert_columns(&[variant_in_struct], &[RowSortField::ascending()], &mut ctx)
+        .expect_err("nested Variant must be rejected");
+
+    // Union (top-level and nested).
+    let variants = UnionVariants::try_new(
+        FieldNames::from([FieldName::from("a"), FieldName::from("b")]),
+        vec![
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            DType::Primitive(PType::U64, Nullability::NonNullable),
+        ],
+        vec![0, 1],
+    )?;
+    let union_arr = UnionArray::try_new(
+        PrimitiveArray::from_iter([0u8, 1]).into_array(),
+        variants,
+        vec![
+            PrimitiveArray::from_iter([1i32, 2]).into_array(),
+            PrimitiveArray::from_iter([10u64, 20]).into_array(),
+        ],
+    )?
+    .into_array();
+    convert_columns(
+        std::slice::from_ref(&union_arr),
+        &[RowSortField::ascending()],
+        &mut ctx,
+    )
+    .expect_err("Union must be rejected");
+    let union_in_list = ListViewArray::new(
+        union_arr,
+        buffer![0u32, 1].into_array(),
+        buffer![1u32, 1].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )
+    .into_array();
+    convert_columns(&[union_in_list], &[RowSortField::ascending()], &mut ctx)
+        .expect_err("nested Union must be rejected");
+
+    // Input validation errors in RowEncoder::prepare.
+    RowEncoder::default()
+        .encode(&[], &mut ctx)
+        .expect_err("empty column list must be rejected");
+    let c1 = PrimitiveArray::from_iter([1i32, 2]).into_array();
+    let c2 = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
+    RowEncoder::new([RowSortField::ascending()])
+        .encode(&[c1.clone(), c1.clone()], &mut ctx)
+        .expect_err("mismatched options count must be rejected");
+    RowEncoder::default()
+        .encode(&[c1, c2], &mut ctx)
+        .expect_err("mismatched column lengths must be rejected");
+    Ok(())
+}
+
+fn int() -> DType {
+    DType::Primitive(PType::I32, Nullability::NonNullable)
+}
+
+fn utf8() -> DType {
+    DType::Utf8(Nullability::Nullable)
+}
+
+fn struct_of(fields: impl IntoIterator<Item = (&'static str, DType)>) -> DType {
+    DType::Struct(
+        fields.into_iter().collect::<StructFields>(),
+        Nullability::NonNullable,
+    )
+}
+
+fn union_of_ints() -> VortexResult<DType> {
+    Ok(DType::Union(
+        UnionVariants::new(["a"].into(), vec![int()])?,
+        Nullability::NonNullable,
+    ))
+}
+
+/// `RowSize` and `RowEncode` take one sort field per column, and only column dtypes the row codec
+/// encodes.
+#[rstest]
+#[case::primitives(
+    vec![Ok(int()), Ok(DType::Primitive(PType::F64, Nullability::Nullable))],
+    2,
+    true
+)]
+#[case::utf8(vec![Ok(utf8())], 1, true)]
+#[case::list_of_struct(
+    vec![Ok(DType::list(struct_of([("a", int()), ("b", utf8())]), Nullability::Nullable))],
+    1,
+    true
+)]
+#[case::variant(vec![Ok(DType::Variant(Nullability::Nullable))], 1, false)]
+#[case::union(vec![union_of_ints()], 1, false)]
+#[case::extension(
+    vec![Ok(DType::Extension(Date::new(TimeUnit::Days, Nullability::NonNullable).erased()))],
+    1,
+    false
+)]
+#[case::variant_after_utf8_field(
+    vec![Ok(struct_of([("a", utf8()), ("v", DType::Variant(Nullability::Nullable))]))],
+    1,
+    false
+)]
+#[case::too_few_fields(vec![Ok(int()), Ok(int())], 1, false)]
+#[case::too_many_fields(vec![Ok(int())], 2, false)]
+#[case::no_columns(vec![], 0, false)]
+fn row_encoding_supports(
+    #[case] args: Vec<VortexResult<DType>>,
+    #[case] num_fields: usize,
+    #[case] supported: bool,
+) -> VortexResult<()> {
+    let args = args.into_iter().collect::<VortexResult<Vec<_>>>()?;
+    let options =
+        RowEncodingOptions::new(std::iter::repeat_n(RowSortField::ascending(), num_fields));
+    let kernels = ROW_FN_SESSION.kernels();
+    assert_eq!(
+        kernels.supports(&RowSize.bind(options.clone()), &args),
+        supported
+    );
+    assert_eq!(kernels.supports(&RowEncode.bind(options), &args), supported);
     Ok(())
 }

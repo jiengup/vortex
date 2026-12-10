@@ -77,7 +77,24 @@ impl ValidityBuilder {
 
         self.flush_pending();
         self.runs_len += len;
+
+        if let Some((last, last_len)) = self.runs.last_mut()
+            && !matches!(last, Validity::Array(_))
+            && std::mem::discriminant(last) == std::mem::discriminant(&validity)
+        {
+            *last_len += len;
+            return;
+        }
+
         self.runs.push((validity, len));
+    }
+
+    /// Reserves room for `additional` more runs.
+    ///
+    /// See [`ArrayBuilder::reserve_chunks`](crate::builders::ArrayBuilder::reserve_chunks); a
+    /// nested builder records one run per appended array.
+    pub fn reserve_runs(&mut self, additional: usize) {
+        self.runs.reserve(additional);
     }
 
     /// Allocates space for `additional` more bits in the null buffer.
@@ -110,13 +127,14 @@ impl ValidityBuilder {
             return nullability.into();
         }
 
-        let validity = Validity::concat(runs).vortex_expect("runs is not empty");
+        let validity = Validity::concat(runs)
+            .vortex_expect("builder runs are valid")
+            .vortex_expect("runs is not empty");
         if nullability == NonNullable {
             vortex_panic!("cannot finish a non-nullable builder holding {validity:?} validity");
         }
         validity
     }
-
     /// Moves whatever the null buffer holds into `runs`, keeping the runs in logical order.
     fn flush_pending(&mut self) {
         let len = self.pending.len();
@@ -133,17 +151,21 @@ impl ValidityBuilder {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use vortex_buffer::BufferAllocatorRef;
     use vortex_error::VortexResult;
     use vortex_mask::Mask;
+    use vortex_session::VortexSession;
 
     use super::ValidityBuilder;
     use crate::VortexSessionExecute;
-    use crate::array_session;
     use crate::arrays::Chunked;
     use crate::dtype::Nullability::NonNullable;
     use crate::dtype::Nullability::Nullable;
     use crate::validity::Validity;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     /// An arbitrary run length. `ValidityBuilder` treats no length specially, so the tests only
     /// need a length long enough to tell runs apart.
@@ -168,6 +190,12 @@ mod tests {
         assert!(
             array.is::<Chunked>(),
             "the runs should have been concatenated, not copied into one buffer",
+        );
+        assert_eq!(
+            Validity::Array(array)
+                .execute_mask(2 * RUN_LEN, &mut SESSION.create_execution_ctx())
+                .unwrap(),
+            Mask::from_iter((0..2 * RUN_LEN).map(|i| i % 2 == 0)),
         );
     }
 
@@ -205,7 +233,7 @@ mod tests {
     /// Bits and runs interleave, and have to come back out in the order they went in.
     #[test]
     fn test_bits_and_runs_keep_their_order() -> VortexResult<()> {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let mut builder = ValidityBuilder::new(0, BufferAllocatorRef::static_ref());
 
         builder.append_n_nulls(1);
@@ -246,7 +274,10 @@ mod tests {
         let mut builder = ValidityBuilder::new(0, BufferAllocatorRef::static_ref());
 
         builder.append_validity(Validity::AllInvalid, RUN_LEN);
-        assert_eq!(builder.finish_with_nullability(Nullable).maybe_len(), None);
+        assert!(matches!(
+            builder.finish_with_nullability(Nullable),
+            Validity::AllInvalid
+        ));
 
         assert_eq!(builder.len(), 0);
         builder.append_n_nulls(1);

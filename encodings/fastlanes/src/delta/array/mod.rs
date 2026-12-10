@@ -15,8 +15,10 @@ use vortex_error::vortex_ensure;
 
 use crate::Delta;
 
+pub(crate) mod chunks;
 pub mod delta_compress;
 pub mod delta_decompress;
+mod transpose;
 
 #[array_slots(Delta)]
 pub struct DeltaSlots {
@@ -46,7 +48,7 @@ pub struct DeltaSlots {
 /// use vortex_session::VortexSession;
 /// use vortex_fastlanes::Delta;
 ///
-/// let session = vortex_array::array_session();
+/// let session = VortexSession::empty();
 /// let primitive = PrimitiveArray::from_iter([1_u32, 2, 3, 5, 10, 11]);
 /// let array = Delta::try_from_primitive_array(&primitive, &mut session.create_execution_ctx()).unwrap();
 /// ```
@@ -61,7 +63,7 @@ pub struct DeltaSlots {
 /// use vortex_session::VortexSession;
 /// use vortex_fastlanes::Delta;
 ///
-/// let session = vortex_array::array_session();
+/// let session = VortexSession::empty();
 /// let primitive = PrimitiveArray::from_iter([-3_i32, -2, -1, 0, 1, 2]);
 /// let array = Delta::try_from_primitive_array(&primitive, &mut session.create_execution_ctx()).unwrap();
 /// ```
@@ -99,7 +101,7 @@ impl Display for DeltaData {
     }
 }
 
-pub trait DeltaArrayExt: DeltaArraySlotsExt {
+pub trait DeltaArrayExt: TypedArrayRef<Delta> {
     fn offset(&self) -> usize {
         self.offset
     }

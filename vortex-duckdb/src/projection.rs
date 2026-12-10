@@ -25,19 +25,27 @@ use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::convert::try_from_table_filter;
 use crate::convert::try_from_virtual_column_filter;
+use crate::cpp;
+use crate::duckdb::ExpressionClass;
 use crate::duckdb::LogicalType;
 use crate::duckdb::TableFilterClass;
+use crate::duckdb::TableFilterRef;
 use crate::duckdb::TableFilterSetRef;
 use crate::table_function::ColumnAggregate;
 
 // See MultiFileReader for constants
 
-/// "file_row_number" virtual column
-pub(crate) static FILE_ROW_NUMBER_COLUMN_IDX: u64 = 9223372036854775809;
+// SAFETY: The C++ bridge statically initializes this symbol as an immutable DuckDB idx_t (u64).
+unsafe extern "C" {
+    /// "file_row_number" virtual column
+    #[link_name = "DUCKDB_VX_FILE_ROW_NUMBER_COLUMN_ID"]
+    pub(crate) safe static FILE_ROW_NUMBER_COLUMN_IDX: u64;
+}
 
 /// See duckdb/src/common/constants.cpp
 pub(crate) fn is_virtual_column(id: u64) -> bool {
-    id >= 9223372036854775808u64
+    // SAFETY: duckdb::IsVirtualColumn is a pure predicate on a column_t value.
+    unsafe { cpp::duckdb_vx_is_virtual_column(id) }
 }
 
 #[derive(Debug, Clone)]
@@ -200,6 +208,17 @@ fn push_filter_expr(filter_exprs: &mut Vec<Expression>, expr: &Expression) {
     }
 }
 
+pub(crate) fn is_optional_table_filter(filter: &TableFilterRef) -> bool {
+    match filter.as_class() {
+        TableFilterClass::Optional(_) => true,
+        TableFilterClass::ExpressionRef(expr) => match expr.as_class() {
+            Some(ExpressionClass::BoundFunction(bfn)) => bfn.optional().is_some(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 impl Filter {
     /// Creates a table filter expression, row selection, and row range from the table filter set,
     /// column metadata, additional filter expressions, and the top-level DType.
@@ -218,7 +237,7 @@ impl Filter {
                 let idx_u: usize = idx.as_();
                 !is_virtual_column(column_ids[idx_u])
             }) {
-                has_non_optional_filter |= !matches!(ex.as_class(), TableFilterClass::Optional(_));
+                has_non_optional_filter |= !is_optional_table_filter(ex);
 
                 let idx_u: usize = idx.as_();
                 let col_idx: usize = column_ids[idx_u].as_();
@@ -326,13 +345,39 @@ mod tests {
         assert_eq!(result.file_row_number_column_pos, Some(0));
 
         input.column_ids = &[0, 1];
-        assert_ne!(Projection::new(input.clone()).projection, root());
+        assert_eq!(
+            Projection::new(input.clone()).projection,
+            pack(
+                [("a", get_item("a", root())), ("b", get_item("b", root()))],
+                false.into()
+            )
+        );
 
         input.column_ids = &[0, 2, 2];
-        assert_ne!(Projection::new(input.clone()).projection, root());
+        assert_eq!(
+            Projection::new(input.clone()).projection,
+            pack(
+                [
+                    ("a", get_item("a", root())),
+                    ("c", get_item("c", root())),
+                    ("c", get_item("c", root()))
+                ],
+                false.into()
+            )
+        );
 
         input.column_ids = &[2, 1, 0];
-        assert_ne!(Projection::new(input.clone()).projection, root());
+        assert_eq!(
+            Projection::new(input.clone()).projection,
+            pack(
+                [
+                    ("c", get_item("c", root())),
+                    ("b", get_item("b", root())),
+                    ("a", get_item("a", root()))
+                ],
+                false.into()
+            )
+        );
 
         // If any column has a projection expression, we can't use SELECT *
         let mut fields = [field("a"), field("b"), field("c")];
@@ -342,7 +387,17 @@ mod tests {
             projection_ids: &[],
             column_fields: &fields,
         };
-        assert_ne!(Projection::new(input).projection, root());
+        assert_eq!(
+            Projection::new(input).projection,
+            pack(
+                [
+                    ("a", lit(true)),
+                    ("b", get_item("b", root())),
+                    ("c", get_item("c", root())),
+                ],
+                false.into()
+            )
+        );
     }
 
     #[test]

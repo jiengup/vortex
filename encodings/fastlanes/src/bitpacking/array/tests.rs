@@ -21,8 +21,8 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::match_each_unsigned_integer_ptype;
-use vortex_array::scalar_fn::fns::cast::CastKernel;
-use vortex_array::scalar_fn::fns::cast::CastReduce;
+use vortex_array::scalar_fn::builtin::cast::CastKernel;
+use vortex_array::scalar_fn::builtin::cast::CastReduce;
 use vortex_array::validity::Validity;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
@@ -41,7 +41,7 @@ use crate::FoR;
 use crate::bitpacking::bitpack_compress::bitpack_to_best_bit_width;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    let session = vortex_array::array_session();
+    let session = VortexSession::empty();
     crate::initialize(&session);
     session
 });
@@ -170,7 +170,7 @@ fn equal_block_offsets_decode() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let original = uniform()?;
     let blocked = with_block_offsets(&original, buffer![128u64, 1024, 1920, 2816].into_array())?;
-    assert_arrays_eq!(original, blocked, &mut ctx);
+    assert_arrays_eq!(blocked, original, &mut ctx);
     Ok(())
 }
 
@@ -388,5 +388,24 @@ fn into_parts_preserves_block_offsets(#[case] offsets: ArrayRef) -> VortexResult
     )?;
     assert_eq!(rebuilt.len(), 1500);
     assert_eq!(rebuilt.offset(), 17);
+    Ok(())
+}
+
+#[test]
+fn test_all_null_slice_keeps_all_invalid_validity() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let bitpacked = BitPacked::try_new(
+        BufferHandle::new_host(ByteBuffer::zeroed(1024)),
+        PType::U32,
+        Validity::AllInvalid,
+        None,
+        8,
+        1024,
+        0,
+    )?;
+    let decoded = bitpacked
+        .slice(10..20)?
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    assert!(matches!(decoded.validity()?, Validity::AllInvalid));
     Ok(())
 }

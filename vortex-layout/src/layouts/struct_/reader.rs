@@ -1,63 +1,61 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::cell::Cell;
+use std::ops::BitAnd;
+use std::ops::Deref;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use futures::FutureExt;
-use futures::future::try_join_all;
 use futures::try_join;
 use itertools::Itertools;
-use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
-use vortex_array::arrays::StructArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
 use vortex_array::dtype::FieldName;
-use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::RESERVED_VALIDITY_FIELD_NAME;
 use vortex_array::dtype::StructFields;
 use vortex_array::expr::BoundExpression;
-use vortex_array::expr::ExactBoundExpr;
-use vortex_array::expr::analysis::AnnotationFn;
-use vortex_array::expr::bound::get_item;
-use vortex_array::expr::bound::is_not_null;
-use vortex_array::expr::bound::mask;
-use vortex_array::expr::bound::not;
-use vortex_array::expr::bound::pack;
-use vortex_array::expr::make_bound_free_field_annotator;
-use vortex_array::expr::transform::BoundPartitionedExpr;
-use vortex_array::expr::transform::partition_bound;
-use vortex_array::expr::traversal::NodeExt;
-use vortex_array::expr::traversal::Transformed;
-use vortex_array::expr::traversal::TraversalOrder;
-use vortex_array::scalar_fn::fns::get_item::GetItem;
-use vortex_array::scalar_fn::fns::is_not_null::IsNotNull;
-use vortex_array::scalar_fn::fns::is_null::IsNull;
-use vortex_array::scalar_fn::fns::mask::Mask as MaskFn;
-use vortex_array::scalar_fn::fns::pack::Pack;
-use vortex_array::scalar_fn::fns::select::FieldSelection;
-use vortex_array::scalar_fn::fns::select::Select;
-use vortex_array::validity::Validity;
+use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
+use vortex_array::scalar_fn::builtin::mask::Mask as MaskFn;
+use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+use vortex_expr::analysis::AnnotationFn;
+use vortex_expr::bound::cast;
+use vortex_expr::bound::get_item;
+use vortex_expr::bound::is_not_null;
+use vortex_expr::bound::mask;
+use vortex_expr::bound::not;
+use vortex_expr::bound::pack;
+use vortex_expr::transform::partition_bound;
+use vortex_expr::traversal::NodeExt;
+use vortex_expr::traversal::Transformed;
+use vortex_expr::traversal::TraversalOrder;
+use vortex_functions::is_null::IsNull;
+use vortex_functions::select::Select;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
-use vortex_utils::aliases::dash_map::DashMap;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::ArrayFuture;
+use crate::BoundaryMode;
 use crate::LayoutReader;
 use crate::LayoutReaderRef;
 use crate::LazyReaderChildren;
 use crate::RowSplits;
 use crate::SplitRange;
-use crate::layouts::partitioned::BoundPartitionedExprEval;
+use crate::analysis::make_bound_free_field_annotator;
+use crate::expr_cache::WeakExprCache;
+use crate::layouts::partitioned::PartitionedEval;
 use crate::layouts::struct_::StructLayout;
+use crate::layouts::struct_::pruning::unmask_pruning_filter;
 use crate::segments::SegmentSource;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -84,6 +82,16 @@ impl From<Item> for FieldName {
     }
 }
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum PartitionMode {
+    /// Preserves the nulls introduced by the parent struct.
+    Exact,
+    /// May strip the parent struct's validity mask where doing so can only add false positives
+    /// (never drop a row that matched the original filter), so any zone ruled out by the
+    /// unmasked filter is also ruled out by the original filter.
+    Pruning,
+}
+
 pub struct StructReader {
     layout: StructLayout,
     name: Arc<str>,
@@ -96,7 +104,10 @@ pub struct StructReader {
     expanded_root_expr: BoundExpression,
 
     field_lookup: Option<HashMap<FieldName, usize>>,
-    partitioned_expr_cache: DashMap<ExactBoundExpr, Arc<OnceLock<Partitioned>>>,
+    partitioned_expr_cache: WeakExprCache<Arc<OnceLock<Partitioned>>>,
+    /// Pruning may remove the parent mask. Cache its partition separately so exact reads
+    /// still apply the mask.
+    pruning_partitioned_expr_cache: Option<WeakExprCache<Arc<OnceLock<Partitioned>>>>,
 }
 
 impl StructReader {
@@ -152,7 +163,8 @@ impl StructReader {
             expanded_root_expr,
             lazy_children,
             field_lookup,
-            partitioned_expr_cache: DashMap::with_hasher_and_shard_amount(Default::default(), 8),
+            partitioned_expr_cache: WeakExprCache::with_shard_amount(8),
+            pruning_partitioned_expr_cache: nullable.then(|| WeakExprCache::with_shard_amount(8)),
         })
     }
 
@@ -200,41 +212,67 @@ impl StructReader {
     }
 
     /// Utility for partitioning an expression over the fields of a struct.
-    fn partition_expr(&self, expr: &BoundExpression) -> VortexResult<Partitioned> {
-        let key = ExactBoundExpr(expr.clone());
-
-        // Look up the cell under a shared shard lock; only a miss takes the write lock, and
-        // only for as long as it takes to insert an empty cell.
-        let cell = match self.partitioned_expr_cache.get(&key) {
-            Some(entry) => Arc::clone(entry.value()),
-            None => Arc::clone(
-                self.partitioned_expr_cache
-                    .entry(key)
-                    .or_insert_with(|| Arc::new(OnceLock::new()))
-                    .value(),
-            ),
+    fn partition_expr(
+        &self,
+        expr: &BoundExpression,
+        mode: PartitionMode,
+    ) -> VortexResult<CachedPartitioned> {
+        let mode = if self.dtype().is_nullable() {
+            mode
+        } else {
+            PartitionMode::Exact
         };
+        let cache = match mode {
+            PartitionMode::Exact => &self.partitioned_expr_cache,
+            PartitionMode::Pruning => self
+                .pruning_partitioned_expr_cache
+                .as_ref()
+                .vortex_expect("nullable struct always initializes pruning_partitioned_expr_cache"),
+        };
+
+        // Look up the cell under a shared shard lock; only a miss takes a write lock to insert an
+        // empty cell (and periodically sweeps dead keys).
+        let cell = cache.get_or_insert_with(expr, || Arc::new(OnceLock::new()));
+
         // All map guards are dropped here, so partitioning runs outside any shard lock.
         // Concurrent misses may compute redundantly; `get_or_init` keeps a single winner.
-
-        if let Some(value) = cell.get() {
-            return Ok(value.clone());
+        if cell.get().is_none() {
+            // Cache the bound trees themselves: rebinding would create fresh child identity and
+            // defeat downstream identity-keyed caches on every split.
+            let result = self.compute_partitioned_expr(expr, mode)?;
+            cell.get_or_init(|| result);
         }
-        // Cache the bound trees themselves: rebinding would create fresh child identity and defeat
-        // downstream `ExactBoundExpr` caches on every split.
-        let result = self.compute_partitioned_expr(expr)?;
-        Ok(cell.get_or_init(|| result).clone())
+
+        Ok(CachedPartitioned(cell))
     }
 
-    fn compute_partitioned_expr(&self, expr: &BoundExpression) -> VortexResult<Partitioned> {
-        if let Some(direct) = self.direct_projection(expr)? {
-            return Ok(Partitioned::Direct(Arc::new(direct)));
-        }
-
-        // First, we expand the root scope into the fields of the struct to ensure
-        // that partitioning works correctly.
-        let expr =
+    fn compute_partitioned_expr(
+        &self,
+        expr: &BoundExpression,
+        mode: PartitionMode,
+    ) -> VortexResult<Partitioned> {
+        let expanded =
             expand_struct_root(expr.clone(), &self.expanded_root_expr, self.struct_fields())?;
+
+        // Expansion can turn `$.a.b` into `mask($.a, is_not_null($)).b`. Optimizing moves the
+        // field read below the mask so the partition reads only `a.b`. The scan has already
+        // declared its dtype, so keep the expanded expression if optimization changes it. The
+        // expanded expression itself can differ: `$.f` of a nullable root is nullable, so its
+        // fields only regain their declared nullability once the partitions step into them.
+        let mut expr = if self.dtype().is_nullable()
+            && let Some(optimized) = expanded.try_optimize_recursive()?
+            && optimized.dtype() == expr.dtype()
+        {
+            optimized
+        } else {
+            expanded
+        };
+
+        if mode == PartitionMode::Pruning {
+            // The nullable root expands to `mask(fields, validity)`. Pass just this struct's
+            // validity so each child reader remains responsible for its own mask.
+            expr = unmask_pruning_filter(expr, self.expanded_root_expr.child(1))?;
+        }
 
         // Partition the expression into expressions that can be evaluated
         // over individual coordinates.
@@ -266,100 +304,13 @@ impl StructReader {
             .try_collect::<_, Vec<_>, _>()?
             .into_boxed_slice();
         partitioned.replace_partitions(partitions)?;
-
-        Ok(Partitioned::Multi(Arc::new(partitioned)))
-    }
-
-    /// Recognize projections that pass fields of a non-nullable struct through unchanged: `$`,
-    /// `select(..., $)` and `pack(name: $.field, ...)`.
-    ///
-    /// These read each field with its own root expression and assemble the result directly,
-    /// instead of partitioning a `pack` over every field and evaluating it lazily on top of the
-    /// field arrays, a per-field cost that dominates scans of wide tables.
-    fn direct_projection(&self, expr: &BoundExpression) -> VortexResult<Option<DirectProjection>> {
-        if self.dtype().is_nullable() {
-            return Ok(None);
+        if partitioned.partitions.is_empty() {
+            partitioned.root = partitioned.root.detach_identity();
         }
-        let fields = self.struct_fields();
-        let field_index = |name: &FieldName| {
-            fields
-                .find(name)
-                .ok_or_else(|| vortex_err!("Field {name} not found in struct layout"))
-        };
 
-        let (names, indices) = if expr.is_root() {
-            (fields.names().clone(), (0..fields.nfields()).collect())
-        } else if let Some(FieldSelection::Include(names)) = expr.as_opt::<Select>()
-            && expr.child(0).is_root()
-        {
-            let indices = names.iter().map(field_index).try_collect()?;
-            (names.clone(), indices)
-        } else if let Some(pack) = expr.as_opt::<Pack>()
-            && !pack.nullability.is_nullable()
-        {
-            let Some(indices) = expr
-                .children()
-                .iter()
-                .map(|child| {
-                    child
-                        .as_opt::<GetItem>()
-                        .filter(|_| child.child(0).is_root())
-                        .map(field_index)
-                })
-                .collect::<Option<VortexResult<Vec<_>>>>()
-            else {
-                return Ok(None);
-            };
-            (pack.names.clone(), indices?)
-        } else {
-            return Ok(None);
-        };
-
-        let fields = indices
-            .into_iter()
-            .map(|idx: usize| -> VortexResult<_> {
-                let dtype = fields
-                    .field_by_index(idx)
-                    .ok_or_else(|| vortex_err!("Field index {idx} out of bounds"))?;
-                Ok((idx, BoundExpression::new_root(dtype)))
-            })
-            .try_collect()?;
-        Ok(Some(DirectProjection { names, fields }))
-    }
-
-    /// Evaluate a [`DirectProjection`] by reading each field and packing the results.
-    fn direct_projection_evaluation(
-        &self,
-        direct: &DirectProjection,
-        row_range: &Range<u64>,
-        mask_fut: MaskFuture,
-    ) -> VortexResult<ArrayFuture> {
-        let field_futs: Vec<_> = direct
-            .fields
-            .iter()
-            .map(|(idx, expr)| {
-                self.field_reader_by_index(*idx)?
-                    .projection_evaluation(row_range, expr, mask_fut.clone())
-                    .map_err(|err| {
-                        err.with_context(format!(
-                            "While evaluating projection of field {}",
-                            self.struct_fields()
-                                .field_name(*idx)
-                                .vortex_expect("field index is in bounds")
-                        ))
-                    })
-            })
-            .try_collect()?;
-        let names = direct.names.clone();
-
-        Ok(async move {
-            let (fields, mask) = try_join!(try_join_all(field_futs), mask_fut)?;
-            Ok(
-                StructArray::try_new(names, fields, mask.true_count(), Validity::NonNullable)?
-                    .into_array(),
-            )
-        }
-        .boxed())
+        Ok(Partitioned::Multi(Arc::new(PartitionedEval::new(
+            partitioned,
+        )?)))
     }
 }
 
@@ -402,12 +353,22 @@ fn expand_struct_root(
         Some(validity) => mask(expr, validity.clone()),
         None => expr,
     };
+    let parent_is_cast = Cell::new(false);
+    let with_dtype = |expanded: BoundExpression, node: &BoundExpression, under_cast: bool| {
+        if under_cast && expanded.dtype() != node.dtype() {
+            cast(expanded, node.dtype().clone())
+        } else {
+            expanded
+        }
+    };
 
     Ok(expr
         .transform_down(|node| {
+            let is_cast = node.as_scalar().is_some_and(|f| f.is::<Cast>());
+            let under_cast = parent_is_cast.replace(is_cast);
             if node.is_root() {
                 return Ok(Transformed {
-                    value: expanded_root.clone(),
+                    value: with_dtype(expanded_root.clone(), &node, under_cast),
                     changed: true,
                     order: TraversalOrder::Skip,
                 });
@@ -447,11 +408,9 @@ fn expand_struct_root(
                         packed.children()[idx].clone()
                     })
                     .collect();
+                let selected = pack(names.into_iter().zip(children), Nullability::NonNullable);
                 return Ok(Transformed {
-                    value: with_validity(pack(
-                        names.into_iter().zip(children),
-                        Nullability::NonNullable,
-                    )),
+                    value: with_dtype(with_validity(selected), &node, under_cast),
                     changed: true,
                     order: TraversalOrder::Skip,
                 });
@@ -534,18 +493,20 @@ enum Partitioned {
     /// An expression which only operates over a single coordinate
     Single(Item, BoundExpression),
     /// An expression which operates over multiple coordinates
-    Multi(Arc<BoundPartitionedExpr<Item>>),
-    /// A projection that passes fields through unchanged, see
-    /// [`StructReader::direct_projection`].
-    Direct(Arc<DirectProjection>),
+    Multi(Arc<PartitionedEval<Item>>),
 }
 
-/// The fields read by a pass-through projection of a non-nullable struct.
-struct DirectProjection {
-    /// The output field names.
-    names: FieldNames,
-    /// The struct field index for each output field, with the root expression it is read with.
-    fields: Vec<(usize, BoundExpression)>,
+/// A cached partitioning, borrowed from the cache rather than cloned for every split.
+struct CachedPartitioned(Arc<OnceLock<Partitioned>>);
+
+impl Deref for CachedPartitioned {
+    type Target = Partitioned;
+
+    fn deref(&self) -> &Partitioned {
+        self.0
+            .get()
+            .vortex_expect("partition_expr initializes the cell")
+    }
 }
 
 impl LayoutReader for StructReader {
@@ -567,19 +528,94 @@ impl LayoutReader for StructReader {
         split_range: &SplitRange,
         splits: &mut RowSplits,
     ) -> VortexResult<()> {
-        // Register splits for the validity child, if there is one
-        if let Some(validity_ref) = self.validity()? {
-            validity_ref.register_splits(field_mask, split_range, splits)?;
+        if splits.mode() == BoundaryMode::PositionsOnly {
+            if let Some(validity_ref) = self.validity()? {
+                validity_ref.register_splits(field_mask, split_range, splits)?;
+            }
+            self.layout.matching_fields(field_mask, |mask, idx| {
+                self.field_reader_by_index(idx)?
+                    .register_splits(&[mask], split_range, splits)
+            })?;
+            // Pushed last so it extends the final field's ascending run.
+            splits.push(split_range.root_row_range().end);
+            return Ok(());
         }
 
+        let end = split_range.root_row_range().end;
+        let validity = self.validity()?;
+        let mut fields = Vec::new();
         self.layout.matching_fields(field_mask, |mask, idx| {
-            self.field_reader_by_index(idx)?
-                .register_splits(&[mask], split_range, splits)
+            fields.push((mask, idx));
+            Ok(())
         })?;
 
-        // In the case of an empty struct, we need to register the end split. Pushed last so it
-        // extends the final field's ascending run rather than starting a run of its own.
-        splits.push(split_range.root_row_range().end);
+        if usize::from(validity.is_some()) + fields.len() <= 1 {
+            if let Some(validity_ref) = validity {
+                validity_ref.register_splits(field_mask, split_range, splits)?;
+            }
+            for (mask, idx) in fields {
+                self.field_reader_by_index(idx)?
+                    .register_splits(&[mask], split_range, splits)?;
+            }
+
+            splits.push(end);
+            return Ok(());
+        }
+
+        // Repeated boundary sets cannot change which positions every child shares. Keep their
+        // inherited soft and pinned marks even when their positions match the previous child.
+        let mut children = 0;
+        let mut previous_len = 0;
+        let mut all = Vec::new();
+        let mut soft = Vec::new();
+        let mut pinned = Vec::new();
+        let mut add = |child: RowSplits| {
+            let (boundaries, child_soft, child_pinned) = child.into_sorted_deduped_with_marks();
+            if boundaries.is_empty() {
+                return;
+            }
+            soft.extend(child_soft);
+            pinned.extend(child_pinned);
+            if children > 0 && all[all.len() - previous_len..] == boundaries[..] {
+                return;
+            }
+            children += 1;
+            previous_len = boundaries.len();
+            all.extend(boundaries);
+        };
+        if let Some(validity_ref) = validity {
+            let mut child = splits.new_like(16);
+            validity_ref.register_splits(field_mask, split_range, &mut child)?;
+            add(child);
+        }
+        for (mask, idx) in fields {
+            let mut child = splits.new_like(16);
+            self.field_reader_by_index(idx)?
+                .register_splits(&[mask], split_range, &mut child)?;
+            add(child);
+        }
+
+        // Each child contributes a position at most once, so its run length counts the children
+        // that share it. With one surviving child, `all` is already sorted.
+        if children > 1 {
+            all.sort_unstable();
+            for run in all.chunk_by(|a, b| a == b) {
+                if run.len() < children && run[0] != end {
+                    soft.push(run[0]);
+                }
+            }
+            all.dedup();
+        }
+        soft.sort_unstable();
+        soft.dedup();
+
+        splits.extend_ascending(all);
+        splits.mark_soft(soft);
+        splits.mark_pinned(pinned);
+
+        // Append the struct's end even when its children contributed no boundaries, keeping the
+        // collected positions in one ascending run.
+        splits.push(end);
 
         Ok(())
     }
@@ -591,7 +627,7 @@ impl LayoutReader for StructReader {
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
         // Partition the expression into expressions that can be evaluated over individual fields
-        match &self.partition_expr(expr)? {
+        match &*self.partition_expr(expr, PartitionMode::Pruning)? {
             Partitioned::Single(name, partition) => {
                 let reader = self.field_reader(name)?;
                 reader
@@ -602,10 +638,26 @@ impl LayoutReader for StructReader {
                         ))
                     })
             }
-            Partitioned::Multi(_) | Partitioned::Direct(_) => {
-                // TODO(ngates): if all partitions are boolean, we can use a pruning evaluation. Otherwise
-                //  there's not much we can do? Maybe... it's complicated...
-                Ok(MaskFuture::ready(mask))
+            Partitioned::Multi(_) => {
+                // Only split after single-field delegation so field readers see whole predicates.
+                // AND/OR compose conservative "may match" masks, even for nullable predicates;
+                // other multi-field operators cannot generally combine these masks (e.g. NOT).
+                let Some(operator @ (BooleanOperator::And | BooleanOperator::Or)) =
+                    expr.as_opt::<Boolean>().copied()
+                else {
+                    return Ok(MaskFuture::ready(mask));
+                };
+                let lhs = self.pruning_evaluation(row_range, &expr.children()[0], mask.clone())?;
+                let rhs = self.pruning_evaluation(row_range, &expr.children()[1], mask.clone())?;
+                Ok(MaskFuture::new(mask.len(), async move {
+                    let (lhs, rhs) = try_join!(lhs, rhs)?;
+                    let combined = if operator == BooleanOperator::And {
+                        &lhs & &rhs
+                    } else {
+                        &lhs | &rhs
+                    };
+                    Ok(mask.bitand(&combined))
+                }))
             }
         }
     }
@@ -617,7 +669,7 @@ impl LayoutReader for StructReader {
         mask: MaskFuture,
     ) -> VortexResult<MaskFuture> {
         // Partition the expression into expressions that can be evaluated over individual fields
-        match &self.partition_expr(expr)? {
+        match &*self.partition_expr(expr, PartitionMode::Exact)? {
             Partitioned::Single(name, partition) => {
                 let reader = self.field_reader(name)?;
                 reader
@@ -648,12 +700,6 @@ impl LayoutReader for StructReader {
                 },
                 self.session.clone(),
             ),
-            Partitioned::Direct(_) => {
-                vortex_bail!(
-                    "Cannot evaluate struct projection {expr} as a filter over {}",
-                    self.name
-                )
-            }
         }
     }
 
@@ -664,7 +710,7 @@ impl LayoutReader for StructReader {
         mask_fut: MaskFuture,
     ) -> VortexResult<ArrayFuture> {
         // Partition the expression into expressions that can be evaluated over individual fields
-        match &self.partition_expr(expr)? {
+        match &*self.partition_expr(expr, PartitionMode::Exact)? {
             Partitioned::Single(name, partition) => {
                 let reader = self.field_reader(name)?;
                 reader
@@ -685,9 +731,6 @@ impl LayoutReader for StructReader {
                         })
                 })
             }
-            Partitioned::Direct(direct) => {
-                self.direct_projection_evaluation(direct, row_range, mask_fut)
-            }
         }
     }
 
@@ -698,7 +741,9 @@ impl LayoutReader for StructReader {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::sync::Arc;
+    use std::sync::OnceLock;
 
     use rstest::fixture;
     use rstest::rstest;
@@ -707,46 +752,75 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::array_session;
     use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::ListArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::assert_nth_scalar;
     use vortex_array::dtype::DType;
+    use vortex_array::dtype::FieldMask;
     use vortex_array::dtype::FieldName;
+    use vortex_array::dtype::FieldNames;
+    use vortex_array::dtype::FieldPath;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::RESERVED_VALIDITY_FIELD_NAME;
     use vortex_array::dtype::StructFields;
-    use vortex_array::expr::Expression;
-    use vortex_array::expr::and;
-    use vortex_array::expr::col;
-    use vortex_array::expr::eq;
-    use vortex_array::expr::get_item;
-    use vortex_array::expr::gt;
-    use vortex_array::expr::is_not_null;
-    use vortex_array::expr::is_null;
-    use vortex_array::expr::lit;
-    use vortex_array::expr::or;
-    use vortex_array::expr::pack;
-    use vortex_array::expr::root;
-    use vortex_array::expr::select;
-    use vortex_array::expr::select_exclude;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
+    use vortex_expr::Expression;
+    use vortex_expr::and;
+    use vortex_expr::cast;
+    use vortex_expr::col;
+    use vortex_expr::eq;
+    use vortex_expr::get_item;
+    use vortex_expr::gt;
+    use vortex_expr::is_not_null;
+    use vortex_expr::lit;
+    use vortex_expr::lt;
+    use vortex_expr::mask;
+    use vortex_expr::not;
+    use vortex_expr::or;
+    use vortex_expr::pack;
+    use vortex_expr::root;
+    use vortex_functions::expr::is_null;
+    use vortex_functions::expr::select;
+    use vortex_functions::expr::select_exclude;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
+    use vortex_session::registry::ReadContext;
 
+    use super::Partitioned;
+    use super::StructReader;
+    use crate::BoundaryMode;
     use crate::LayoutReaderRef;
     use crate::LayoutRef;
     use crate::LayoutStrategy;
+    use crate::children::OwnedLayoutChildren;
+    use crate::expr_cache::WeakExprCache;
+    use crate::layouts::chunked::ChunkedLayout;
+    use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
+    use crate::layouts::flat::FlatLayout;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::layouts::list::writer::ListLayoutStrategy;
+    use crate::layouts::repartition::RepartitionStrategy;
+    use crate::layouts::repartition::RepartitionWriterOptions;
+    use crate::layouts::struct_::StructLayout;
     use crate::layouts::table::TableStrategy;
+    use crate::layouts::zoned::writer::ZonedLayoutOptions;
+    use crate::layouts::zoned::writer::ZonedStrategy;
+    use crate::scan::split_by::SplitBy;
+    use crate::scan::split_by::register_boundaries;
+    use crate::segments::CountingSegmentSource;
+    use crate::segments::SegmentId;
     use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
@@ -828,6 +902,365 @@ mod tests {
         .unwrap();
 
         (segments, layout)
+    }
+
+    /// A leaf writer that chunks every `rows` rows.
+    fn chunked_every(rows: usize) -> Arc<dyn LayoutStrategy> {
+        Arc::new(RepartitionStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            RepartitionWriterOptions {
+                block_size_minimum: 0,
+                block_len_multiple: rows,
+                block_size_target: None,
+                canonicalize: false,
+            },
+        ))
+    }
+
+    /// A struct of 12,000 rows whose field `a` chunks every 1,000 rows and `b` every 3,000,
+    /// written in `pieces` pushes. With `chunked`, the struct is itself a chunk of a chunked layout
+    /// per push.
+    fn misaligned_struct_layout(
+        pieces: usize,
+        chunked: bool,
+        nullable: bool,
+    ) -> VortexResult<(Arc<dyn SegmentSource>, LayoutRef)> {
+        let ctx = ArrayContext::empty();
+        let segments = Arc::new(TestSegments::default());
+        let (ptr, eof) = SequenceId::root().split();
+        let table = TableStrategy::new(chunked_every(2000), chunked_every(1000))
+            .with_field_writer(FieldPath::from_name("b"), chunked_every(3000));
+        let strategy: Arc<dyn LayoutStrategy> = if chunked {
+            Arc::new(ChunkedLayoutStrategy::new(table))
+        } else {
+            Arc::new(table)
+        };
+        let rows = 12_000 / pieces;
+        let chunks = (0..pieces)
+            .map(|piece| {
+                let start = i32::try_from(piece * rows)?;
+                let end = start + i32::try_from(rows)?;
+                Ok(StructArray::try_from_iter_with_validity(
+                    [
+                        ("a", PrimitiveArray::from_iter(start..end).into_array()),
+                        ("b", PrimitiveArray::from_iter(start..end).into_array()),
+                    ],
+                    if nullable {
+                        Validity::Array(
+                            BoolArray::from_iter((start..end).map(|row| row % 2 == 0)).into_array(),
+                        )
+                    } else {
+                        Validity::NonNullable
+                    },
+                )?
+                .into_array())
+            })
+            .collect::<VortexResult<Vec<ArrayRef>>>()?;
+        let dtype = chunks[0].dtype().clone();
+        let segments2 = Arc::<TestSegments>::clone(&segments);
+        let layout = block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            strategy
+                .write_stream(
+                    ctx.into(),
+                    segments2,
+                    ChunkedArray::try_new(chunks, dtype)?
+                        .into_array()
+                        .to_array_stream()
+                        .sequenced(ptr),
+                    eof,
+                    &session,
+                )
+                .await
+        })?;
+        Ok((segments, layout))
+    }
+
+    /// A struct of 6,400 rows: field `a` is chunked every 150 rows, and field `l` is a list layout
+    /// with four elements per row, chunked every four elements. The list reader maps them to its
+    /// grid of 64 cells, one every 100 rows.
+    fn struct_with_list_layout() -> VortexResult<(Arc<dyn SegmentSource>, LayoutRef)> {
+        let rows = 6_400u32;
+        let mut ctx = SESSION.create_execution_ctx();
+        let list = ListArray::try_new(
+            PrimitiveArray::from_iter(0..rows * 4).into_array(),
+            PrimitiveArray::from_iter((0..=rows).map(|row| row * 4)).into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?
+        .into_array();
+        let array = StructArray::try_from_iter([
+            ("a", PrimitiveArray::from_iter(0..rows).into_array()),
+            ("l", list),
+        ])?
+        .into_array();
+
+        let segments = Arc::new(TestSegments::default());
+        let (ptr, eof) = SequenceId::root().split();
+        let strategy = TableStrategy::new(
+            Arc::new(FlatLayoutStrategy::default()),
+            Arc::new(FlatLayoutStrategy::default()),
+        )
+        .with_field_writer(FieldPath::from_name("a"), chunked_every(150))
+        .with_field_writer(
+            FieldPath::from_name("l"),
+            Arc::new(ListLayoutStrategy::default().with_elements(chunked_every(4))),
+        );
+
+        let segments2 = Arc::<TestSegments>::clone(&segments);
+        let layout = block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            strategy
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    segments2,
+                    array.to_array_stream().sequenced(ptr),
+                    eof,
+                    &session,
+                )
+                .await
+        })?;
+        Ok((segments, layout))
+    }
+
+    #[test]
+    fn list_grid_boundaries_survive_sub_splitting() -> VortexResult<()> {
+        let (segments, layout) = struct_with_list_layout()?;
+        let grid = (0..=64).map(|cell| cell * 100).collect::<Vec<u64>>();
+
+        let a_chunk_ends = (1..43).map(|chunk| chunk * 150).collect::<Vec<u64>>();
+        let mut expected = grid.clone();
+        expected.extend(&a_chunk_ends);
+        expected.sort_unstable();
+        expected.dedup();
+
+        // Only the list has the grid boundaries, but they are pinned, not soft. The chunk ends of
+        // `a` that are not on the grid are soft.
+        let (boundaries, soft) = boundaries_and_soft(Arc::clone(&segments), &layout)?;
+        assert_eq!(boundaries, expected);
+
+        let off_grid = a_chunk_ends
+            .into_iter()
+            .filter(|row| row % 100 != 0)
+            .collect::<Vec<u64>>();
+        assert_eq!(soft, off_grid);
+
+        // The scan merges the soft slivers away and keeps the grid.
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let splits = SplitBy::default().splits(reader.as_ref(), &(0..6_400), &[FieldMask::All])?;
+        assert_eq!(splits, grid);
+        Ok(())
+    }
+
+    /// Registers `layout`'s boundaries over its rows, as a scan does.
+    fn boundaries_and_soft(
+        segments: Arc<dyn SegmentSource>,
+        layout: &LayoutRef,
+    ) -> VortexResult<(Vec<u64>, Vec<u64>)> {
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        Ok(register_boundaries(
+            reader.as_ref(),
+            &(0..reader.row_count()),
+            &[FieldMask::All],
+            BoundaryMode::WithSoftMarks,
+        )?
+        .into_sorted_deduped_with_soft())
+    }
+
+    #[test]
+    fn boundaries_only_some_fields_have_are_soft() -> VortexResult<()> {
+        let (segments, layout) = misaligned_struct_layout(1, false, false)?;
+        let (boundaries, soft) = boundaries_and_soft(segments, &layout)?;
+        // `a` chunks every 1,000 rows and `b` every 3,000, so only `b`'s are shared.
+        assert_eq!(boundaries, (0..=12).map(|k| k * 1000).collect::<Vec<u64>>());
+        assert_eq!(
+            soft,
+            (1..12)
+                .filter(|k| k % 3 != 0)
+                .map(|k| k * 1000)
+                .collect::<Vec<u64>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_ends_above_the_struct_stay_hard() -> VortexResult<()> {
+        // Two top-level chunks of 6,000 rows, each a struct whose `a` chunks every 1,000 rows and
+        // `b` every 3,000: the top-level chunk end at 6,000 is every column's, so it stays hard.
+        let (segments, layout) = misaligned_struct_layout(2, true, false)?;
+        let (boundaries, soft) = boundaries_and_soft(segments, &layout)?;
+        assert_eq!(boundaries, (0..=12).map(|k| k * 1000).collect::<Vec<u64>>());
+        assert!(!soft.contains(&6000), "the chunk end is soft: {soft:?}");
+        assert!(!soft.contains(&3000) && !soft.contains(&9000), "{soft:?}");
+        assert!(soft.contains(&1000) && soft.contains(&7000), "{soft:?}");
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::non_nullable(false, vec![0, 3000, 6000, 9000, 12000])]
+    // Validity chunks every 2,000 rows, so only 6,000 is every child's boundary.
+    #[case::nullable(true, vec![0, 6000, 12000])]
+    fn scan_merges_soft_boundaries_including_validity_boundaries(
+        #[case] nullable: bool,
+        #[case] expected: Vec<u64>,
+    ) -> VortexResult<()> {
+        let (segments, layout) = misaligned_struct_layout(1, false, nullable)?;
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        assert_eq!(
+            SplitBy::default().splits(
+                reader.as_ref(),
+                &(0..reader.row_count()),
+                &[FieldMask::All],
+            )?,
+            expected,
+        );
+        Ok(())
+    }
+
+    fn split_test_chunks(lengths: &[u64]) -> LayoutRef {
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let children = lengths
+            .iter()
+            .map(|&len| {
+                FlatLayout::new(len, dtype.clone(), SegmentId::from(0), ReadContext::new([]))
+                    .into_layout()
+            })
+            .collect();
+        ChunkedLayout::new(
+            lengths.iter().sum(),
+            dtype,
+            OwnedLayoutChildren::layout_children(children),
+        )
+        .into_layout()
+    }
+
+    fn split_test_struct(fields: Vec<(&str, LayoutRef)>) -> LayoutRef {
+        let dtype = DType::Struct(
+            StructFields::from_iter(
+                fields
+                    .iter()
+                    .map(|(name, layout)| (*name, layout.dtype().clone())),
+            ),
+            Nullability::NonNullable,
+        );
+        StructLayout::new(
+            6,
+            dtype,
+            fields.into_iter().map(|(_, layout)| layout).collect(),
+        )
+        .into_layout()
+    }
+
+    const FINE_CHUNKS: &[u64] = &[2, 2, 2];
+    const COARSE_CHUNKS: &[u64] = &[4, 2];
+
+    #[rstest]
+    #[case::consecutive_duplicates(&[FINE_CHUNKS, FINE_CHUNKS, COARSE_CHUNKS], &[2])]
+    #[case::separated_duplicates(&[FINE_CHUNKS, COARSE_CHUNKS, FINE_CHUNKS], &[2])]
+    #[case::all_identical(&[FINE_CHUNKS, FINE_CHUNKS, FINE_CHUNKS], &[])]
+    fn split_collection_repeated_child_boundaries(
+        #[case] chunk_lengths: &[&[u64]],
+        #[case] expected_soft: &[u64],
+        #[values(BoundaryMode::PositionsOnly, BoundaryMode::WithSoftMarks)] mode: BoundaryMode,
+    ) -> VortexResult<()> {
+        let fields = ["a", "b", "c"]
+            .into_iter()
+            .zip(
+                chunk_lengths
+                    .iter()
+                    .map(|lengths| split_test_chunks(lengths)),
+            )
+            .collect();
+        let layout = split_test_struct(fields);
+        let reader = layout.new_reader(
+            "".into(),
+            Arc::new(TestSegments::default()),
+            &SESSION,
+            &Default::default(),
+        )?;
+        let (boundaries, soft) =
+            register_boundaries(reader.as_ref(), &(0..6), &[FieldMask::All], mode)?
+                .into_sorted_deduped_with_soft();
+        assert_eq!(boundaries, vec![0, 2, 4, 6]);
+        assert_eq!(
+            soft,
+            if mode == BoundaryMode::WithSoftMarks {
+                expected_soft
+            } else {
+                &[]
+            }
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::single_child(true, false)]
+    #[case::nested_first(false, true)]
+    #[case::nested_last(false, false)]
+    fn split_collection_preserves_inherited_soft_marks(
+        #[case] single_child: bool,
+        #[case] nested_first: bool,
+        #[values(BoundaryMode::PositionsOnly, BoundaryMode::WithSoftMarks)] mode: BoundaryMode,
+        #[values(0..6, 0..0)] range: std::ops::Range<u64>,
+    ) -> VortexResult<()> {
+        let nested = split_test_struct(vec![
+            ("fine", split_test_chunks(&[2, 2, 2])),
+            ("coarse", split_test_chunks(&[6])),
+        ]);
+        let mut fields = vec![("nested", nested)];
+        if !single_child {
+            // Identical positions, but only the nested child's interior boundaries are soft.
+            fields.push(("aligned", split_test_chunks(&[2, 2, 2])));
+            if !nested_first {
+                fields.reverse();
+            }
+        }
+        let layout = split_test_struct(fields);
+        let reader = layout.new_reader(
+            "".into(),
+            Arc::new(TestSegments::default()),
+            &SESSION,
+            &Default::default(),
+        )?;
+        let (boundaries, soft) =
+            register_boundaries(reader.as_ref(), &range, &[FieldMask::All], mode)?
+                .into_sorted_deduped_with_soft();
+        assert_eq!(
+            boundaries,
+            if range.is_empty() {
+                vec![0]
+            } else {
+                vec![0, 2, 4, 6]
+            }
+        );
+        assert_eq!(
+            soft,
+            if !range.is_empty() && mode == BoundaryMode::WithSoftMarks {
+                vec![2, 4]
+            } else {
+                vec![]
+            }
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    fn split_collection_empty_struct(
+        #[values(BoundaryMode::PositionsOnly, BoundaryMode::WithSoftMarks)] mode: BoundaryMode,
+    ) -> VortexResult<()> {
+        let layout = split_test_struct(vec![]);
+        let reader = layout.new_reader(
+            "".into(),
+            Arc::new(TestSegments::default()),
+            &SESSION,
+            &Default::default(),
+        )?;
+        let (boundaries, soft) =
+            register_boundaries(reader.as_ref(), &(0..6), &[FieldMask::All], mode)?
+                .into_sorted_deduped_with_soft();
+        assert_eq!(boundaries, vec![0, 6]);
+        assert!(soft.is_empty());
+        Ok(())
     }
 
     #[fixture]
@@ -929,6 +1362,155 @@ mod tests {
         (segments, layout)
     }
 
+    /// Writes `{id, s: {a, b, c}}`, where the struct `s` is null in row 0.
+    #[fixture]
+    fn table_with_null_struct_layout() -> (Arc<dyn SegmentSource>, LayoutRef) {
+        let segments = Arc::new(TestSegments::default());
+        let (ptr, eof) = SequenceId::root().split();
+        let strategy = TableStrategy::new(
+            Arc::new(FlatLayoutStrategy::default()),
+            Arc::new(FlatLayoutStrategy::default()),
+        );
+        let s = StructArray::try_from_iter_with_validity(
+            [
+                ("a", buffer![7, 2, 3].into_array()),
+                ("b", buffer![4, 5, 6].into_array()),
+                ("c", buffer![8, 9, 10].into_array()),
+            ],
+            Validity::Array(BoolArray::from_iter([false, true, true]).into_array()),
+        )
+        .unwrap();
+        let table = StructArray::try_from_iter([
+            ("id", buffer![0, 1, 2].into_array()),
+            ("s", s.into_array()),
+        ])
+        .unwrap();
+        let segments2 = Arc::<TestSegments>::clone(&segments);
+        let layout = block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            strategy
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    segments2,
+                    table.into_array().to_array_stream().sequenced(ptr),
+                    eof,
+                    &session,
+                )
+                .await
+        })
+        .unwrap();
+
+        (segments, layout)
+    }
+
+    /// Projecting a nullable struct reads only the fields it keeps, plus the struct validity.
+    #[rstest]
+    #[case::select_one_field(select(["b"], root()), 2)]
+    #[case::whole_struct(root(), 4)]
+    fn test_nullable_struct_projection_request_count(
+        #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+        #[case] expr: Expression,
+        #[case] expected_requests: usize,
+    ) -> VortexResult<()> {
+        let source = Arc::new(CountingSegmentSource::new(segments));
+        let reader = layout.new_reader(
+            "".into(),
+            Arc::clone(&source) as _,
+            &SESSION,
+            &Default::default(),
+        )?;
+        let expr = expr.bind(reader.dtype())?;
+        let project = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
+        let result = block_on(move |_| project)?;
+
+        assert_eq!(source.requests(), expected_requests);
+        let mut ctx = SESSION.create_execution_ctx();
+        let result = result.execute::<StructArray>(&mut ctx)?;
+        assert_eq!(
+            result.validity()?.execute_mask(3, &mut ctx)?,
+            Mask::from_iter([false, true, true])
+        );
+        assert_arrays_eq!(
+            result.unmasked_field_by_name("b")?,
+            PrimitiveArray::from_iter([4i32, 5, 6]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    /// Masking a nullable struct keeps the nullability of its fields.
+    #[rstest]
+    fn test_nullable_struct_projection_masked_to_null(
+        #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) -> VortexResult<()> {
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let expr = mask(root(), lit(false)).bind(reader.dtype())?;
+        let project = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
+        let result = block_on(move |_| project)?;
+        assert_eq!(result.dtype(), expr.dtype());
+        Ok(())
+    }
+
+    /// Projecting a pruned nullable struct column, with `select` or a masked `pack`, reads only
+    /// the fields it keeps, plus the struct validity.
+    #[rstest]
+    #[case::select(
+        select(["b"], get_item("s", root())),
+        PrimitiveArray::from_iter([4i32, 5, 6]).into_array(),
+    )]
+    // Reading `b` through the nullable `s` also nulls it where `s` is null.
+    #[case::masked_pack(
+        mask(
+            pack([("b", get_item("b", get_item("s", root())))], Nullability::NonNullable),
+            is_not_null(get_item("s", root())),
+        ),
+        PrimitiveArray::from_option_iter([None, Some(5i32), Some(6)]).into_array(),
+    )]
+    fn test_pruned_nullable_struct_column_reads_only_kept_fields(
+        #[from(table_with_null_struct_layout)] (segments, layout): (
+            Arc<dyn SegmentSource>,
+            LayoutRef,
+        ),
+        #[case] s_projection: Expression,
+        #[case] expected_b: ArrayRef,
+    ) -> VortexResult<()> {
+        let source = Arc::new(CountingSegmentSource::new(segments));
+        let reader = layout.new_reader(
+            "".into(),
+            Arc::clone(&source) as _,
+            &SESSION,
+            &Default::default(),
+        )?;
+        let expr = pack(
+            [("id", get_item("id", root())), ("s", s_projection)],
+            Nullability::NonNullable,
+        )
+        .bind(reader.dtype())?;
+        let project = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
+        let result = block_on(move |_| project)?;
+
+        // `id`, `s.b` and the validity of `s`; `s.a` and `s.c` are never requested.
+        assert_eq!(source.requests(), 3);
+        let mut ctx = SESSION.create_execution_ctx();
+        let result = result.execute::<StructArray>(&mut ctx)?;
+        assert_arrays_eq!(
+            result.unmasked_field_by_name("id")?,
+            PrimitiveArray::from_iter([0i32, 1, 2]),
+            &mut ctx
+        );
+        let s = result
+            .unmasked_field_by_name("s")?
+            .clone()
+            .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(s.names().as_ref(), ["b"].map(FieldName::from));
+        assert_eq!(
+            s.validity()?.execute_mask(3, &mut ctx)?,
+            Mask::from_iter([false, true, true])
+        );
+        assert_arrays_eq!(s.unmasked_field_by_name("b")?, expected_b, &mut ctx);
+        Ok(())
+    }
+
     #[rstest]
     fn test_struct_layout_or(
         #[from(struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
@@ -1002,7 +1584,7 @@ mod tests {
     fn test_struct_layout_select(
         #[from(struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
     ) {
-        let mut ctx = array_session().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let reader = layout
             .new_reader("".into(), segments, &SESSION, &Default::default())
             .unwrap();
@@ -1043,7 +1625,7 @@ mod tests {
         );
     }
 
-    /// Field pass-through projections take the direct path; the rest must match it.
+    /// Pass-through projections skip evaluating the partition root; the rest must match them.
     #[rstest]
     #[case::root(root(), &[("a", [7, 2]), ("b", [4, 5]), ("c", [4, 5])])]
     #[case::select(select(["c", "a"], root()), &[("c", [4, 5]), ("a", [7, 2])])]
@@ -1110,7 +1692,7 @@ mod tests {
         // ...and the result is masked with the validity of the parent StructArray
         assert_eq!(
             result
-                .execute_scalar(0, &mut array_session().create_execution_ctx())
+                .execute_scalar(0, &mut SESSION.create_execution_ctx())
                 .unwrap(),
             Scalar::null(result.dtype().clone()),
         );
@@ -1191,6 +1773,52 @@ mod tests {
     }
 
     #[rstest]
+    fn test_constant_mask_projection_preserves_declared_dtype(
+        #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) -> VortexResult<()> {
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let expr = mask(lit(1i32), lit(true)).bind(reader.dtype())?;
+
+        let future = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
+        let result = block_on(|_| future)?;
+
+        assert_eq!(result.dtype(), expr.dtype());
+        let expected = PrimitiveArray::from_option_iter([Some(1i32); 3]);
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    #[rstest]
+    fn test_constant_projection_evicts_from_partition_cache(
+        #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) -> VortexResult<()> {
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let struct_reader = reader
+            .as_any()
+            .downcast_ref::<StructReader>()
+            .vortex_expect("root reader is StructReader");
+
+        let live = pack([("x", lit(1))], false.into()).bind(reader.dtype())?;
+        drop(struct_reader.partition_expr(&live, super::PartitionMode::Exact)?);
+
+        for _ in 0..(WeakExprCache::<Arc<OnceLock<Partitioned>>>::EVICT_INTERVAL - 1) {
+            let dead = pack([("x", lit(2))], false.into()).bind(reader.dtype())?;
+            drop(struct_reader.partition_expr(&dead, super::PartitionMode::Exact)?);
+        }
+
+        // The sweep evicted all earlier dead constant projections while keeping `live` and the
+        // final triggering entry.
+        assert_eq!(struct_reader.partitioned_expr_cache.len(), 2);
+        assert!(
+            struct_reader
+                .partitioned_expr_cache
+                .get_cloned(&live)
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[rstest]
     fn test_root_projection_over_nullable_struct(
         #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
     ) -> VortexResult<()> {
@@ -1202,15 +1830,35 @@ mod tests {
                 .projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))
                 .unwrap()
         })?;
-        assert_eq!(result.dtype(), reader.dtype());
+        let expected = StructArray::try_from_iter_with_validity(
+            [
+                ("a", buffer![7i32, 2, 3].into_array()),
+                ("b", buffer![4i32, 5, 6].into_array()),
+                ("c", buffer![4i32, 5, 6].into_array()),
+            ],
+            Validity::Array(BoolArray::from_iter([false, true, true]).into_array()),
+        )?;
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
 
-        let mut probe = result.probe();
-        let scalar = probe.execute_scalar(0, &mut ctx)?;
-        assert!(scalar.is_null());
-
-        let scalar = probe.execute_scalar(1, &mut ctx)?;
-        let field = scalar.as_struct().field_by_idx(0).unwrap();
-        assert_eq!(field, Scalar::primitive(2, false.into()));
+    #[rstest]
+    #[case(root(), &["a", "b", "c"])]
+    #[case(select(["a", "c"], root()), &["a", "c"])]
+    fn test_cast_to_nullable_fields_over_nullable_struct(
+        #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+        #[case] input: Expression,
+        #[case] names: &[&str],
+    ) -> VortexResult<()> {
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let field = DType::Primitive(PType::I32, Nullability::Nullable);
+        let target = DType::struct_(
+            names.iter().map(|&name| (name, field.clone())),
+            Nullability::Nullable,
+        );
+        let expr = cast(input, target.clone()).bind(reader.dtype())?;
+        let future = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
+        assert_eq!(block_on(|_| future)?.dtype(), &target);
         Ok(())
     }
 
@@ -1251,18 +1899,12 @@ mod tests {
         let result = block_on(move |_| future)?;
 
         let mut ctx = SESSION.create_execution_ctx();
-        if nullable {
-            assert_eq!(
-                result.dtype(),
-                &DType::Primitive(PType::I32, Nullability::Nullable)
-            );
-            assert!(result.execute_scalar(0, &mut ctx)?.is_null());
-            assert_nth_scalar!(result, 1, 20, &mut ctx);
-            assert_nth_scalar!(result, 2, 30, &mut ctx);
+        let expected = if nullable {
+            PrimitiveArray::from_option_iter([None, Some(20i32), Some(30)])
         } else {
-            let expected = PrimitiveArray::from_iter([10i32, 20, 30]);
-            assert_arrays_eq!(result, expected, &mut ctx);
-        }
+            PrimitiveArray::from_iter([10i32, 20, 30])
+        };
+        assert_arrays_eq!(result, expected, &mut ctx);
         Ok(())
     }
 
@@ -1328,8 +1970,7 @@ mod tests {
         .into_array())
     }
 
-    fn nested_validity_reader(root_nullable: bool) -> VortexResult<LayoutReaderRef> {
-        let array = nested_validity_array(root_nullable)?;
+    fn write_flat_table(array: ArrayRef) -> VortexResult<LayoutReaderRef> {
         let ctx = ArrayContext::empty();
         let segments = Arc::new(TestSegments::default());
         let (ptr, eof) = SequenceId::root().split();
@@ -1355,14 +1996,14 @@ mod tests {
         expr: Expression,
         mask: Mask,
     ) -> VortexResult<ArrayRef> {
-        let reader = nested_validity_reader(root_nullable)?;
+        let reader = write_flat_table(nested_validity_array(root_nullable)?)?;
         let expr = expr.bind(reader.dtype())?;
         let future = reader.projection_evaluation(&(0..6), &expr, MaskFuture::ready(mask))?;
         block_on(move |_| future)
     }
 
     fn nested_validity_filter(root_nullable: bool, expr: Expression) -> VortexResult<Mask> {
-        let reader = nested_validity_reader(root_nullable)?;
+        let reader = write_flat_table(nested_validity_array(root_nullable)?)?;
         let expr = expr.bind(reader.dtype())?;
         let future = reader.filter_evaluation(&(0..6), &expr, MaskFuture::new_true(6))?;
         block_on(move |_| future)
@@ -1370,6 +2011,44 @@ mod tests {
 
     fn a_b() -> Expression {
         get_item("b", col("a"))
+    }
+
+    #[test]
+    fn test_normalized_nullable_leaves_roundtrip() -> VortexResult<()> {
+        // Rows 0 and 1 hold real values behind null structs. Rows 2 and 3 have a null in
+        // just one leaf, so both leaves still need their own validity after normalization.
+        let numbers = PrimitiveArray::from_option_iter([Some(10i32), Some(20), None, Some(40)]);
+        let text = VarBinViewArray::from_iter_nullable_str([
+            Some("hidden by root"),
+            Some("hidden by s"),
+            Some("visible string"),
+            None,
+        ]);
+        let nested = StructArray::try_from_iter_with_validity(
+            [("n", numbers.into_array()), ("text", text.into_array())],
+            Validity::from_iter([false, false, true, true]),
+        )?;
+        let input = StructArray::try_from_iter_with_validity(
+            [("s", nested.into_array())],
+            Validity::from_iter([false, true, true, true]),
+        )?
+        .into_array();
+        let reader = write_flat_table(input.clone())?;
+
+        let numbers = PrimitiveArray::from_option_iter([None, None, None, Some(40i32)]);
+        let text =
+            VarBinViewArray::from_iter_nullable_str([None, None, Some("visible string"), None]);
+        let mut ctx = SESSION.create_execution_ctx();
+        for (expr, expected) in [
+            (root(), input),
+            (get_item("n", col("s")), numbers.into_array()),
+            (get_item("text", col("s")), text.into_array()),
+        ] {
+            let expr = expr.bind(reader.dtype())?;
+            let read = reader.projection_evaluation(&(0..4), &expr, MaskFuture::new_true(4))?;
+            assert_arrays_eq!(block_on(move |_| read)?, expected, &mut ctx);
+        }
+        Ok(())
     }
 
     #[rstest]
@@ -1463,6 +2142,21 @@ mod tests {
         let expected = StructArray::try_from_iter_with_validity(
             [("c", c.into_array())],
             Validity::Array(validity.into_array()),
+        )?;
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    #[test]
+    fn test_empty_nested_selection_preserves_nulls() -> VortexResult<()> {
+        let projection = select(FieldNames::empty(), a_b());
+        let result = nested_validity_project(true, projection, Mask::new_true(6))?;
+
+        let expected = StructArray::try_new(
+            FieldNames::empty(),
+            [],
+            6,
+            Validity::from_iter([false, false, false, true, true, true]),
         )?;
         assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
         Ok(())
@@ -1596,10 +2290,10 @@ mod tests {
         Ok(())
     }
 
-    /// A field named [`RESERVED_VALIDITY_FIELD_NAME`] clashes with the validity partition of a
-    /// nullable struct. Such names are reserved and not supported.
+    /// A reserved field name can resolve the integer field as a boolean validity mask or the
+    /// validity mask as the integer field, depending on partition order. Both failures mention bool.
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "bool")]
     fn test_validity_partition_name_clash() {
         validity_partition_name_clash().unwrap();
     }
@@ -1681,7 +2375,7 @@ mod tests {
         // Row 0: struct is valid, field "c" is 4.
         assert_eq!(
             result
-                .execute_scalar(0, &mut array_session().create_execution_ctx())
+                .execute_scalar(0, &mut SESSION.create_execution_ctx())
                 .unwrap()
                 .as_struct()
                 .field_by_idx(0)
@@ -1692,7 +2386,7 @@ mod tests {
         // Row 1: struct is null (because root.a.b was null at this row).
         assert!(
             result
-                .execute_scalar(1, &mut array_session().create_execution_ctx())
+                .execute_scalar(1, &mut SESSION.create_execution_ctx())
                 .unwrap()
                 .as_struct()
                 .is_null()
@@ -1701,7 +2395,7 @@ mod tests {
         // Row 2: struct is valid, field "c" is 6.
         assert_eq!(
             result
-                .execute_scalar(2, &mut array_session().create_execution_ctx())
+                .execute_scalar(2, &mut SESSION.create_execution_ctx())
                 .unwrap()
                 .as_struct()
                 .field_by_idx(0)
@@ -1726,9 +2420,14 @@ mod tests {
             .unwrap();
 
         let result = block_on(move |_| project).unwrap();
-        assert!(result.dtype().is_struct());
-
-        assert_eq!(result.len(), 5);
+        let expected = StructArray::try_new(
+            Vec::<FieldName>::new().into(),
+            vec![],
+            5,
+            Validity::AllValid,
+        )
+        .unwrap();
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
     }
 
     /// Regression test for https://github.com/vortex-data/vortex/issues/7808
@@ -1776,9 +2475,133 @@ mod tests {
         // DType mismatch: "age" is u8 but literal is i32
         let filt = eq(col("age"), lit(67i32));
 
-        let result = filt.bind(reader.dtype());
-        assert!(result.is_err());
-        let err = result.err().unwrap().to_string();
-        assert!(err.contains("Cannot compare different DTypes"), "{err}");
+        let error = filt
+            .bind(reader.dtype())
+            .expect_err("the u8 column cannot be compared with an i32 literal");
+        assert!(
+            error
+                .to_string()
+                .contains("Comparison requires equal dtypes ignoring nullability")
+        );
+    }
+
+    /// Nine rows sorted by `(a, b)`; three zones of three; `c` copies `b` with nulls.
+    /// All three columns are zoned.
+    #[fixture]
+    fn sorted_zoned_layout() -> (Arc<dyn SegmentSource>, LayoutRef) {
+        let ctx = ArrayContext::empty();
+        let segments = Arc::new(TestSegments::default());
+        let (ptr, eof) = SequenceId::root().split();
+        let zoned = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions {
+                block_size: NonZeroUsize::new(3).unwrap(),
+                ..Default::default()
+            },
+        );
+        let strategy = TableStrategy::new(Arc::new(FlatLayoutStrategy::default()), Arc::new(zoned));
+        let chunk = |a: [i32; 3], b: [i32; 3]| {
+            StructArray::from_fields(
+                [
+                    ("a", buffer![a[0], a[1], a[2]].into_array()),
+                    ("b", buffer![b[0], b[1], b[2]].into_array()),
+                    (
+                        "c",
+                        PrimitiveArray::from_option_iter([Some(b[0]), Some(b[1]), None])
+                            .into_array(),
+                    ),
+                ]
+                .as_slice(),
+            )
+            .unwrap()
+            .into_array()
+        };
+        let array_stream = ChunkedArray::from_iter([
+            chunk([1, 1, 1], [1, 2, 3]),
+            chunk([1, 2, 2], [4, 1, 2]),
+            chunk([2, 2, 3], [3, 4, 1]),
+        ])
+        .into_array()
+        .to_array_stream()
+        .sequenced(ptr);
+        let segments2 = Arc::<TestSegments>::clone(&segments);
+        let layout = block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            strategy
+                .write_stream(ctx.into(), segments2, array_stream, eof, &session)
+                .await
+        })
+        .unwrap();
+        (segments, layout)
+    }
+
+    #[rstest]
+    #[case::lexicographic_bound(
+        or(
+            gt(col("a"), lit(1)),
+            and(eq(col("a"), lit(1)), gt(col("b"), lit(4))),
+        ),
+        [false, true, true],
+    )]
+    #[case::nested_and_or(
+        and(
+            or(gt(col("a"), lit(1)), gt(col("b"), lit(4))),
+            or(eq(col("a"), lit(1)), gt(col("b"), lit(2))),
+        ),
+        [false, true, true],
+    )]
+    #[case::single_field_compound(
+        or(
+            and(gt(col("a"), lit(1)), eq(col("a"), lit(3))),
+            gt(col("b"), lit(4)),
+        ),
+        [false, false, true],
+    )]
+    #[case::unsupported_and_branch(
+        and(gt(col("a"), lit(1)), gt(col("a"), col("b"))),
+        [false, true, true],
+    )]
+    #[case::unsupported_or_branch(
+        or(gt(col("a"), lit(2)), gt(col("a"), col("b"))),
+        [true, true, true],
+    )]
+    #[case::multi_field_negation(
+        not(or(
+            gt(col("a"), lit(1)),
+            and(eq(col("a"), lit(1)), gt(col("b"), lit(4))),
+        )),
+        [true, true, true],
+    )]
+    #[case::nullable_and(
+        and(lt(col("a"), lit(2)), gt(col("c"), lit(3))),
+        [false, true, false],
+    )]
+    #[case::nullable_or(
+        or(gt(col("a"), lit(2)), gt(col("c"), lit(4))),
+        [false, false, true],
+    )]
+    fn multi_field_predicates_prune(
+        #[from(sorted_zoned_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+        #[case] expr: Expression,
+        #[case] expected_zones: [bool; 3],
+        #[values(
+            Mask::new_true(9),
+            Mask::new_false(9),
+            Mask::from_iter([true, false, true, false, true, false, true, false, true]),
+        )]
+        mask: Mask,
+    ) -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = new_session().with_handle(handle);
+            let reader = layout.new_reader("".into(), segments, &session, &Default::default())?;
+            let expr = expr.bind(reader.dtype())?;
+            let result = reader
+                .pruning_evaluation(&(0..layout.row_count()), &expr, mask.clone())?
+                .await?;
+            let expected = Mask::from_iter(expected_zones.into_iter().flat_map(|keep| [keep; 3]));
+            assert_eq!(result, &mask & &expected);
+            Ok(())
+        })
     }
 }

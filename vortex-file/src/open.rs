@@ -21,7 +21,6 @@ use vortex_layout::segments::SegmentCache;
 use vortex_layout::segments::SegmentCacheSourceAdapter;
 use vortex_layout::segments::SegmentId;
 use vortex_layout::segments::SegmentSource;
-use vortex_layout::segments::SharedSegmentSource;
 use vortex_layout::session::LayoutSessionExt;
 use vortex_metrics::DefaultMetricsRegistry;
 use vortex_metrics::Label;
@@ -118,10 +117,12 @@ impl VortexOpenOptions {
         self
     }
 
-    /// Cache the file's [`LayoutReader`](vortex_layout::LayoutReader) between scans.
+    /// Cache the file's [`LayoutReader`](vortex_layout::LayoutReader) and V2
+    /// [`ScanCache`](vortex_scan::prepare::ScanCache) between scans.
     ///
-    /// This avoids rebuilding the reader tree for repeated scans of the same [`VortexFile`], at the
-    /// cost of keeping reader state alive for the lifetime of the file handle.
+    /// This avoids rebuilding the reader tree or lowered scan plan, and re-reading dictionary
+    /// values, for repeated scans of the same [`VortexFile`], at the cost of keeping that state
+    /// alive for the lifetime of the file handle.
     pub fn with_layout_reader_cache(mut self) -> Self {
         self.cache_layout_reader = true;
         self
@@ -202,6 +203,11 @@ impl VortexOpenOptions {
         self
     }
 
+    /// Whether opening the file loads its user-defined metadata segments.
+    pub(crate) fn includes_metadata(&self) -> bool {
+        self.include_metadata
+    }
+
     /// Configure a custom [`MetricsRegistry`] implementation.
     pub fn with_metrics_registry(mut self, metrics: Arc<dyn MetricsRegistry>) -> Self {
         self.metrics_registry = Some(metrics);
@@ -260,10 +266,8 @@ impl VortexOpenOptions {
         };
         footer.validate_file_size(buffer.len() as u64)?;
 
-        let segment_source: Arc<dyn SegmentSource> = Arc::new(BufferSegmentSource::new(
-            buffer,
-            footer.segment_specs_with_metadata(),
-        ));
+        let segment_source: Arc<dyn SegmentSource> =
+            Arc::new(BufferSegmentSource::new(buffer, footer.segment_locations()));
         let metadata = if include_metadata {
             block_on(resolve_metadata(&footer, Arc::clone(&segment_source)))?
         } else {
@@ -328,12 +332,12 @@ impl VortexOpenOptions {
         let metrics = RequestMetrics::new(metrics_registry.as_ref(), self.labels);
 
         // Create a segment source backed by the VortexRead implementation.
-        let segment_source = Arc::new(SharedSegmentSource::new(FileSegmentSource::open(
-            footer.segment_specs_with_metadata(),
+        let segment_source = Arc::new(FileSegmentSource::open(
+            footer.segment_locations(),
             reader,
             self.session.handle(),
             metrics,
-        )));
+        ));
 
         // Wrap up the segment source to first resolve segments from the initial read cache.
         let segment_source: Arc<dyn SegmentSource> = Arc::new(SegmentCacheSourceAdapter::new(
@@ -539,7 +543,7 @@ mod tests {
     use crate::footer::SegmentSpec;
 
     fn test_session() -> VortexSession {
-        let session = vortex_array::array_session()
+        let session = VortexSession::empty()
             .with::<LayoutSession>()
             .with::<RuntimeSession>();
         crate::register_default_encodings(&session);
@@ -603,7 +607,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_initial_read_size() {
-        let session = vortex_array::array_session()
+        let session = VortexSession::empty()
             .with::<LayoutSession>()
             .with::<RuntimeSession>();
 
@@ -665,7 +669,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_metadata_outside_initial_read_uses_targeted_read() -> VortexResult<()> {
-        let session = vortex_array::array_session()
+        let session = VortexSession::empty()
             .with::<LayoutSession>()
             .with::<RuntimeSession>();
         crate::register_default_encodings(&session);
@@ -739,7 +743,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_with_footer_include_metadata_open_buffer_resolves() -> VortexResult<()> {
-        let session = vortex_array::array_session()
+        let session = VortexSession::empty()
             .with::<LayoutSession>()
             .with::<RuntimeSession>();
         crate::register_default_encodings(&session);
@@ -780,7 +784,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn test_open_path_uses_memory_session_allocator() {
-        let session = vortex_array::array_session()
+        let session = VortexSession::empty()
             .with::<LayoutSession>()
             .with::<RuntimeSession>();
 
@@ -887,7 +891,7 @@ mod tests {
             .map(|segment| segment.offset + u64::from(segment.length))
             .max()
             .unwrap_or_default();
-        let serialized_footer = footer.into_serializer().serialize()?;
+        let serialized_footer = footer.into_serializer(&session).serialize()?;
         let serialized_footer_size = serialized_footer.iter().map(ByteBuffer::len).sum();
         assert!(last_segment_end > serialized_footer_size as u64);
         let mut footer_bytes = ByteBufferMut::with_capacity(serialized_footer_size);

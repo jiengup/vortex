@@ -33,7 +33,6 @@ use num_traits::Float;
 use num_traits::Num;
 use num_traits::Signed;
 use vortex_error::VortexExpect;
-use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 
 use crate::ArrayRef;
@@ -48,12 +47,14 @@ use crate::dtype::DecimalDType;
 use crate::dtype::NativeDecimalType;
 use crate::dtype::NativePType;
 use crate::dtype::PType;
+use crate::dtype::half::f16;
 use crate::dtype::i256;
 use crate::scalar::DecimalValue;
 use crate::scalar::NumericOperator;
+use crate::scalar::PValue;
 use crate::scalar::PrimitiveScalar;
 use crate::scalar::Scalar;
-use crate::scalar_fn::fns::binary::numeric_op_result_decimal_dtype;
+use crate::scalar_fn::builtin::numeric::numeric_op_result_decimal_dtype;
 
 fn to_vec_of_scalar(array: &ArrayRef, ctx: &mut ExecutionCtx) -> Vec<Scalar> {
     // Not fast, but obviously correct
@@ -83,136 +84,28 @@ fn to_vec_of_scalar(array: &ArrayRef, ctx: &mut ExecutionCtx) -> Vec<Scalar> {
 /// 2. Tests all binary numeric operators against a constant value of 1
 /// 3. Verifies results match the expected primitive array computation
 /// 4. Tests both array-operator-scalar and scalar-operator-array forms
-/// 5. Gracefully skips operations that would cause overflow/underflow
+/// 5. Verifies that operations that would overflow or divide an integer by zero return an error
 ///
 /// # Panics
 ///
 /// Panics if:
 /// - The array cannot be converted to primitive form
 /// - Results don't match expected values (for operations that don't overflow)
-fn test_binary_numeric_conformance<T: NativePType + Num + Copy>(
+/// - An overflowing operation does not fail
+fn test_binary_numeric_conformance<T: NativePType + Into<PValue> + Num + Copy>(
     array: &ArrayRef,
     ctx: &mut ExecutionCtx,
-) where
-    Scalar: From<T>,
-{
+) {
     // First test with the standard scalar value of 1
-    test_standard_binary_numeric::<T>(array, ctx);
+    test_binary_numeric_with_scalar(array, T::one(), false, &[true, false], ctx);
 
     // Then test edge cases
     test_binary_numeric_edge_cases(array, ctx);
 }
 
-fn test_standard_binary_numeric<T: NativePType + Num + Copy>(
-    array: &ArrayRef,
-    ctx: &mut ExecutionCtx,
-) where
-    Scalar: From<T>,
-{
-    let canonicalized_array = array
-        .clone()
-        .execute::<Canonical>(ctx)
-        .vortex_expect("Must be able to canonicalise")
-        .into_array();
-    let original_values = to_vec_of_scalar(&canonicalized_array, ctx);
-
-    let one = T::from(1)
-        .ok_or_else(|| vortex_err!("could not convert 1 into array native type"))
-        .vortex_expect("operation should succeed in conformance test");
-    let scalar_one = Scalar::from(one)
-        .cast(array.dtype())
-        .vortex_expect("operation should succeed in conformance test");
-
-    let operators: [NumericOperator; 4] = [
-        NumericOperator::Add,
-        NumericOperator::Sub,
-        NumericOperator::Mul,
-        NumericOperator::Div,
-    ];
-
-    for operator in operators {
-        let op = operator;
-        let rhs_const = ConstantArray::new(scalar_one.clone(), array.len()).into_array();
-
-        // Test array operator scalar (e.g., array + 1)
-        let result = array
-            .binary(rhs_const.clone(), op.into())
-            .vortex_expect("apply shouldn't fail")
-            .execute::<RecursiveCanonical>(ctx)
-            .map(|c| c.0.into_array());
-
-        // Skip this operator if the entire operation fails
-        // This can happen for some edge cases in specific encodings
-        let Ok(result) = result else {
-            continue;
-        };
-
-        let actual_values = to_vec_of_scalar(&result, ctx);
-
-        // Check each element for overflow/underflow
-        let expected_results: Vec<Option<Scalar>> = original_values
-            .iter()
-            .map(|x| {
-                x.as_primitive()
-                    .checked_binary_numeric(&scalar_one.as_primitive(), op)
-                    .map(<Scalar as From<PrimitiveScalar<'_>>>::from)
-            })
-            .collect();
-
-        // For elements that didn't overflow, check they match
-        for (idx, (actual, expected)) in actual_values.iter().zip(&expected_results).enumerate() {
-            if let Some(expected_value) = expected {
-                assert_eq!(
-                    actual,
-                    expected_value,
-                    "Binary numeric operation failed for encoding {} at index {}: \
-                     ({array:?})[{idx}] {operator:?} {scalar_one} \
-                     expected {expected_value:?}, got {actual:?}",
-                    array.encoding_id(),
-                    idx,
-                );
-            }
-        }
-
-        // Test scalar operator array (e.g., 1 + array)
-        let result = rhs_const.binary(array.clone(), op.into()).and_then(|a| {
-            a.execute::<RecursiveCanonical>(ctx)
-                .map(|c| c.0.into_array())
-        });
-
-        // Skip this operator if the entire operation fails
-        let Ok(result) = result else {
-            continue;
-        };
-
-        let actual_values = to_vec_of_scalar(&result, ctx);
-
-        // Check each element for overflow/underflow
-        let expected_results: Vec<Option<Scalar>> = original_values
-            .iter()
-            .map(|x| {
-                scalar_one
-                    .as_primitive()
-                    .checked_binary_numeric(&x.as_primitive(), op)
-                    .map(<Scalar as From<PrimitiveScalar<'_>>>::from)
-            })
-            .collect();
-
-        // For elements that didn't overflow, check they match
-        for (idx, (actual, expected)) in actual_values.iter().zip(&expected_results).enumerate() {
-            if let Some(expected_value) = expected {
-                assert_eq!(
-                    actual,
-                    expected_value,
-                    "Binary numeric operation failed for encoding {} at index {}: \
-                     {scalar_one} {operator:?} ({array:?})[{idx}] \
-                     expected {expected_value:?}, got {actual:?}",
-                    array.encoding_id(),
-                    idx,
-                );
-            }
-        }
-    }
+fn test_binary_numeric_conformance_f16(array: &ArrayRef, ctx: &mut ExecutionCtx) {
+    test_binary_numeric_with_scalar(array, f16::ONE, false, &[true, false], ctx);
+    test_binary_numeric_edge_cases_f16(array, ctx);
 }
 
 /// Entry point for binary numeric conformance testing for any array type.
@@ -242,10 +135,7 @@ pub fn test_binary_numeric_array(array: &ArrayRef, ctx: &mut ExecutionCtx) {
             PType::U16 => test_binary_numeric_conformance::<u16>(array, ctx),
             PType::U32 => test_binary_numeric_conformance::<u32>(array, ctx),
             PType::U64 => test_binary_numeric_conformance::<u64>(array, ctx),
-            PType::F16 => {
-                // F16 not supported in num-traits, skip
-                eprintln!("Skipping f16 binary numeric tests (not supported)");
-            }
+            PType::F16 => test_binary_numeric_conformance_f16(array, ctx),
             PType::F32 => test_binary_numeric_conformance::<f32>(array, ctx),
             PType::F64 => test_binary_numeric_conformance::<f64>(array, ctx),
         },
@@ -357,7 +247,7 @@ fn test_decimal_binary_numeric_direction(
         (constant, array.clone())
     };
     let result = lhs
-        .binary(rhs, operator.into())
+        .numeric(rhs, operator)
         .vortex_expect("binary decimal op shouldn't fail")
         .execute::<RecursiveCanonical>(ctx)
         .map(|c| c.0.into_array());
@@ -440,12 +330,14 @@ fn assert_decimal_results(
 
     let result = result.unwrap_or_else(|err| {
         vortex_panic!(
+            err,
             "Decimal binary numeric operation unexpectedly failed for encoding {}: \
-             {operator:?} {scalar} (lhs_is_array: {lhs_is_array}): {err}",
+             {operator:?} {scalar} (lhs_is_array: {lhs_is_array})",
             array.encoding_id(),
         )
     });
 
+    assert_eq!(result.len(), expected_results.len());
     let actual_values = to_vec_of_scalar(&result, ctx);
     for (idx, (actual, expected)) in actual_values.iter().zip(expected_results).enumerate() {
         let expected_value = expected
@@ -481,9 +373,7 @@ fn test_binary_numeric_edge_cases(array: &ArrayRef, ctx: &mut ExecutionCtx) {
             PType::U16 => test_binary_numeric_edge_cases_unsigned::<u16>(array, ctx),
             PType::U32 => test_binary_numeric_edge_cases_unsigned::<u32>(array, ctx),
             PType::U64 => test_binary_numeric_edge_cases_unsigned::<u64>(array, ctx),
-            PType::F16 => {
-                eprintln!("Skipping f16 edge case tests (not supported)");
-            }
+            PType::F16 => test_binary_numeric_edge_cases_f16(array, ctx),
             PType::F32 => test_binary_numeric_edge_cases_float::<f32>(array, ctx),
             PType::F64 => test_binary_numeric_edge_cases_float::<f64>(array, ctx),
         },
@@ -495,67 +385,80 @@ fn test_binary_numeric_edge_cases(array: &ArrayRef, ctx: &mut ExecutionCtx) {
 
 fn test_binary_numeric_edge_cases_signed<T>(array: &ArrayRef, ctx: &mut ExecutionCtx)
 where
-    T: NativePType + Num + Copy + Debug + Bounded + Signed,
-    Scalar: From<T>,
+    T: NativePType + Into<PValue> + Num + Copy + Debug + Bounded + Signed,
 {
     // Test with zero
-    test_binary_numeric_with_scalar(array, T::zero(), ctx);
+    test_binary_numeric_with_scalar(array, T::zero(), true, &[true], ctx);
 
     // Test with -1
-    test_binary_numeric_with_scalar(array, -T::one(), ctx);
+    test_binary_numeric_with_scalar(array, -T::one(), false, &[true], ctx);
 
     // Test with max value
-    test_binary_numeric_with_scalar(array, T::max_value(), ctx);
+    test_binary_numeric_with_scalar(array, T::max_value(), false, &[true], ctx);
 
     // Test with min value
-    test_binary_numeric_with_scalar(array, T::min_value(), ctx);
+    test_binary_numeric_with_scalar(array, T::min_value(), false, &[true], ctx);
 }
 
 fn test_binary_numeric_edge_cases_unsigned<T>(array: &ArrayRef, ctx: &mut ExecutionCtx)
 where
-    T: NativePType + Num + Copy + Debug + Bounded,
-    Scalar: From<T>,
+    T: NativePType + Into<PValue> + Num + Copy + Debug + Bounded,
 {
     // Test with zero
-    test_binary_numeric_with_scalar(array, T::zero(), ctx);
+    test_binary_numeric_with_scalar(array, T::zero(), true, &[true], ctx);
 
     // Test with max value
-    test_binary_numeric_with_scalar(array, T::max_value(), ctx);
+    test_binary_numeric_with_scalar(array, T::max_value(), false, &[true], ctx);
 }
 
 fn test_binary_numeric_edge_cases_float<T>(array: &ArrayRef, ctx: &mut ExecutionCtx)
 where
-    T: NativePType + Num + Copy + Debug + Float,
-    Scalar: From<T>,
+    T: NativePType + Into<PValue> + Num + Copy + Debug + Float,
 {
     // Test with zero
-    test_binary_numeric_with_scalar(array, T::zero(), ctx);
+    test_binary_numeric_with_scalar(array, T::zero(), true, &[true], ctx);
 
     // Test with -1
-    test_binary_numeric_with_scalar(array, -T::one(), ctx);
+    test_binary_numeric_with_scalar(array, -T::one(), false, &[true], ctx);
 
     // Test with max value
-    test_binary_numeric_with_scalar(array, T::max_value(), ctx);
+    test_binary_numeric_with_scalar(array, T::max_value(), false, &[true], ctx);
 
     // Test with min value
-    test_binary_numeric_with_scalar(array, T::min_value(), ctx);
+    test_binary_numeric_with_scalar(array, T::min_value(), false, &[true], ctx);
 
     // Test with small positive value
-    test_binary_numeric_with_scalar(array, T::epsilon(), ctx);
+    test_binary_numeric_with_scalar(array, T::epsilon(), false, &[true], ctx);
 
     // Test with min positive value (subnormal)
-    test_binary_numeric_with_scalar(array, T::min_positive_value(), ctx);
+    test_binary_numeric_with_scalar(array, T::min_positive_value(), false, &[true], ctx);
 
     // Test with special float values (NaN, Infinity)
-    test_binary_numeric_with_scalar(array, T::nan(), ctx);
-    test_binary_numeric_with_scalar(array, T::infinity(), ctx);
-    test_binary_numeric_with_scalar(array, T::neg_infinity(), ctx);
+    test_binary_numeric_with_scalar(array, T::nan(), false, &[true], ctx);
+    test_binary_numeric_with_scalar(array, T::infinity(), false, &[true], ctx);
+    test_binary_numeric_with_scalar(array, T::neg_infinity(), false, &[true], ctx);
 }
 
-fn test_binary_numeric_with_scalar<T>(array: &ArrayRef, scalar_value: T, ctx: &mut ExecutionCtx)
-where
-    T: NativePType + Num + Copy + Debug,
-    Scalar: From<T>,
+fn test_binary_numeric_edge_cases_f16(array: &ArrayRef, ctx: &mut ExecutionCtx) {
+    test_binary_numeric_with_scalar(array, f16::ZERO, true, &[true], ctx);
+    test_binary_numeric_with_scalar(array, f16::NEG_ONE, false, &[true], ctx);
+    test_binary_numeric_with_scalar(array, f16::MAX, false, &[true], ctx);
+    test_binary_numeric_with_scalar(array, f16::MIN, false, &[true], ctx);
+    test_binary_numeric_with_scalar(array, f16::EPSILON, false, &[true], ctx);
+    test_binary_numeric_with_scalar(array, f16::MIN_POSITIVE, false, &[true], ctx);
+    test_binary_numeric_with_scalar(array, f16::NAN, false, &[true], ctx);
+    test_binary_numeric_with_scalar(array, f16::INFINITY, false, &[true], ctx);
+    test_binary_numeric_with_scalar(array, f16::NEG_INFINITY, false, &[true], ctx);
+}
+
+fn test_binary_numeric_with_scalar<T>(
+    array: &ArrayRef,
+    scalar_value: T,
+    skip_div: bool,
+    directions: &[bool],
+    ctx: &mut ExecutionCtx,
+) where
+    T: NativePType + Into<PValue> + Copy + Debug,
 {
     let canonicalized_array = array
         .clone()
@@ -563,70 +466,74 @@ where
         .vortex_expect("Must be able to canonicalise")
         .into_array();
     let original_values = to_vec_of_scalar(&canonicalized_array, ctx);
+    let scalar = Scalar::primitive(scalar_value, array.dtype().nullability());
 
-    let scalar = Scalar::from(scalar_value)
-        .cast(array.dtype())
-        .vortex_expect("operation should succeed in conformance test");
-
-    // Only test operators that make sense for the given scalar
-    let operators = if scalar_value == T::zero() {
-        // Skip division by zero
-        vec![
-            NumericOperator::Add,
-            NumericOperator::Sub,
-            NumericOperator::Mul,
-        ]
-    } else {
-        vec![
-            NumericOperator::Add,
-            NumericOperator::Sub,
-            NumericOperator::Mul,
-            NumericOperator::Div,
-        ]
-    };
-
-    for operator in operators {
-        let op = operator;
-        let rhs_const = ConstantArray::new(scalar.clone(), array.len()).into_array();
-
-        // Test array operator scalar
-        let result = array
-            .binary(rhs_const, op.into())
-            .vortex_expect("apply failed")
-            .execute::<RecursiveCanonical>(ctx)
-            .map(|x| x.0.into_array());
-
-        // Skip if the entire operation fails
-        // TODO(joe): this is odd.
-        if result.is_err() {
+    for operator in [
+        NumericOperator::Add,
+        NumericOperator::Sub,
+        NumericOperator::Mul,
+        NumericOperator::Div,
+    ] {
+        if operator == NumericOperator::Div && skip_div {
             continue;
         }
-
-        let result = result.vortex_expect("operation should succeed in conformance test");
-        let actual_values = to_vec_of_scalar(&result, ctx);
-
-        // Check each element for overflow/underflow
-        let expected_results: Vec<Option<Scalar>> = original_values
-            .iter()
-            .map(|x| {
-                x.as_primitive()
-                    .checked_binary_numeric(&scalar.as_primitive(), op)
-                    .map(<Scalar as From<PrimitiveScalar<'_>>>::from)
-            })
-            .collect();
-
-        // For elements that didn't overflow, check they match
-        for (idx, (actual, expected)) in actual_values.iter().zip(&expected_results).enumerate() {
-            if let Some(expected_value) = expected {
+        for &lhs_is_array in directions {
+            let expected_results: Vec<Option<Scalar>> = original_values
+                .iter()
+                .map(|value| {
+                    let (lhs, rhs) = if lhs_is_array {
+                        (value.as_primitive(), scalar.as_primitive())
+                    } else {
+                        (scalar.as_primitive(), value.as_primitive())
+                    };
+                    lhs.checked_binary_numeric(&rhs, operator)
+                        .map(<Scalar as From<PrimitiveScalar<'_>>>::from)
+                })
+                .collect();
+            let constant = ConstantArray::new(scalar.clone(), array.len()).into_array();
+            let (lhs, rhs) = if lhs_is_array {
+                (array.clone(), constant)
+            } else {
+                (constant, array.clone())
+            };
+            let result = lhs
+                .numeric(rhs, operator)
+                .vortex_expect("binary numeric construction must succeed")
+                .execute::<RecursiveCanonical>(ctx);
+            if expected_results.iter().any(Option::is_none) {
+                assert!(
+                    result.is_err(),
+                    "Binary numeric operation should fail for encoding {}: \
+                     {operator:?} {scalar} (lhs_is_array: {lhs_is_array})",
+                    array.encoding_id(),
+                );
+                continue;
+            }
+            let result = result
+                .unwrap_or_else(|err| {
+                    vortex_panic!(
+                        err,
+                        "Binary numeric operation unexpectedly failed for encoding {}: \
+                         {operator:?} {scalar} (lhs_is_array: {lhs_is_array})",
+                        array.encoding_id(),
+                    )
+                })
+                .0
+                .into_array();
+            assert_eq!(result.len(), expected_results.len());
+            assert_eq!(result.dtype(), array.dtype());
+            let actual_values = to_vec_of_scalar(&result, ctx);
+            for (idx, (actual, expected)) in actual_values.iter().zip(&expected_results).enumerate()
+            {
+                let expected = expected
+                    .as_ref()
+                    .vortex_expect("non-overflowing lane must have an expected value");
                 assert_eq!(
                     actual,
-                    expected_value,
-                    "Binary numeric operation failed for encoding {} at index {} with scalar {:?}: \
-                     ({array:?})[{idx}] {operator:?} {scalar} \
-                     expected {expected_value:?}, got {actual:?}",
+                    expected,
+                    "Binary numeric operation failed for encoding {} at index {idx}: \
+                     {operator:?} {scalar} (lhs_is_array: {lhs_is_array})",
                     array.encoding_id(),
-                    idx,
-                    scalar_value,
                 );
             }
         }
