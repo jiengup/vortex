@@ -161,6 +161,16 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
     /// [`ScalarFnRef::return_dtype`]: crate::scalar_fn::ScalarFnRef::return_dtype
     fn return_dtype(&self, options: &Self::Options, args: &[DType]) -> VortexResult<DType>;
 
+    /// Whether the bound child expressions prove that the result has no outer NULLs.
+    ///
+    /// This is only consulted for nullable results during expression binding. Evaluation of
+    /// the scalar function itself still uses its ordinary return dtype; the binder wraps the
+    /// resulting expression in a checked cast. Only opt in when that cast is supported.
+    #[doc(hidden)]
+    fn proves_nonnullable(&self, _options: &Self::Options, _children: &[BoundExpression]) -> bool {
+        false
+    }
+
     /// Returns whether this function's own [`execute`](Self::execute) handles these argument
     /// dtypes, separate from its execute-parent kernels.
     ///

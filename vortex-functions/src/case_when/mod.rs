@@ -8,11 +8,13 @@
 //!
 //! Unlike SQL which coerces all branches to a common supertype, all THEN/ELSE
 //! branches must share the same base dtype (ignoring nullability). The result
-//! nullability is the union of all branches (forced nullable if no ELSE).
+//! nullability is the union of all branches (forced nullable if no ELSE). When
+//! binding an expression, proven non-null results are narrowed after evaluation.
 //!
 //! The serialized expression format is not part of a Vortex edition and is not
 //! guaranteed to remain compatible across Vortex versions.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Formatter;
 use std::hash::Hash;
@@ -30,6 +32,7 @@ use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
+use vortex_array::expr::BoundExpression;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::proto::expr as pb;
@@ -45,6 +48,7 @@ use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::fill_null::FillNull;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::display::ExprDisplay;
 use vortex_buffer::BufferMut;
@@ -225,6 +229,44 @@ impl ScalarFnVTable for CaseWhen {
         Ok(result_dtype)
     }
 
+    fn proves_nonnullable(&self, options: &Self::Options, children: &[BoundExpression]) -> bool {
+        if !options.has_else {
+            return false;
+        }
+        let Some((otherwise, pairs)) = children.split_last() else {
+            return false;
+        };
+        // Extension casts delegate to storage. Canonical Union and Variant do not
+        // currently support the required outer cast.
+        let mut storage = otherwise.dtype();
+        while let DType::Extension(ext) = storage {
+            storage = ext.storage_dtype();
+        }
+        if matches!(storage, DType::Union(..) | DType::Variant(..)) {
+            return false;
+        }
+
+        let mut nonnull = HashSet::new();
+        for pair in pairs.chunks_exact(2) {
+            let (when, value) = (&pair[0], &pair[1]);
+            let guard = null_guard(when);
+            if value.dtype().is_nullable()
+                && !(is_stable_input(value) && nonnull.contains(value))
+                && !guard.is_some_and(|(input, is_not_null)| is_not_null && input == value)
+            {
+                return false;
+            }
+
+            // The next clause is reached when this condition was not TRUE. IS NULL always
+            // returns a non-null Boolean, so not taking it proves its input is non-null.
+            if let Some((input, false)) = guard {
+                nonnull.insert(input);
+            }
+        }
+        !otherwise.dtype().is_nullable()
+            || (is_stable_input(otherwise) && nonnull.contains(otherwise))
+    }
+
     fn supports(&self, supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
         // `return_dtype` checks the arity before it indexes `args`.
         let Ok(output) = self.return_dtype(options, args) else {
@@ -374,6 +416,20 @@ impl ScalarFnVTable for CaseWhen {
     fn is_infallible(&self, _options: &Self::Options) -> bool {
         true
     }
+}
+
+/// Recognizes a total null test on a stable input (the root or one of its fields).
+fn null_guard(when: &BoundExpression) -> Option<(&BoundExpression, bool)> {
+    let is_not_null = when.is::<IsNotNull>();
+    if !is_not_null && !when.is::<IsNull>() {
+        return None;
+    }
+    let input = when.child(0);
+    is_stable_input(input).then_some((input, is_not_null))
+}
+
+fn is_stable_input(input: &BoundExpression) -> bool {
+    input.is_root() || (input.is::<GetItem>() && input.child(0).is_root())
 }
 
 /// Assemble coarse runs directly; compact fragmented branches before restoring row positions.

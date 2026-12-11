@@ -9,7 +9,6 @@ use std::fmt::Formatter;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use itertools::Itertools;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::expr::display::DisplayTreeExpr;
@@ -160,20 +159,7 @@ impl Expression {
 
     /// Computes the return dtype of this expression given the input dtype.
     pub fn return_dtype(&self, scope: &DType) -> VortexResult<DType> {
-        match self {
-            Self::Root => Ok(scope.clone()),
-            Self::Variable(name) => Err(unbound_variable(name)),
-            Self::Scalar {
-                scalar_fn,
-                children,
-            } => {
-                let dtypes: Vec<_> = children
-                    .iter()
-                    .map(|c| c.return_dtype(scope))
-                    .try_collect()?;
-                scalar_fn.return_dtype(&dtypes)
-            }
-        }
+        Ok(self.bind(scope)?.dtype().clone())
     }
 
     /// Format the expression as a compact string.

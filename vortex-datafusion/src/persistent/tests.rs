@@ -430,6 +430,43 @@ impl ExpressionConverter for FallbackCounter {
     }
 }
 
+#[tokio::test]
+async fn test_guarded_case_projection_pushdown() -> anyhow::Result<()> {
+    let converter = Arc::new(FallbackCounter::default());
+    let ctx = TestSessionContext::new_with_factory(Arc::new(
+        VortexFormatFactory::new()
+            .with_options(crate::VortexTableOptions {
+                projection_pushdown: true,
+                ..Default::default()
+            })
+            .with_expression_converter(Arc::<FallbackCounter>::clone(&converter)),
+    ));
+    ctx.session
+        .sql("CREATE EXTERNAL TABLE cases (x INT) STORED AS vortex LOCATION '/cases/'")
+        .await?;
+    ctx.session
+        .sql("INSERT INTO cases VALUES (7), (NULL), (-2)")
+        .await?
+        .collect()
+        .await?;
+
+    let result = ctx
+        .session
+        .sql("SELECT CASE WHEN x IS NOT NULL THEN x ELSE CAST(0 AS INT) END AS value FROM cases ORDER BY value")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(converter.fallbacks.load(Ordering::Relaxed), 0);
+    assert_eq!(batch_values(&result), [-2, 0, 7]);
+    assert!(
+        result
+            .iter()
+            .all(|batch| !batch.schema().field(0).is_nullable())
+    );
+    assert!(result.iter().all(|batch| batch.column(0).null_count() == 0));
+    Ok(())
+}
+
 /// Lambdas that read only their parameter are pushed into the scan. A lambda that reads a column
 /// keeps the whole projection in DataFusion, over the raw columns: lambda parameters are numbered
 /// after the projection's input columns, so a reshaped scan output would break them (#10215).

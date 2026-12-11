@@ -19,6 +19,7 @@ use vortex_utils::debug_with::DebugWith;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::dtype::DType;
+use crate::expr::BoundExpression;
 use crate::scalar_fn::ArrayReduceNode;
 use crate::scalar_fn::ExecutionArgs;
 use crate::scalar_fn::ExpressionReduceNode;
@@ -125,6 +126,10 @@ impl ScalarFnRef {
     /// [`ArrayKernels::supports`]: crate::optimizer::kernels::ArrayKernels::supports
     pub fn return_dtype(&self, arg_types: &[DType]) -> VortexResult<DType> {
         self.0.return_dtype(arg_types)
+    }
+
+    pub(crate) fn proves_nonnullable(&self, children: &[BoundExpression]) -> bool {
+        self.0.proves_nonnullable(children)
     }
 
     /// Bind whatever in the options depends on the argument types, or keep this function if

@@ -514,7 +514,8 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
         }
     } else {
         assert!(
-            optimized.is::<CaseWhen>(),
+            optimized.is::<CaseWhen>()
+                || (optimized.is::<Cast>() && optimized.child(0).is::<CaseWhen>()),
             "unsupported or nested-nullability-widening COALESCE must stay CaseWhen, got {optimized}"
         );
     }
@@ -595,8 +596,8 @@ fn test_simplify_coalesce_nested_nullability_cases() -> VortexResult<()> {
     );
     let list_expr = case_when(is_not_null(root()), root(), lit(list_fill));
     let list_opt = list_expr.bind(&list_dtype)?.optimize_recursive()?;
-    assert!(list_opt.is::<FillNull>(), "{list_opt}");
-    assert_eq!(list_opt.dtype(), &list_dtype);
+    assert!(is_fill_null(&list_opt), "{list_opt}");
+    assert_eq!(list_opt.dtype(), &list_dtype.as_nonnullable());
 
     let list_with_null_elem = Scalar::list(
         Arc::new(i32_null.clone()),
@@ -637,8 +638,8 @@ fn test_simplify_coalesce_nested_nullability_cases() -> VortexResult<()> {
     );
     let struct_expr = case_when(is_null(root()), lit(struct_fill), root());
     let struct_opt = struct_expr.bind(&x_struct_dtype)?.optimize_recursive()?;
-    assert!(struct_opt.is::<FillNull>(), "{struct_opt}");
-    assert_eq!(struct_opt.dtype(), &x_struct_dtype);
+    assert!(is_fill_null(&struct_opt), "{struct_opt}");
+    assert_eq!(struct_opt.dtype(), &x_struct_dtype.as_nonnullable());
 
     let struct_with_null_field = Scalar::struct_(
         x_struct_dtype.clone(),
@@ -672,12 +673,64 @@ fn test_simplify_coalesce_nested_nullability_cases() -> VortexResult<()> {
     );
     let asym_expr = case_when(is_null(root()), lit(asym_fill), root());
     let asym_opt = asym_expr.bind(&x_struct_dtype)?.optimize_recursive()?;
-    assert!(asym_opt.is::<CaseWhen>(), "{asym_opt}");
+    assert!(
+        asym_opt.is::<Cast>() && asym_opt.child(0).is::<CaseWhen>(),
+        "{asym_opt}"
+    );
+    let expected = DType::Struct(
+        StructFields::new(
+            ["a", "b"].into(),
+            vec![DType::Primitive(PType::I32, Nullability::Nullable); 2],
+        ),
+        Nullability::NonNullable,
+    );
+    assert_eq!(asym_opt.dtype(), &expected);
     assert_arrays_eq!(
         mixed_struct.clone().apply_bound(&asym_opt)?,
         mixed_struct.apply(&asym_expr)?,
         &mut ctx
     );
+    Ok(())
+}
+
+#[rstest]
+#[case::positive(case_when(is_not_null(col("x")), col("x"), lit(0i32)), false, [Some(5), Some(0), Some(-3)])]
+#[case::dual(case_when(is_null(col("x")), lit(0i32), col("x")), false, [Some(5), Some(0), Some(-3)])]
+#[case::multibranch(nested_case_when(
+    vec![(is_null(col("x")), lit(0i32)), (is_not_null(col("y")), col("y"))],
+    Some(col("x")),
+), false, [Some(9), Some(0), Some(-3)])]
+#[case::nullable_else(case_when(is_not_null(col("x")), col("x"), col("y")), true, [Some(5), None, Some(-3)])]
+#[case::other_column(case_when(is_not_null(col("x")), col("y"), lit(0i32)), true, [Some(9), Some(0), None])]
+#[case::guard_false(case_when(is_not_null(col("x")), lit(0i32), col("x")), true, [Some(0), None, Some(0)])]
+#[case::no_else(case_when_no_else(is_not_null(col("x")), col("x")), true, [Some(5), None, Some(-3)])]
+#[case::unknown_predicate(case_when(gt(col("x"), lit(0i32)), lit(1i32), col("x")), true, [Some(1), None, Some(-3)])]
+fn test_case_when_bound_nullability(
+    #[case] expr: Expression,
+    #[case] nullable: bool,
+    #[case] expected: [Option<i32>; 3],
+) -> VortexResult<()> {
+    let x = PrimitiveArray::from_option_iter([Some(5i32), None, Some(-3)]).into_array();
+    let y = PrimitiveArray::from_option_iter([Some(9i32), None, None]).into_array();
+    let input =
+        StructArray::try_new(["x", "y"].into(), vec![x, y], 3, Validity::NonNullable)?.into_array();
+    let bound = expr.bind(input.dtype())?;
+    let dtype = DType::Primitive(PType::I32, nullable.into());
+    assert_eq!(expr.return_dtype(input.dtype())?, dtype);
+    assert_eq!(bound.dtype(), &dtype);
+
+    let mut ctx = SESSION.create_execution_ctx();
+    let expected = PrimitiveArray::from_option_iter(expected)
+        .into_array()
+        .cast(dtype.clone())?;
+    for output in [
+        input.clone().apply(&expr)?,
+        input.clone().apply_bound(&bound)?,
+        input.apply_bound(&bound.optimize_recursive()?)?,
+    ] {
+        assert_eq!(output.dtype(), &dtype);
+        assert_arrays_eq!(output, expected.clone(), &mut ctx);
+    }
     Ok(())
 }
 
@@ -993,7 +1046,8 @@ fn test_simplify_negative_guards_keep_case_when(#[case] expr: Expression) -> Vor
     );
     let optimized = expr.bind(&scope)?.optimize_recursive()?;
     assert!(
-        optimized.is::<CaseWhen>(),
+        optimized.is::<CaseWhen>()
+            || (optimized.is::<Cast>() && optimized.child(0).is::<CaseWhen>()),
         "expected CaseWhen to remain, got {optimized}"
     );
     Ok(())

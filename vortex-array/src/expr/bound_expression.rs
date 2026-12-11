@@ -25,6 +25,7 @@ use crate::scalar_fn::ReduceNodeValidity;
 use crate::scalar_fn::ScalarFnRef;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
+use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::is_not_null::IsNotNull;
 use crate::scalar_fn::builtin::literal::Literal;
 use crate::scalar_fn::display::ExprDisplay;
@@ -295,11 +296,30 @@ impl BoundExpression {
         let scalar_fn = scalar_fn.bind_options(&arg_dtypes)?;
         let dtype = scalar_fn.return_dtype(&arg_dtypes)?;
 
-        Ok(Self::Scalar {
+        // An unbound tree that already contains the checked cast can acquire it again
+        // while rebinding the inner expression. Keep identical adjacent casts idempotent.
+        if scalar_fn.is::<Cast>()
+            && let [child] = children.as_slice()
+            && child.is::<Cast>()
+            && child.dtype() == &dtype
+        {
+            return Ok(child.clone());
+        }
+
+        let narrowed = if dtype.is_nullable() && scalar_fn.proves_nonnullable(&children) {
+            dtype.try_as_nonnullable()
+        } else {
+            None
+        };
+        let node = Self::Scalar {
             dtype,
             scalar_fn,
             children: children.into(),
-        })
+        };
+        match narrowed {
+            Some(dtype) => Self::try_new(Cast.bind(dtype), [node]),
+            None => Ok(node),
+        }
     }
 
     /// Rebuild this node with new bound children, recomputing its dtype.

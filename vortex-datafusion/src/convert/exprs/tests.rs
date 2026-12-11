@@ -3543,6 +3543,75 @@ fn test_native_case_null_conditions() -> anyhow::Result<()> {
 }
 
 #[rstest]
+#[case::is_not_null_literal(false, None, true, true)]
+#[case::is_null_dual(true, Some(("c", 2)), true, true)]
+#[case::nullable_fallback(false, Some(("y", 1)), true, false)]
+#[case::different_column(true, Some(("c", 2)), false, false)]
+fn test_native_guarded_case_nullability(
+    #[case] is_null: bool,
+    #[case] fallback_column: Option<(&str, usize)>,
+    #[case] same_column: bool,
+    #[case] expect_nonnullable: bool,
+) -> anyhow::Result<()> {
+    let x = Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])) as ArrowArrayRef;
+    let y = Arc::new(Int32Array::from(vec![None, Some(2), None])) as ArrowArrayRef;
+    let c = Arc::new(Int32Array::from(vec![0, 7, 8])) as ArrowArrayRef;
+    let batch = RecordBatch::try_from_iter_with_nullable([
+        ("x", x, true),
+        ("y", y, true),
+        ("c", c, false),
+    ])?;
+    let column = |name: &str, index| -> Arc<dyn PhysicalExpr> {
+        Arc::new(df_expr::Column::new(name, index))
+    };
+    let checked = column("x", 0);
+    let guarded = if same_column {
+        Arc::clone(&checked)
+    } else {
+        column("y", 1)
+    };
+    let fallback = if let Some((name, index)) = fallback_column {
+        column(name, index)
+    } else {
+        Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(0))))
+    };
+    let (when, then, otherwise): (Arc<dyn PhysicalExpr>, _, _) = if is_null {
+        (
+            Arc::new(df_expr::IsNullExpr::new(checked)),
+            fallback,
+            guarded,
+        )
+    } else {
+        (
+            Arc::new(df_expr::IsNotNullExpr::new(checked)),
+            guarded,
+            fallback,
+        )
+    };
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::CaseExpr::try_new(
+        None,
+        vec![(when, then)],
+        Some(otherwise),
+    )?);
+    let session = VortexSession::default();
+    let schema = batch.schema();
+    let converted = convert(Arc::clone(&expr), &schema)?;
+    let input = session
+        .arrow()
+        .from_arrow_record_batch(batch.clone(), &schema)?;
+    let bound = converted.bind(input.dtype())?;
+    assert_eq!(bound.dtype().is_nullable(), !expect_nonnullable);
+    let actual = input
+        .apply_bound(&bound)?
+        .execute::<Canonical>(&mut session.create_execution_ctx())?;
+    assert_eq!(
+        actual.into_array().dtype().is_nullable(),
+        !expect_nonnullable
+    );
+    assert_native_matches(expr, batch)
+}
+
+#[rstest]
 fn test_native_not(#[values(false, true)] nested: bool) -> anyhow::Result<()> {
     let batch = arrow_array::record_batch!(("a", Boolean, vec![Some(true), Some(false), None]))?;
     let mut expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("a", 0));

@@ -27,6 +27,7 @@ use crate::IntoArray;
 use crate::arrays::ScalarFnArray;
 use crate::dtype::DType;
 use crate::dtype::FieldName;
+use crate::expr::BoundExpression;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ArrayReduceNode;
 use crate::scalar_fn::ChildName;
@@ -117,6 +118,7 @@ pub(super) trait DynScalarFn: 'static + Send + Sync + super::sealed::Sealed {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ScalarFnExecutionResult>;
     fn return_dtype(&self, arg_types: &[DType]) -> VortexResult<DType>;
+    fn proves_nonnullable(&self, children: &[BoundExpression]) -> bool;
     fn bind_options(&self, arg_types: &[DType]) -> VortexResult<Option<ScalarFnRef>>;
     fn reduce_expression<'a>(
         &self,
@@ -218,6 +220,10 @@ impl<V: ScalarFnVTable> DynScalarFn for TypedScalarFnInstance<V> {
 
     fn return_dtype(&self, arg_dtypes: &[DType]) -> VortexResult<DType> {
         V::return_dtype(&self.vtable, &self.options, arg_dtypes)
+    }
+
+    fn proves_nonnullable(&self, children: &[BoundExpression]) -> bool {
+        V::proves_nonnullable(&self.vtable, &self.options, children)
     }
 
     fn bind_options(&self, arg_dtypes: &[DType]) -> VortexResult<Option<ScalarFnRef>> {
