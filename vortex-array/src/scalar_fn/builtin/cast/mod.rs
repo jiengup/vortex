@@ -5,6 +5,7 @@ mod kernel;
 
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::slice;
 
 pub use kernel::*;
 use prost::Message;
@@ -45,12 +46,14 @@ use crate::scalar::StructCastMode;
 use crate::scalar::visit_struct_cast_fields;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
+use crate::scalar_fn::EmptyOptions;
 use crate::scalar_fn::ExecutionArgs;
 use crate::scalar_fn::ReduceNode;
 use crate::scalar_fn::ReduceNodeValidity;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
+use crate::scalar_fn::builtin::fill_null::FillNull;
 use crate::scalar_fn::display::ExprDisplay;
 use crate::scalar_fn::is_not_null_node;
 
@@ -290,9 +293,48 @@ impl ScalarFnVTable for Cast {
                 .ok()
                 .map(|scalar| node.new_constant(scalar)));
         }
+        let child_dtype = child.node_dtype()?;
         // Collapse node if child is already the target type
-        if &child.node_dtype()? == target_dtype {
+        if &child_dtype == target_dtype {
             return Ok(Some(child));
+        }
+        if let Some(child_fn) = child.scalar_fn() {
+            // Collapse an intermediate outer-nullability widening over a non-nullable input:
+            // `cast(cast(x: A as B?) as B) -> cast(x as B)` (or `x` when `A == B`).
+            if child_fn.is::<Cast>() && child_dtype == target_dtype.as_nullable() {
+                let inner = child.child(0);
+                let inner_dtype = inner.node_dtype()?;
+                if !inner_dtype.is_nullable() {
+                    if &inner_dtype == target_dtype {
+                        return Ok(Some(inner));
+                    }
+                    if check_extension_cast(&inner_dtype, target_dtype).is_ok() {
+                        return Ok(Some(node.new_node(
+                            Cast.bind(target_dtype.clone()),
+                            slice::from_ref(&inner),
+                        )?));
+                    }
+                }
+            }
+            // Fold an outer non-null cast into a `fill_null` whose constant fill was widened to
+            // nullable: `cast(fill_null(x: T?, c: T?) as T) -> fill_null(x: T?, c: T)`.
+            if child_fn.is::<FillNull>()
+                && child_dtype.try_as_nonnullable().as_ref() == Some(target_dtype)
+            {
+                let input = child.child(0);
+                let fill = child.child(1);
+                if input.node_dtype()? == child_dtype
+                    && let Some(scalar) = fill.as_constant()
+                    && !scalar.is_null()
+                    && let Ok(narrowed) =
+                        scalar.cast_with_mode(target_dtype, StructCastMode::ByName)
+                {
+                    let fill = node.new_constant(narrowed);
+                    return Ok(Some(
+                        node.new_node(FillNull.bind(EmptyOptions), &[input, fill])?,
+                    ));
+                }
+            }
         }
         Ok(None)
     }

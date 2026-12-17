@@ -89,6 +89,7 @@ pub fn bound_case_when(
     };
     CaseWhen
         .try_new_bound_expr(options, [condition, then_value, else_value])
+        .and_then(CaseWhen::narrow_bound)
         .vortex_expect("case expressions must have boolean conditions and matching branch dtypes")
 }
 
@@ -200,6 +201,7 @@ pub fn bound_nested_case_when(
     };
     CaseWhen
         .try_new_bound_expr(options, children)
+        .and_then(CaseWhen::narrow_bound)
         .vortex_expect("case expressions must have boolean conditions and matching branch dtypes")
 }
 

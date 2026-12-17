@@ -5,6 +5,7 @@
 
 use itertools::Itertools;
 use vortex_array::dtype::DType;
+use vortex_array::scalar_fn::builtin::case_when::CaseWhen;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
@@ -40,7 +41,8 @@ impl Expression {
         let scalar_fn = self
             .as_scalar()
             .vortex_expect("leaves were handled above, so this is a scalar node");
-        BoundExpression::try_new(scalar_fn.clone(), children)
+        let bound = BoundExpression::try_new(scalar_fn.clone(), children)?;
+        CaseWhen::narrow_bound(bound)
     }
 }
 

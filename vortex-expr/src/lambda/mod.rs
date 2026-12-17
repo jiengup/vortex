@@ -31,6 +31,7 @@ use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
+use vortex_array::scalar_fn::builtin::case_when::CaseWhen;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::validity::Validity;
 use vortex_error::VortexExpect;
@@ -219,9 +220,9 @@ impl BoundLambda {
     pub fn is_infallible(&self) -> bool {
         let mut infallible = true;
         pre_order_visit_down(&self.body, |node: &BoundExpression| {
-            infallible &= node
-                .as_scalar()
-                .is_none_or(|scalar_fn| scalar_fn.signature().is_infallible());
+            infallible &= node.as_scalar().is_none_or(|scalar_fn| {
+                scalar_fn.signature().is_infallible() || CaseWhen::is_infallible_narrow_cast(node)
+            });
             Ok(if infallible {
                 TraversalOrder::Continue
             } else {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::slice;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -24,6 +25,7 @@ use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builders::builder_with_capacity_in;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::compute::conformance::hegel::draw_bool_pattern;
 use vortex_array::compute::conformance::hegel::draw_validity_for;
 use vortex_array::dtype::DType;
@@ -36,11 +38,13 @@ use vortex_array::proto::dtype as pb_dtype;
 use vortex_array::proto::expr as pb;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::VecExecutionArgs;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::fill_null::FillNull;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
@@ -50,7 +54,9 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
+use vortex_expr::Lambda;
 use vortex_expr::cast;
+use vortex_expr::checked_add;
 use vortex_expr::col;
 use vortex_expr::eq;
 use vortex_expr::gt;
@@ -58,9 +64,12 @@ use vortex_expr::is_not_null;
 use vortex_expr::lit;
 use vortex_expr::proto::ExprSerializeProtoExt;
 use vortex_expr::root;
+use vortex_expr::transform::partition_bound;
+use vortex_expr::var;
 use vortex_session::VortexSession;
 
 use super::*;
+use crate::expr::bound::case_when as bound_case_when;
 use crate::expr::case_when;
 use crate::expr::case_when_no_else;
 use crate::expr::is_null;
@@ -68,6 +77,7 @@ use crate::expr::nested_case_when;
 use crate::tests::draw_len;
 use crate::tests::draw_nullability;
 use crate::tests::slice_with_padding;
+use crate::zip::zip_nullability_union;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
@@ -369,9 +379,214 @@ fn hegel_case_when_differential_oracle(tc: TestCase) {
     check_case_when_differential(&tc).vortex_expect("case_when differential oracle failed");
 }
 
-/// Returns whether `expr` is a `fill_null`, alone or under the cast that keeps the CASE's dtype.
-fn is_fill_null(expr: &BoundExpression) -> bool {
-    expr.is::<FillNull>() || (expr.is::<Cast>() && expr.child(0).is::<FillNull>())
+/// Returns whether `expr` remained a `CaseWhen` node (with an outer non-null `Cast` iff narrowed).
+fn is_case_when(expr: &BoundExpression) -> bool {
+    if expr.dtype().is_nullable() {
+        expr.is::<CaseWhen>()
+    } else {
+        expr.is::<CaseWhen>() || (expr.is::<Cast>() && expr.child(0).is::<CaseWhen>())
+    }
+}
+
+#[test]
+fn test_guarded_case_results() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let col_x = PrimitiveArray::from_option_iter([None, Some(1i32), Some(2), None]).into_array();
+    let col_y = PrimitiveArray::from_option_iter([Some(3i32), None, Some(4), None]).into_array();
+    let col_c = buffer![5i32, 6, 7, 8].into_array();
+    let input =
+        StructArray::try_from_iter([("x", col_x), ("y", col_y), ("c", col_c)])?.into_array();
+    let cases = [
+        (
+            case_when(is_not_null(col("x")), col("x"), lit(0i32)),
+            buffer![0i32, 1, 2, 0],
+        ),
+        (
+            case_when(is_null(col("x")), lit(0i32), col("x")),
+            buffer![0i32, 1, 2, 0],
+        ),
+        (
+            case_when(is_null(col("x")), col("c"), col("x")),
+            buffer![5i32, 1, 2, 8],
+        ),
+        (
+            case_when(is_not_null(col("c")), col("c"), col("x")),
+            buffer![5i32, 6, 7, 8],
+        ),
+        (
+            case_when(
+                is_not_null(checked_add(col("x"), lit(1i32))),
+                checked_add(col("x"), lit(1i32)),
+                col("c"),
+            ),
+            buffer![5i32, 2, 3, 8],
+        ),
+        (
+            nested_case_when(
+                vec![
+                    (is_not_null(col("x")), col("x")),
+                    (is_not_null(col("y")), col("y")),
+                ],
+                Some(lit(0i32)),
+            ),
+            buffer![3i32, 1, 2, 0],
+        ),
+        (
+            nested_case_when(
+                vec![(is_null(col("x")), lit(0i32)), (is_null(col("y")), col("x"))],
+                Some(col("y")),
+            ),
+            buffer![0i32, 1, 4, 0],
+        ),
+        (
+            nested_case_when(
+                vec![(is_null(col("x")), lit(0i32)), (is_null(col("y")), lit(9i32))],
+                Some(col("x")),
+            ),
+            buffer![0i32, 9, 2, 0],
+        ),
+        (
+            case_when(
+                is_not_null(col("x")),
+                col("x"),
+                case_when(is_null(col("y")), lit(0i32), col("y")),
+            ),
+            buffer![3i32, 1, 2, 0],
+        ),
+    ];
+    for (expr, values) in cases {
+        let expected = values.into_array();
+        let bound = expr.bind(input.dtype())?;
+        let optimized = bound.optimize_recursive()?;
+        assert_eq!(&expr.return_dtype(input.dtype())?, expected.dtype(), "{expr}");
+        assert_eq!(bound.dtype(), expected.dtype(), "{expr}");
+        assert_eq!(optimized.dtype(), expected.dtype(), "{optimized}");
+        assert_arrays_eq!(input.clone().apply(&expr)?, expected, &mut ctx);
+        assert_arrays_eq!(input.clone().apply_bound(&bound)?, expected, &mut ctx);
+        assert_arrays_eq!(input.clone().apply_bound(&optimized)?, expected, &mut ctx);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_null_guards_only_apply_to_selected_rows() -> VortexResult<()> {
+    let scope = DType::Struct(
+        StructFields::new(
+            ["x", "y"].into(),
+            vec![DType::Primitive(PType::I32, Nullability::Nullable); 2],
+        ),
+        Nullability::NonNullable,
+    );
+    for expr in [
+        case_when(is_not_null(col("x")), col("y"), lit(0i32)),
+        case_when(is_null(col("x")), col("x"), lit(0i32)),
+        case_when(is_not_null(col("x")), col("x"), col("y")),
+        case_when_no_else(is_not_null(col("x")), col("x")),
+        case_when(gt(col("x"), lit(0i32)), lit(1i32), col("x")),
+        nested_case_when(
+            vec![
+                (is_not_null(col("x")), col("x")),
+                (is_null(col("y")), col("x")),
+            ],
+            Some(lit(0i32)),
+        ),
+        case_when(
+            is_not_null(col("x")),
+            case_when(is_null(col("y")), col("x"), lit(0i32)),
+            lit(1i32),
+        ),
+    ] {
+        assert!(expr.return_dtype(&scope)?.is_nullable(), "{expr}");
+        let optimized = expr.bind(&scope)?.optimize_recursive()?;
+        assert!(optimized.dtype().is_nullable(), "{optimized}");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_case_nullability_across_proto_partition_and_lambda() -> VortexResult<()> {
+    let scope = DType::Primitive(PType::I32, Nullability::Nullable);
+    let expr = case_when(is_not_null(root()), root(), lit(0i32));
+    let decoded = Expression::from_proto(&expr.serialize_proto()?, &SESSION)?;
+    let bound = decoded.bind(&scope)?;
+    assert_eq!(bound.dtype(), &scope.as_nonnullable());
+    assert!(bound.is::<Cast>() && bound.child(0).is::<CaseWhen>(), "{bound}");
+    assert_eq!(
+        bound,
+        bound_case_when(
+            is_not_null(root()).bind(&scope)?,
+            root().bind(&scope)?,
+            lit(0i32).bind(&scope)?,
+        )
+    );
+
+    // The inner `CaseWhen` node keeps its conservative union dtype under `with_children`.
+    let rebuilt = bound.child(0).clone().with_children([
+        is_null(root()).bind(&scope)?,
+        root().bind(&scope)?,
+        lit(0i32).bind(&scope)?,
+    ])?;
+    assert_eq!(rebuilt.dtype(), &scope);
+    let input = PrimitiveArray::from_option_iter([Some(1i32), None]).into_array();
+    let expected = PrimitiveArray::from_option_iter([Some(0i32), None]);
+    let mut ctx = SESSION.create_execution_ctx();
+    assert_arrays_eq!(input.apply_bound(&rebuilt)?, expected, &mut ctx);
+
+    // Multi-column field partitioning (as in `StructLayoutReader`) replaces `is_not_null($.x)`
+    // with a partitioned field access, while the explicit outer `Cast` preserves non-nullability.
+    let col_x = PrimitiveArray::from_option_iter([None, Some(10i32), None]).into_array();
+    let col_y = PrimitiveArray::from_option_iter([Some(20i32), None, None]).into_array();
+    let col_c = buffer![1i32, 2, 3].into_array();
+    let struct_input =
+        StructArray::try_from_iter([("x", col_x), ("y", col_y), ("c", col_c)])?.into_array();
+    let fields = struct_input
+        .dtype()
+        .as_struct_fields_opt()
+        .vortex_expect("struct input");
+    let multi_expr = nested_case_when(
+        vec![
+            (is_not_null(col("x")), col("x")),
+            (is_not_null(col("y")), col("y")),
+        ],
+        Some(col("c")),
+    );
+    let multi_bound = multi_expr.bind(struct_input.dtype())?;
+    assert!(!multi_bound.dtype().is_nullable());
+    let partitioned = partition_bound(multi_bound.clone(), |node: &BoundExpression| {
+        if node.is_root() {
+            return fields.names().iter().cloned().collect();
+        }
+        match node.as_opt::<GetItem>() {
+            Some(field_name) if node.child(0).is_root() => vec![field_name.clone()],
+            _ => vec![],
+        }
+    })?;
+    assert_eq!(partitioned.root.dtype(), multi_bound.dtype());
+    let part_arrays = partitioned
+        .partitions
+        .iter()
+        .map(|part| struct_input.clone().apply_bound(part))
+        .collect::<VortexResult<Vec<_>>>()?;
+    let recombined = StructArray::try_new(
+        partitioned.partition_names.clone(),
+        part_arrays,
+        struct_input.len(),
+        Validity::NonNullable,
+    )?
+    .into_array();
+    assert_arrays_eq!(
+        recombined.apply_bound(&partitioned.root)?,
+        buffer![20i32, 10, 3].into_array(),
+        &mut ctx
+    );
+
+    // Unbound and bound lambdas agree that a null-guarded CASE WHEN is infallible.
+    let lambda = Lambda::try_new(["x"], case_when(is_not_null(var("x")), var("x"), lit(0i32)))?;
+    assert!(lambda.is_infallible());
+    let bound_lambda = lambda.bind(slice::from_ref(&scope))?;
+    assert!(bound_lambda.is_infallible());
+    assert_eq!(bound_lambda.return_dtype(), &scope.as_nonnullable());
+    Ok(())
 }
 
 fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
@@ -488,9 +703,15 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
         case_when(is_not_null(root()), root(), lit(fill_scalar.clone()))
     };
     let original_dtype = original.return_dtype(input.dtype())?;
-    let optimized = original.bind(input.dtype())?.optimize_recursive()?;
+    let bound = original.bind(input.dtype())?;
+    let optimized = bound.optimize_recursive()?;
+    assert_eq!(
+        original_dtype.is_nullable(),
+        input.dtype().is_nullable() && fill_scalar.dtype().is_nullable(),
+        "{original}"
+    );
+    assert_eq!(bound.dtype(), &original_dtype);
 
-    // The rewrite keeps the CASE's dtype, so a less nullable result sits under a cast.
     let bound_root = root().bind(input.dtype())?;
     let widened = cast(root(), original_dtype.clone()).bind(input.dtype())?;
     if fill_scalar.is_null() {
@@ -503,18 +724,18 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
     {
         if input.dtype().is_nullable() {
             assert!(
-                is_fill_null(&optimized),
+                optimized.is::<FillNull>(),
                 "nullable COALESCE must rewrite to fill_null, got {optimized}"
             );
         } else {
             assert!(
-                is_fill_null(&optimized) || optimized == bound_root || optimized == widened,
+                optimized.is::<FillNull>() || optimized == bound_root || optimized == widened,
                 "non-nullable COALESCE must rewrite to fill_null, root or a cast of root, got {optimized}"
             );
         }
     } else {
         assert!(
-            optimized.is::<CaseWhen>(),
+            is_case_when(&optimized),
             "unsupported or nested-nullability-widening COALESCE must stay CaseWhen, got {optimized}"
         );
     }
@@ -596,7 +817,7 @@ fn test_simplify_coalesce_nested_nullability_cases() -> VortexResult<()> {
     let list_expr = case_when(is_not_null(root()), root(), lit(list_fill));
     let list_opt = list_expr.bind(&list_dtype)?.optimize_recursive()?;
     assert!(list_opt.is::<FillNull>(), "{list_opt}");
-    assert_eq!(list_opt.dtype(), &list_dtype);
+    assert_eq!(list_opt.dtype(), &list_dtype.as_nonnullable());
 
     let list_with_null_elem = Scalar::list(
         Arc::new(i32_null.clone()),
@@ -638,7 +859,7 @@ fn test_simplify_coalesce_nested_nullability_cases() -> VortexResult<()> {
     let struct_expr = case_when(is_null(root()), lit(struct_fill), root());
     let struct_opt = struct_expr.bind(&x_struct_dtype)?.optimize_recursive()?;
     assert!(struct_opt.is::<FillNull>(), "{struct_opt}");
-    assert_eq!(struct_opt.dtype(), &x_struct_dtype);
+    assert_eq!(struct_opt.dtype(), &x_struct_dtype.as_nonnullable());
 
     let struct_with_null_field = Scalar::struct_(
         x_struct_dtype.clone(),
@@ -672,7 +893,8 @@ fn test_simplify_coalesce_nested_nullability_cases() -> VortexResult<()> {
     );
     let asym_expr = case_when(is_null(root()), lit(asym_fill), root());
     let asym_opt = asym_expr.bind(&x_struct_dtype)?.optimize_recursive()?;
-    assert!(asym_opt.is::<CaseWhen>(), "{asym_opt}");
+    assert!(is_case_when(&asym_opt), "{asym_opt}");
+    assert!(!asym_opt.dtype().is_nullable(), "{asym_opt}");
     assert_arrays_eq!(
         mixed_struct.clone().apply_bound(&asym_opt)?,
         mixed_struct.apply(&asym_expr)?,
@@ -993,7 +1215,7 @@ fn test_simplify_negative_guards_keep_case_when(#[case] expr: Expression) -> Vor
     );
     let optimized = expr.bind(&scope)?.optimize_recursive()?;
     assert!(
-        optimized.is::<CaseWhen>(),
+        is_case_when(&optimized),
         "expected CaseWhen to remain, got {optimized}"
     );
     Ok(())

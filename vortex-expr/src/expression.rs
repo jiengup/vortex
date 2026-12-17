@@ -15,6 +15,7 @@ use vortex_array::dtype::FieldName;
 use vortex_array::expr::display::DisplayTreeExpr;
 use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::case_when::CaseWhen;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -163,6 +164,9 @@ impl Expression {
         match self {
             Self::Root => Ok(scope.clone()),
             Self::Variable(name) => Err(unbound_variable(name)),
+            Self::Scalar { scalar_fn, .. } if scalar_fn.is::<CaseWhen>() => {
+                Ok(self.bind(scope)?.dtype().clone())
+            }
             Self::Scalar {
                 scalar_fn,
                 children,
