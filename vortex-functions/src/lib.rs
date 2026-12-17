@@ -65,10 +65,14 @@ pub fn initialize(session: &VortexSession) {
     zip::initialize(session);
     pruning::initialize(session);
     session.register_scalar_fn(byte_length::ByteLength);
-    session.register_scalar_fn(case_when::CaseWhen);
+    if !session.kernels().has_execute(case_when::CaseWhen.id()) {
+        session.register_scalar_fn(case_when::CaseWhen);
+    }
     session.register_scalar_fn(ext_storage::ExtStorage);
     session.register_scalar_fn(is_nan::IsNan);
-    session.register_scalar_fn(is_null::IsNull);
+    if !session.kernels().has_execute(is_null::IsNull.id()) {
+        session.register_scalar_fn(is_null::IsNull);
+    }
     session.register_scalar_fn(list_length::ListLength);
     session.register_scalar_fn(list_sum::ListSum);
     session.register_scalar_fn(lower::Lower);

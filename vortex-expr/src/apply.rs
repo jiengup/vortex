@@ -6,6 +6,7 @@ use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ScalarFnArray;
+use vortex_array::scalar_fn::builtin::case_when::CaseWhen;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -59,6 +60,11 @@ impl ArrayExprExt for ArrayRef {
         // Manually convert literals to ConstantArray.
         if let Some(scalar) = expr.as_opt::<Literal>() {
             return Ok(ConstantArray::new(scalar.clone(), self.len()).into_array());
+        }
+
+        if expr.is::<CaseWhen>() {
+            let bound = expr.bind(self.dtype())?;
+            return self.apply_bound(&bound);
         }
 
         // Otherwise, collect the child arrays.

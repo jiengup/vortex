@@ -11,11 +11,13 @@ pub use vtable::*;
 
 use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::scalar_fn::builtin::boolean::Boolean;
+use crate::scalar_fn::builtin::case_when::CaseWhen;
 use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::compare::Compare;
 use crate::scalar_fn::builtin::fill_null::FillNull;
 use crate::scalar_fn::builtin::get_item::GetItem;
 use crate::scalar_fn::builtin::is_not_null::IsNotNull;
+use crate::scalar_fn::builtin::is_null::IsNull;
 use crate::scalar_fn::builtin::literal::Literal;
 use crate::scalar_fn::builtin::mask::Mask;
 use crate::scalar_fn::builtin::not::Not;
@@ -29,11 +31,13 @@ pub(crate) fn initialize(session: &vortex_session::VortexSession) {
     // The array a `ScalarFnArray` exposes as its validity.
     kernels.register_execute(ScalarFnValidity);
     kernels.register_scalar_fn(Boolean);
+    kernels.register_scalar_fn(CaseWhen);
     kernels.register_scalar_fn(Cast);
     kernels.register_scalar_fn(Compare);
     kernels.register_scalar_fn(FillNull);
     kernels.register_scalar_fn(GetItem);
     kernels.register_scalar_fn(IsNotNull);
+    kernels.register_scalar_fn(IsNull);
     kernels.register_scalar_fn(Literal);
     kernels.register_scalar_fn(Mask);
     kernels.register_scalar_fn(Not);

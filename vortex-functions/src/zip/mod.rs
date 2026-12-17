@@ -19,7 +19,6 @@ mod widen;
 
 use std::fmt::Display;
 use std::fmt::Formatter;
-use std::sync::Arc;
 
 pub use kernel::*;
 use vortex_array::ArrayRef;
@@ -44,7 +43,6 @@ use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::StructFields;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
@@ -56,6 +54,8 @@ use vortex_array::scalar_fn::ReduceNode;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
+pub(crate) use vortex_array::scalar_fn::builtin::case_when::has_builder;
+pub use vortex_array::scalar_fn::builtin::case_when::zip_nullability_union;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::display::ExprDisplay;
 use vortex_array::session::SessionRegisterExt;
@@ -296,26 +296,6 @@ fn zip_impl(
     )
 }
 
-/// Returns whether [`builder_with_capacity_in`] supports `dtype`, which has no builder when it is
-/// or contains a union.
-pub(crate) fn has_builder(dtype: &DType) -> bool {
-    match dtype {
-        DType::Union(..) => false,
-        DType::List(element, _) | DType::FixedSizeList(element, ..) => has_builder(element),
-        DType::Map(map, _) => has_builder(&map.key_dtype()) && has_builder(&map.value_dtype()),
-        DType::Struct(fields, _) => fields.fields().all(|field| has_builder(&field)),
-        DType::Extension(ext) => has_builder(ext.storage_dtype()),
-        DType::Null
-        | DType::Bool(_)
-        | DType::Primitive(..)
-        | DType::Decimal(..)
-        | DType::Utf8(_)
-        | DType::Binary(_)
-        | DType::FixedSizeBinary(..)
-        | DType::Variant(_) => true,
-    }
-}
-
 fn zip_return_dtype(if_true: &DType, if_false: &DType) -> VortexResult<DType> {
     zip_nullability_union(if_true, if_false).ok_or_else(|| {
         vortex_err!(
@@ -324,59 +304,6 @@ fn zip_return_dtype(if_true: &DType, if_false: &DType) -> VortexResult<DType> {
             if_false
         )
     })
-}
-
-/// Unions the nullability of two dtypes at every nesting level.
-///
-/// Returns `None` when the dtypes differ in more than nullability.
-pub fn zip_nullability_union(lhs: &DType, rhs: &DType) -> Option<DType> {
-    let nullability = lhs.nullability() | rhs.nullability();
-
-    match (lhs, rhs) {
-        (DType::List(lhs_element, _), DType::List(rhs_element, _)) => Some(DType::List(
-            Arc::new(zip_nullability_union(lhs_element, rhs_element)?),
-            nullability,
-        )),
-        (
-            DType::FixedSizeList(lhs_element, lhs_size, _),
-            DType::FixedSizeList(rhs_element, rhs_size, _),
-        ) if lhs_size == rhs_size => Some(DType::FixedSizeList(
-            Arc::new(zip_nullability_union(lhs_element, rhs_element)?),
-            *lhs_size,
-            nullability,
-        )),
-        (DType::Map(lhs_map, _), DType::Map(rhs_map, _))
-            if lhs_map.keys_sorted() == rhs_map.keys_sorted() =>
-        {
-            DType::map(
-                zip_nullability_union(&lhs_map.key_dtype(), &rhs_map.key_dtype())?,
-                zip_nullability_union(&lhs_map.value_dtype(), &rhs_map.value_dtype())?,
-                lhs_map.keys_sorted(),
-                nullability,
-            )
-            .ok()
-        }
-        (DType::Struct(lhs_fields, _), DType::Struct(rhs_fields, _))
-            if lhs_fields.names() == rhs_fields.names() =>
-        {
-            let fields = lhs_fields
-                .fields()
-                .zip(rhs_fields.fields())
-                .map(|(lhs, rhs)| zip_nullability_union(&lhs, &rhs))
-                .collect::<Option<Vec<_>>>()?;
-            Some(DType::Struct(
-                StructFields::new(lhs_fields.names().clone(), fields),
-                nullability,
-            ))
-        }
-        (DType::Union(lhs_variants, _), DType::Union(rhs_variants, _))
-            if lhs_variants == rhs_variants =>
-        {
-            Some(DType::Union(lhs_variants.clone(), nullability))
-        }
-        _ if lhs.eq_ignore_nullability(rhs) => Some(lhs.with_nullability(nullability)),
-        _ => None,
-    }
 }
 
 fn zip_impl_with_builder(

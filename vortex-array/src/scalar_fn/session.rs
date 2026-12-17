@@ -13,11 +13,13 @@ use vortex_session::registry::Id;
 use crate::scalar_fn::ScalarFnPluginRef;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::builtin::boolean::Boolean;
+use crate::scalar_fn::builtin::case_when::CaseWhen;
 use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::compare::Compare;
 use crate::scalar_fn::builtin::fill_null::FillNull;
 use crate::scalar_fn::builtin::get_item::GetItem;
 use crate::scalar_fn::builtin::is_not_null::IsNotNull;
+use crate::scalar_fn::builtin::is_null::IsNull;
 use crate::scalar_fn::builtin::literal::Literal;
 use crate::scalar_fn::builtin::mask::Mask;
 use crate::scalar_fn::builtin::not::Not;
@@ -54,11 +56,13 @@ impl Default for ScalarFnSession {
         // Register the functions vortex-array is built on. `vortex_functions::initialize` registers
         // the rest.
         this.register(Boolean);
+        this.register(CaseWhen);
         this.register(Cast);
         this.register(Compare);
         this.register(FillNull);
         this.register(GetItem);
         this.register(IsNotNull);
+        this.register(IsNull);
         this.register(Literal);
         this.register(Mask);
         this.register(Not);
